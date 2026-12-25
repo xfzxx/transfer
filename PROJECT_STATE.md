@@ -259,6 +259,10 @@
 > **【网络盘扫描 · 2026-12-25 · v2.7.9】**：`_is_network_path`（UNC/映射盘）；
 > 网络盘侧跳过逐文件 file id 的 os.stat；网络盘本地目录用 `_scan_parallel` 并行列举。
 > 本机模拟 `fs_remote=True` 测试通过；无真实 SMB 环境测速。
+>
+> **【原生扫描器 · 2026-12-26 · v2.7.10】**：`sync_native.scan_local`（FindFirstFileExW + C++ 线程池）
+> 接入 `LocalEndpoint.scan`；本地/UNC 都优先走原生，异常回退 Python。本机 6000 文件扫描 ~0.01s。
+> 覆盖类原生复制试过更慢已回退；B 的覆盖/版本路径仍为 Python。
 
 ### 0.2 铁规（**判据真在守它，不是口号**）
 

@@ -1055,3 +1055,38 @@ web_kit 替身层限制：仍用 Listbox，不引入 Treeview）：
   这不是本次改动能消除的；先把网络盘连上或临时选本地目录。
 - 并行扫描受「并发(扫描/复制)」控制（默认 2，最多 4 条扫描线程）；如果服务器/网络盘怕并发，可设 1。
 - 网络盘侧 file id 为空，重命名检测退化为大小+mtime+内容哈希（本地固定盘仍用 file id）。
+
+---
+
+## 25. 原生本地/UNC 扫描器（2026-12-26，v2.7.10）
+
+### 25.1 A 方案落地
+
+- `sync_native.scan_local(root, workers, version_dir, tmp_tag, part_suffix)`（C++/Win32）：
+  - `FindFirstFileExW`（`FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`）递归目录；
+  - C++ 线程池并行处理子目录（`workers` = 并发数，最多 4；沿用 `_scan_parallel` 的队列/等待模型）；
+  - 不跟随 symlink/junction（只按 reparse tag 0xA000000C / 0xA0000003 判，其他 reparse point 按普通目录/文件处理，
+    避免误跳过 OneDrive 之类的占位目录）；保留名跳过；返回 files/dirs/reserved/links/errors。
+- `LocalEndpoint.scan` 优先调用原生扫描（任何异常自动退回 Python 扫描）；Python 侧只做过滤、建 Entry、
+  进度回调；固定盘和 UNC/映射盘都走原生（不再区分）。
+- 原生扫描期间没有逐目录进度回调（只在结束后报总数）；`stop_event` 只能在扫描返回后生效，这是当前边界。
+
+### 25.2 实测（本机 6000 文件 / 60 目录）
+
+| 阶段 | v2.7.9 | v2.7.10 |
+|---|---|---|
+| 本地纯扫描（一侧） | 0.03～0.05s | **约 0.01s** |
+| build_plan（有基线，重复对比） | 0.13～0.17s | **约 0.14s**（变化不大，扫描已不是大头） |
+
+### 25.3 B 的现状
+
+- v2.7.6 已有 `copy_new_files` 原生批量（本地新文件）；本轮保留。
+- 覆盖类原生复制之前试过一版，实测比 Python 通用路径慢（6000 覆盖：Python 22.6～25.2s，
+  原生 29.7～32.4s），已回退，未在 v2.7.10 中启用；B 的覆盖/版本路径仍走 Python。
+- 后续若继续做 B：需要重新设计版本目录批量迁移（当前逐文件 MoveFileEx 是瓶颈），不是简单把
+  CopyFileEx 换进来。
+
+### 25.4 验证
+
+- 本地同步 + 原生等价测试 46 例通过；全量见最终报告
+- 说明：本机没有真实 SMB 环境；原生扫描只在本机临时目录/模拟 UNC 标志下验证，真实网络盘速度需现场测。

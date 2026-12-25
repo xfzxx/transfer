@@ -416,6 +416,13 @@ class LocalEndpoint(object):
 
     def scan(self, flt=None, stop_event=None, progress=None, workers=1):
         """递归扫描本地目录。不跟随符号链接/目录联接；保留名跳过。"""
+        if sync_native is not None and hasattr(sync_native, "scan_local"):
+            try:
+                return self._scan_native(flt, stop_event, progress, workers)
+            except SyncCancelled:
+                raise
+            except Exception:
+                pass                         # 原生扫描异常 → 退回 Python 扫描
         if workers and int(workers) > 1 and self.fs_remote:
             return _scan_parallel(self, flt, stop_event, progress, workers)
         res = ScanResult()
@@ -469,6 +476,34 @@ class LocalEndpoint(object):
                               "dirs": len(res.dirs)})
         if progress is not None:
             progress({"files": count, "bytes": res.total_bytes, "dirs": len(res.dirs)})
+        return res
+
+    def _scan_native(self, flt, stop_event, progress, workers):
+        raw = sync_native.scan_local(
+            self.root, max(1, min(int(workers or 1), 4)),
+            config.SYNC_VERSION_DIR, config.SYNC_TMP_TAG, config.SYNC_PART_SUFFIX)
+        files, dirs, reserved, links, errors = raw
+        res = ScanResult()
+        res.reserved = int(reserved)
+        res.links = int(links)
+        for rel, msg in errors:
+            res.errors.append((rel, msg))
+        res.dirs.update(dirs)
+        count = 0
+        for rel, size, mtime in files:
+            if flt is not None and not R.passes_filter(rel, size, mtime, flt):
+                continue
+            res.files[rel] = Entry(rel, size, mtime, "s")
+            res.total_bytes += int(size)
+            count += 1
+            if progress is not None and count % _SCAN_PROGRESS_EVERY == 0:
+                progress({"files": count, "bytes": res.total_bytes,
+                          "dirs": len(res.dirs)})
+        if progress is not None:
+            progress({"files": count, "bytes": res.total_bytes,
+                      "dirs": len(res.dirs)})
+        if stop_event is not None and stop_event.is_set():
+            raise SyncCancelled("已停止")
         return res
 
     def hash_file(self, entry):

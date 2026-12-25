@@ -7,7 +7,10 @@
 #include <cmath>
 #include <cstdint>
 #include <atomic>
+#include <condition_variable>
+#include <deque>
 #include <filesystem>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -227,6 +230,143 @@ static std::string file_id_str(const std::wstring& p) {
     return out;
 }
 
+static std::string to_utf8(const std::wstring& w) {
+    if (w.empty()) return std::string();
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(),
+                                nullptr, 0, nullptr, nullptr);
+    std::string s(n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(),
+                        &s[0], n, nullptr, nullptr);
+    return s;
+}
+
+// 原生本地/UNC 扫描：FindFirstFileExW 递归 + 线程池并行列目录。
+// 不跟随任何 reparse point（符号链接/目录联接）；保留名跳过；返回 (rel,size,mtime) 与目录列表。
+static std::tuple<std::vector<std::tuple<std::string, long long, long long>>,
+                  std::vector<std::string>, long long, long long,
+                  std::vector<std::tuple<std::string, std::string>>>
+scan_local(const std::string& root_s, int workers,
+           const std::string& version_dir, const std::string& tmp_tag,
+           const std::string& part_suffix) {
+    std::vector<std::tuple<std::string, long long, long long>> files;
+    std::vector<std::string> dirs;
+    std::vector<std::tuple<std::string, std::string>> errors;
+    long long reserved = 0, links = 0;
+    std::wstring root = to_wide(root_s);
+    while (root.size() > 1 &&
+           (root.back() == L'\\' || root.back() == L'/') &&
+           !(root.size() == 3 && root[1] == L':')) {
+        root.pop_back();
+    }
+    if (root.empty()) {
+        errors.emplace_back(".", "本地路径为空");
+        return std::make_tuple(files, dirs, reserved, links, errors);
+    }
+    std::wstring w_ver = to_wide(version_dir), w_tmp = to_wide(tmp_tag),
+                 w_part = to_wide(part_suffix);
+    auto rel_wide = [](const std::string& rel) {
+        std::wstring w = to_wide(rel);
+        std::replace(w.begin(), w.end(), L'/', L'\\');
+        return w;
+    };
+    auto abs_of = [&](const std::string& rel) {
+        if (rel.empty()) return root;
+        return root + L"\\" + rel_wide(rel);
+    };
+    std::deque<std::string> queue;
+    queue.push_back("");
+    std::mutex qm, om;
+    std::condition_variable cv;
+    int active = 0;
+    bool done = false;
+    auto worker = [&]() {
+        for (;;) {
+            std::string rel_dir;
+            {
+                std::unique_lock<std::mutex> lk(qm);
+                cv.wait(lk, [&] { return !queue.empty() || done; });
+                if (done) return;
+                rel_dir = queue.front();
+                queue.pop_front();
+                ++active;
+            }
+            std::vector<std::tuple<std::string, long long, long long>> lfiles;
+            std::vector<std::string> ldirs;
+            std::vector<std::tuple<std::string, std::string>> lerrors;
+            long long lreserved = 0, llinks = 0;
+            std::wstring abs = abs_of(rel_dir);
+            if (!abs.empty() && abs.back() != L'\\') abs += L"\\";
+            std::wstring pattern = abs + L"*";
+            WIN32_FIND_DATAW fd;
+            HANDLE h = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &fd,
+                                        FindExSearchNameMatch, nullptr,
+                                        FIND_FIRST_EX_LARGE_FETCH);
+            if (h == INVALID_HANDLE_VALUE) {
+                DWORD e = GetLastError();
+                if (e != ERROR_FILE_NOT_FOUND && e != ERROR_NO_MORE_FILES) {
+                    lerrors.emplace_back(rel_dir.empty() ? "." : rel_dir,
+                                         std::to_string(e));
+                }
+            } else {
+                do {
+                    std::wstring name = fd.cFileName;
+                    if (name == L"." || name == L"..") continue;
+                    if (name == w_ver ||
+                        (name.size() >= w_tmp.size() &&
+                         name.compare(0, w_tmp.size(), w_tmp) == 0) ||
+                        (name.size() >= w_part.size() &&
+                         name.compare(name.size() - w_part.size(),
+                                      w_part.size(), w_part) == 0)) {
+                        ++lreserved;
+                        continue;
+                    }
+                    if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+                        (fd.dwReserved0 == 0xA000000CUL ||
+                         fd.dwReserved0 == 0xA0000003UL)) {
+                        ++llinks;
+                        continue;
+                    }
+                    std::string rel = rel_dir.empty() ? to_utf8(name)
+                                                      : rel_dir + "/" + to_utf8(name);
+                    if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                        ldirs.push_back(rel);
+                    } else {
+                        long long sz = ((long long)fd.nFileSizeHigh << 32) |
+                                       (unsigned long long)fd.nFileSizeLow;
+                        ULARGE_INTEGER t;
+                        t.LowPart = fd.ftLastWriteTime.dwLowDateTime;
+                        t.HighPart = fd.ftLastWriteTime.dwHighDateTime;
+                        long long mt = (long long)((t.QuadPart -
+                                     116444736000000000ULL) / 10000000ULL);
+                        lfiles.emplace_back(rel, sz, mt);
+                    }
+                } while (FindNextFileW(h, &fd));
+                FindClose(h);
+            }
+            {
+                std::lock_guard<std::mutex> lk(om);
+                reserved += lreserved;
+                links += llinks;
+                files.insert(files.end(), lfiles.begin(), lfiles.end());
+                dirs.insert(dirs.end(), ldirs.begin(), ldirs.end());
+                errors.insert(errors.end(), lerrors.begin(), lerrors.end());
+            }
+            {
+                std::lock_guard<std::mutex> lk(qm);
+                for (auto& d : ldirs) queue.push_back(d);
+                --active;
+                if (queue.empty() && active == 0) done = true;
+                cv.notify_all();
+            }
+        }
+    };
+    int nth = std::max(1, std::min(workers, 8));
+    std::vector<std::thread> ths;
+    for (int t = 0; t < nth; ++t) ths.emplace_back(worker);
+    for (auto& t : ths) t.join();
+    return std::make_tuple(files, dirs, reserved, links, errors);
+}
+
 // 仅处理「目标原本不存在」的本地新文件复制；覆盖/删除/版本目录仍走 Python 通用路径。
 // 返回 (status, size, mtime, file_id)：
 //   0 成功；1 源文件不符合计划（或复制中变了）；2 目标已存在/刚出现；
@@ -323,6 +463,7 @@ PYBIND11_MODULE(sync_native, m) {
     m.attr("NO_SIZE") = NO_SIZE;
     m.attr("NO_TIME") = NO_TIME;
 #ifdef _WIN32
+    m.def("scan_local", &scan_local, "native local/UNC directory scan");
     m.def("copy_new_files", &copy_new_files,
           "batch copy new local files (no overwrite, no versioning)");
 #endif
