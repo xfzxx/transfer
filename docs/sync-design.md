@@ -1005,3 +1005,20 @@ web_kit 替身层限制：仍用 Listbox，不引入 Treeview）：
 ### 22.3 验证
 
 - 本地/FTP/SFTP/CLI/native 等价测试 91 例通过；全量见最终报告
+
+---
+
+## 23. Web 状态即时推送（2026-12-25，v2.7.8）
+
+- `WebBridge._state_wakeup = threading.Event()`；SSE 循环的 `time.sleep(0.3)` 改为
+  `bridge._state_wakeup.wait(0.3)` + `clear()`，状态没变时仍按 0.3s 轮询，变了立刻醒。
+- `SyncTab._notify_state()`：通过 `host.root.bridge._state_wakeup` 唤醒 SSE（Tk 档没有 bridge 自动 no-op）；
+  在「开始对比 / 对比完成 / 对比停止 / 开始同步 / 同步完成 / 出错」时 set。
+- 实测（908 文件演示数据、默认只看差异）：点击「对比」→ 新计划出现从 v2.7.7 的约 **0.43s** 降到
+  约 **0.31s**（含快照链路；引擎本身的计划时间很短）。对 6000 文件的大计划，差距主要在引擎时间。
+- `pytest`（本地/HTTP/CLI）54 例通过；ruff 通过。
+
+### 23.1 仍未做/边界
+
+- Tk 的 `_TICK_MS` 仍是 250ms（没有改成事件唤醒）；超大计划仍会受 Tk Listbox 重画限制。
+- 计划段 CPU 瓶颈（扫描 / SQLite 基线读取 / Python 循环）不是这次改动的目标。

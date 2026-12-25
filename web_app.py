@@ -127,6 +127,8 @@ class WebBridge(object):
         self._msg_seq = 0
         self._msg_lock = threading.Lock()
         self._msg_events = {}      # id → threading.Event（等前端答案）
+        # 同步页完成时主动唤醒 SSE（不再等 0.3s 轮询）；见 _serve_events
+        self._state_wakeup = threading.Event()
         # C4（系统浏览器）没有"窗口已关闭"这种事件可用，只能靠前端报到/告别：
         # 每开一个页面发一次 hello（带 sessionStorage 里的随机 id），关页面时
         # `pagehide` 发一次 bye。最后一个页面 bye 之后开始计时，超时还没人回来
@@ -1436,7 +1438,9 @@ def _make_handler(bridge):
                         self.wfile.write(b": ping\n\n")
                         self.wfile.flush()
                         last_ping = time.time()
-                    time.sleep(_SSE_INTERVAL)
+                    # 平时按节奏轮询；同步页状态变了会 set 这个事件，立刻唤醒
+                    bridge._state_wakeup.wait(_SSE_INTERVAL)
+                    bridge._state_wakeup.clear()
             except (BrokenPipeError, ConnectionResetError):
                 return                                   # 页面关了 / 刷新了，正常
             except OSError:

@@ -251,6 +251,10 @@
 > `items` 属性按需物化；`recount/summary/total/page(hide_equal)` 不建 equal PlanItem；execute 用
 > `real_items`，equal 行直接计 skipped 并写基线。计划耗时无实质再降（0.13～0.17s 量级），
 > 收益是内存/对象数与「只看差异」路径。**仍未做**：覆盖类复制原生批处理。
+>
+> **【Web 状态即时推送 · 2026-12-25 · v2.7.8】**：`WebBridge._state_wakeup` 事件；
+> SSE 循环改 `wait(0.3)`，`SyncTab._notify_state()` 在对比/同步状态变化时 set；
+> 908 文件演示点击→新计划 0.43s→0.31s。Tk tick 仍 250ms；覆盖类原生复制试做后因更慢（30s vs 25s）已回退。
 
 ### 0.2 铁规（**判据真在守它，不是口号**）
 

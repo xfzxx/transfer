@@ -567,6 +567,18 @@ class SyncTab(object):
             self._status = "error"
             self._message = msg
         self._log_line("[错误] " + msg)
+        self._notify_state()
+
+    def _notify_state(self):
+        """Web 档：状态一变就唤醒 SSE 推送（Tk 档没有 bridge，自动 no-op）。"""
+        try:
+            root = getattr(self._host, "root", None)
+            bridge = getattr(root, "bridge", None)
+            ev = getattr(bridge, "_state_wakeup", None)
+            if ev is not None:
+                ev.set()
+        except Exception:
+            pass
 
     def shutdown(self):
         if self._realtime_watcher is not None:
@@ -599,6 +611,7 @@ class SyncTab(object):
             self._page_offset = 0
             self._stop_event = threading.Event()
         self._log_line("开始对比：%s" % job.get("name", ""))
+        self._notify_state()
 
         def work():
             try:
@@ -618,6 +631,7 @@ class SyncTab(object):
                     self._status = "ready"
                     self._message = self._plan_summary(plan)
                 self._log_line("对比完成：" + self._plan_summary(plan))
+                self._notify_state()
             except state_db.TaskLockedError:
                 self._set_error("已有任务在运行（传输或同步），请等它结束再试")
             except sync_core.SyncCancelled:
@@ -625,6 +639,7 @@ class SyncTab(object):
                     self._status = "stopped"
                     self._message = "对比已停止"
                 self._log_line("对比已停止")
+                self._notify_state()
             except sync_core.SyncError as e:
                 self._set_error(str(e))
             except Exception as e:          # noqa: BLE001
@@ -658,6 +673,7 @@ class SyncTab(object):
             self._stop_event = threading.Event()
         self._log_line("开始同步（%s）" % config.SYNC_VARIANT_LABELS.get(
             job.get("variant"), job.get("variant")))
+        self._notify_state()
         stop_event = self._stop_event
 
         def work():
@@ -671,6 +687,7 @@ class SyncTab(object):
                     self._progress = {}
                     self._status = res.status
                     self._message = self._run_summary(res)
+                self._notify_state()
                 try:
                     notify_win.notify(
                         "同步完成" if res.status == "done" else "同步结束",
