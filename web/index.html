@@ -265,107 +265,114 @@
 
   <!-- ================= 同步（FreeFileSync 式）================= -->
   <section class="pane" id="pane-sync">
-    <div class="card">
-      <div class="card-head">
-        <span>目录对（左端 = 源 / 备份来源，右端 = 备份 / 目标）</span>
-        <div class="head-actions">
-          <button class="btn btn-outline" id="sync_add_pair_btn">添加目录对…</button>
-          <button class="btn btn-outline" id="sync_edit_pair_btn">编辑…</button>
-          <button class="btn btn-outline" data-click="sync_remove_pair_btn">删除</button>
+    <div class="ffs-shell">
+      <div class="ffs-hero card">
+        <div class="ffs-topline">
+          <div class="ffs-jobbar">
+            <span class="ffs-brand">同步</span>
+            <span class="lbl">任务</span>
+            <select class="input ffs-jobselect" id="sync-job-select"></select>
+            <button class="btn btn-outline" id="sync_job_new_btn">新建…</button>
+            <button class="btn btn-outline" id="sync_job_saveas_btn">另存为…</button>
+            <button class="btn btn-outline" id="sync_job_delete_btn">删除</button>
+            <button class="btn btn-outline" id="sync_jobs_manage_btn">管理…</button>
+          </div>
+          <div class="ffs-job-actions">
+            <button class="btn btn-outline" data-click="sync_sched_btn">加入定时任务</button>
+            <button class="btn btn-outline" data-click="sync_realtime_btn" id="sync_realtime_btn">开始实时监控</button>
+          </div>
+        </div>
+        <div class="ffs-modebar">
+          <label class="ffs-field"><span class="lbl">模式</span>
+            <select class="input" data-var="sync_variant">
+              <option value="备份（源为准，不删备份）">备份（源为准，不删备份）</option>
+              <option value="镜像">镜像</option>
+              <option value="更新">更新</option>
+              <option value="双向">双向</option>
+              <option value="自定义">自定义</option>
+            </select>
+          </label>
+          <label class="ffs-field"><span class="lbl">比较</span>
+            <select class="input" data-var="sync_compare">
+              <option value="时间+大小">时间+大小</option>
+              <option value="内容">内容</option>
+              <option value="仅大小">仅大小</option>
+            </select>
+          </label>
+          <button class="btn btn-outline" id="sync_custom_rules_btn">规则…</button>
+          <button class="btn btn-outline" id="sync_filter_btn">设置…</button>
+          <span class="ffs-flag" id="sync-delete-flag">允许删除：关</span>
+        </div>
+        <div class="ffs-pairs-head">
+          <span class="ffs-section-title">文件夹对</span>
+          <div class="head-actions">
+            <button class="btn btn-outline" id="sync_add_pair_btn">＋ 添加目录对</button>
+            <button class="btn btn-outline" id="sync_edit_pair_btn">编辑选中…</button>
+            <button class="btn btn-outline" data-click="sync_remove_pair_btn">删除选中</button>
+          </div>
+        </div>
+        <div id="sync-pair-cards" class="ffs-pair-cards"></div>
+        <ul class="list" id="sync-pair-list" hidden></ul>
+      </div>
+
+      <div class="ffs-actionbar card">
+        <div class="ffs-main-actions">
+          <button class="btn btn-primary ffs-btn-main" data-click="sync_compare_btn"><span class="ffs-btn-icon">⇄</span>对比</button>
+          <button class="btn btn-primary ffs-btn-main ffs-btn-sync" data-click="sync_start_btn"><span class="ffs-btn-icon">▶</span>同步</button>
+          <button class="btn btn-outline" data-click="sync_stop_btn">停止</button>
+        </div>
+        <div class="ffs-progress-block">
+          <div class="ffs-progress-head">
+            <span class="ffs-status-text" id="sync-status-text"></span>
+            <span class="ffs-progress-pct" id="sync-progress-pct">0%</span>
+          </div>
+          <div class="progress ffs-progress"><div class="progress-fill" id="sync-prog-fill"></div></div>
+          <div class="ffs-progress-sub" id="sync-progress-sub"></div>
+        </div>
+        <div class="ffs-secondary-actions">
+          <button class="btn btn-outline" id="sync_cleanup_btn">清理备份独有…</button>
+          <button class="btn btn-outline" data-click="sync_reset_btn">重置同步记录</button>
         </div>
       </div>
-      <div class="row">
-        <span class="lbl">同步任务</span>
-        <select class="input" id="sync-job-select"></select>
-        <button class="btn btn-outline" id="sync_job_new_btn">新建…</button>
-        <button class="btn btn-outline" id="sync_job_saveas_btn">另存为…</button>
-        <button class="btn btn-outline" id="sync_job_delete_btn">删除</button>
-        <button class="btn btn-outline" data-click="sync_sched_btn">加入定时任务</button>
-        <button class="btn btn-outline" data-click="sync_realtime_btn" id="sync_realtime_btn">开始实时监控</button>
-      </div>
-      <ul class="list" id="sync-pair-list"></ul>
-    </div>
 
-    <div class="card">
-      <div class="card-head"><span>同步设置</span></div>
-      <div class="row">
-        <span class="lbl">模式</span>
-        <select class="input" data-var="sync_variant">
-          <option value="备份（源为准，不删备份）">备份（源为准，不删备份）</option>
-          <option value="镜像">镜像</option>
-          <option value="更新">更新</option>
-          <option value="双向">双向</option>
-          <option value="自定义">自定义</option>
-        </select>
-        <span class="lbl">比较</span>
-        <select class="input" data-var="sync_compare">
-          <option value="时间+大小">时间+大小</option>
-          <option value="内容">内容</option>
-          <option value="仅大小">仅大小</option>
-        </select>
-        <span class="lbl">容差(秒)</span>
-        <input class="input input-num" type="number" min="0" max="3600" data-var="sync_tolerance">
-        <span class="lbl">并发(复制)</span>
-        <input class="input input-num" type="number" min="1" max="8" data-var="sync_threads">
-      </div>
-      <div class="row">
-        <label class="check"><input type="checkbox" data-var="sync_allow_delete"> 允许删除（镜像/双向；删除的文件进版本目录）</label>
-        <label class="check"><input type="checkbox" data-var="sync_empty_dirs"> 同步空目录</label>
-        <span class="lbl">文件类型过滤</span>
-        <input class="input grow" data-var="sync_file_filter" type="text" placeholder="如 .dcm,.txt" spellcheck="false">
-        <button class="btn btn-outline" id="sync_custom_rules_btn">自定义规则…</button>
-        <button class="btn btn-outline" id="sync_filter_btn">高级设置…</button>
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="card-head"><span>操作与进度</span></div>
-      <div class="row btns">
-        <button class="btn btn-primary" data-click="sync_compare_btn">对比</button>
-        <button class="btn btn-primary" data-click="sync_start_btn">开始同步</button>
-        <button class="btn btn-outline" data-click="sync_stop_btn">停止</button>
-        <button class="btn btn-outline" id="sync_cleanup_btn">清理备份独有文件…</button>
-        <button class="btn btn-outline" data-click="sync_reset_btn">重置同步记录</button>
-      </div>
-      <div class="progress"><div class="progress-fill" id="sync-prog-fill"></div></div>
-      <p class="hint" id="sync-status-text"></p>
-    </div>
-
-    <div class="card">
-      <div class="card-head">
-        <span>计划（先对比；确认后才会执行）</span>
-        <div class="head-actions">
-          <select class="input" id="sync-cat-filter">
-            <option value="">全部</option>
-            <option value="equal">相同</option>
-            <option value="left_only">仅左端（新）</option>
-            <option value="right_only">仅右端（新）</option>
-            <option value="left_after_right_delete">仅左端（右端曾删除）</option>
-            <option value="right_after_left_delete">仅右端（左端曾删除）</option>
-            <option value="left_newer">左端较新</option>
-            <option value="right_newer">右端较新</option>
-            <option value="conflict">冲突</option>
-            <option value="time_unknown">时间不可用</option>
-            <option value="error">错误</option>
-          </select>
-          <button class="btn btn-outline" id="sync_prev_page_btn">上一页</button>
-          <button class="btn btn-outline" id="sync_next_page_btn">下一页</button>
-          <span class="muted" id="sync-page-label">第 0/0 页（共 0 条）</span>
-          <button class="btn btn-outline" id="sync_export_plan_btn">导出 CSV</button>
+      <div class="card ffs-results">
+        <div class="ffs-results-head">
+          <div class="ffs-section-title">比较结果 <span class="ffs-result-count" id="sync-result-count"></span></div>
+          <div class="ffs-results-tools">
+            <input class="input ffs-search" id="sync-search" type="search" placeholder="搜索名称/路径…" spellcheck="false">
+            <label class="check ffs-only-diff"><input type="checkbox" id="sync-only-diff" checked> 只看差异</label>
+            <button class="btn btn-outline" id="sync_expand_all_btn" title="展开/折叠全部文件夹">折叠全部</button>
+            <button class="btn btn-outline" id="sync_export_plan_btn">导出 CSV</button>
+          </div>
         </div>
+        <div class="ffs-chips" id="sync-cat-chips"></div>
+        <div class="ffs-banner" id="sync-plan-banner" hidden></div>
+        <div class="sync-table-wrap ffs-table-wrap">
+          <table class="sync-table ffs-table" id="sync-plan-table">
+            <thead>
+              <tr>
+                <th class="ffs-col-name"><button class="ffs-sort" data-sort="name">名称<span class="sort-ind"></span></button></th>
+                <th class="ffs-col-side"><button class="ffs-sort" data-sort="left">左侧<span class="sort-ind"></span></button></th>
+                <th class="ffs-col-action">动作</th>
+                <th class="ffs-col-side"><button class="ffs-sort" data-sort="right">右侧<span class="sort-ind"></span></button></th>
+                <th class="ffs-col-status"><button class="ffs-sort" data-sort="status">状态 / 说明<span class="sort-ind"></span></button></th>
+              </tr>
+            </thead>
+            <tbody id="sync-plan-body"></tbody>
+          </table>
+        </div>
+        <div class="ffs-empty" id="sync-empty" hidden></div>
+        <div class="ffs-summarybar" id="sync-plan-summary"></div>
+        <div class="ffs-treestat" id="sync-tree-stat"></div>
+        <div class="ffs-loadmore" id="sync-loadmore-wrap" hidden><button class="btn btn-outline" id="sync-loadmore-btn">加载更多</button></div>
+        <button hidden data-click="sync_prev_page_btn"></button>
+        <button hidden data-click="sync_next_page_btn"></button>
       </div>
-      <div class="sync-table-wrap">
-        <table class="sync-table" id="sync-plan-table">
-          <thead><tr><th>分类</th><th>相对路径</th><th>左端</th><th>右端</th><th>将执行</th></tr></thead>
-          <tbody id="sync-plan-body"></tbody>
-        </table>
-      </div>
-      <p class="hint" id="sync-plan-summary"></p>
-    </div>
 
-    <div class="card">
-      <div class="card-head"><span>同步日志</span></div>
-      <pre class="log log-sm" id="sync-log"></pre>
+      <details class="card ffs-logcard" id="sync-log-card">
+        <summary>同步日志 <span class="muted" id="sync-log-count"></span></summary>
+        <pre class="log log-sm" id="sync-log"></pre>
+      </details>
     </div>
   </section>
 </main>
@@ -645,39 +652,85 @@
   </div>
 </div>
 
-<!-- 高级过滤：通配符 / 大小 / 年龄 -->
-<div class="modal" id="sync-filter-form" hidden>
-  <div class="modal-box modal-box-sm">
+<!-- 同步任务（配置方案）管理 -->
+<div class="modal" id="sync-jobs-form" hidden>
+  <div class="modal-box ffs-settings-box">
     <div class="modal-head">
-      <span>高级设置</span>
+      <span>同步任务管理</span>
+      <button class="btn btn-outline" id="sj-close">关闭</button>
+    </div>
+    <p class="hint">每个同步任务是一套独立的目录对 + 模式 + 过滤 + 同步记录。点「切换」把它设为当前任务；「重命名」只改名字，不动设置。</p>
+    <div id="sj-list" class="ffs-joblist"></div>
+    <div class="modal-foot">
+      <button class="btn btn-outline" id="sj-new">新建任务…</button>
+      <button class="btn btn-primary" id="sj-done">关闭</button>
+    </div>
+  </div>
+</div>
+
+<!-- 同步设置：容差 / 并发 / 删除与版本 / 过滤 -->
+<div class="modal" id="sync-filter-form" hidden>
+  <div class="modal-box ffs-settings-box">
+    <div class="modal-head">
+      <span>同步设置</span>
       <button class="btn btn-outline" id="sf-close">关闭</button>
     </div>
-    <p class="hint">通配符用逗号/分号分隔（如 *.tmp, cache/*），匹配相对路径、不区分大小写。大小单位 KB、年龄单位天；0 = 不限。年龄过滤遇到读不到修改时间的文件会跳过。版本保留天数：超过这个天数的 .transfer_versions 版本目录会在同步成功后自动清理；0 = 不清理。</p>
-    <div class="row">
-      <span class="lbl">包含通配符</span>
-      <input class="input grow" type="text" data-var="sync_include_patterns" spellcheck="false" placeholder="如 *.dcm, sub/*">
+    <div class="ffs-tabs" id="sf-tabs">
+      <button class="ffs-tab is-on" data-sftab="basic">同步</button>
+      <button class="ffs-tab" data-sftab="filter">过滤</button>
+      <button class="ffs-tab" data-sftab="advanced">高级</button>
     </div>
-    <div class="row">
-      <span class="lbl">排除通配符</span>
-      <input class="input grow" type="text" data-var="sync_exclude_patterns" spellcheck="false" placeholder="如 *.tmp, cache/*">
+    <div class="ffs-tabpane" data-sfpane="basic">
+      <div class="row">
+        <span class="lbl">时间容差(秒)</span>
+        <input class="input input-num" type="number" min="0" max="3600" data-var="sync_tolerance">
+        <span class="lbl">并发(复制)</span>
+        <input class="input input-num" type="number" min="1" max="8" data-var="sync_threads">
+      </div>
+      <div class="row">
+        <label class="check"><input type="checkbox" data-var="sync_allow_delete"> 允许删除（镜像/双向；被删/被覆盖的文件进版本目录）</label>
+      </div>
+      <div class="row">
+        <label class="check"><input type="checkbox" data-var="sync_empty_dirs"> 同步空目录（镜像/双向且允许删除时，右端多余空目录会被删除）</label>
+      </div>
+      <div class="row">
+        <span class="lbl">版本保留(天)</span>
+        <input class="input input-num" type="number" min="0" max="3650" data-var="sync_version_keep_days">
+        <span class="hint">0 = 不自动清理；默认 30 天</span>
+      </div>
+      <p class="hint">容差用于「时间+大小」比较（FTP 只到分钟时会自动放大到 60 秒）。并发只影响复制动作，删除/改名/保留两份仍串行。</p>
     </div>
-    <div class="row">
-      <span class="lbl">最小大小(KB)</span>
-      <input class="input input-num" type="number" min="0" data-var="sync_min_size_kb">
-      <span class="lbl">最大大小(KB)</span>
-      <input class="input input-num" type="number" min="0" data-var="sync_max_size_kb">
+    <div class="ffs-tabpane" data-sfpane="filter" hidden>
+      <div class="row">
+        <span class="lbl">文件类型过滤</span>
+        <input class="input grow" data-var="sync_file_filter" type="text" placeholder="如 .dcm,.txt" spellcheck="false">
+      </div>
+      <div class="row">
+        <span class="lbl">包含通配符</span>
+        <input class="input grow" type="text" data-var="sync_include_patterns" spellcheck="false" placeholder="如 *.dcm, sub/*">
+      </div>
+      <div class="row">
+        <span class="lbl">排除通配符</span>
+        <input class="input grow" type="text" data-var="sync_exclude_patterns" spellcheck="false" placeholder="如 *.tmp, cache/*">
+      </div>
+      <p class="hint">通配符用逗号/分号分隔，匹配相对路径、不区分大小写。条件对两端同时生效；扩展名过滤与通配符叠加。</p>
     </div>
-    <div class="row">
-      <span class="lbl">最小年龄(天)</span>
-      <input class="input input-num" type="number" min="0" data-var="sync_min_age_days">
-      <span class="lbl">最大年龄(天)</span>
-      <input class="input input-num" type="number" min="0" data-var="sync_max_age_days">
+    <div class="ffs-tabpane" data-sfpane="advanced" hidden>
+      <div class="row">
+        <span class="lbl">最小大小(KB)</span>
+        <input class="input input-num" type="number" min="0" data-var="sync_min_size_kb">
+        <span class="lbl">最大大小(KB)</span>
+        <input class="input input-num" type="number" min="0" data-var="sync_max_size_kb">
+      </div>
+      <div class="row">
+        <span class="lbl">最小年龄(天)</span>
+        <input class="input input-num" type="number" min="0" data-var="sync_min_age_days">
+        <span class="lbl">最大年龄(天)</span>
+        <input class="input input-num" type="number" min="0" data-var="sync_max_age_days">
+      </div>
+      <p class="hint">大小/年龄填 0 = 不限。年龄过滤遇到读不到修改时间的文件会跳过。版本保留天数在「同步」页签。</p>
     </div>
-    <div class="row">
-      <span class="lbl">版本保留(天)</span>
-      <input class="input input-num" type="number" min="0" max="3650" data-var="sync_version_keep_days">
-    </div>
-    <p class="hint">改完直接关闭即可，下一次「对比」生效；扩展名过滤在主页面那一行。</p>
+    <p class="hint">改完直接关闭即可，下一次「对比」生效。</p>
     <div class="modal-foot">
       <button class="btn btn-primary" id="sf-ok">知道了</button>
     </div>

@@ -113,6 +113,8 @@ class SyncTab(object):
 
     def job_list(self):
         return [{"id": j["id"], "name": j["name"],
+                 "pairs": len(j.get("pairs", [])),
+                 "variant": j.get("variant", "backup"),
                  "active": j["id"] == self._doc.get("active")}
                 for j in self._doc.get("jobs", [])]
 
@@ -270,6 +272,29 @@ class SyncTab(object):
         self._load_job_vars(job)
         self._reset_plan_state("已删除同步任务；当前任务：%s" % job.get("name", ""))
         self._log_line("删除同步任务：%s" % (job_id,))
+        return True, ""
+
+    def rename_job(self, job_id, name):
+        if self._is_busy():
+            return False, "任务运行中，不能重命名同步任务"
+        name = (name or "").strip()
+        problem = self._name_problem(name)
+        if problem:
+            return False, problem
+        for j in self._doc.get("jobs", []):
+            if j["id"] != job_id and j["name"] == name:
+                return False, "已有同名同步任务：%s" % name
+        job = self._job_by_id(job_id)
+        if job is None:
+            return False, "同步任务不存在"
+        job["name"] = name
+        if not config.save_sync_jobs(self._doc):
+            return False, "保存失败"
+        if job_id == self._doc.get("active"):
+            self._reset_plan_state("已重命名同步任务：%s；请重新对比" % name)
+        else:
+            self._refresh_job_combo()
+        self._log_line("重命名同步任务：%s" % name)
         return True, ""
 
     def pairs(self):
@@ -1359,6 +1384,30 @@ class SyncTab(object):
     def browse_remote(self, kind, profile, path):
         """给 Web 语义动作用：列远程子目录。"""
         return sync_core.list_remote_dirs(kind, self._profiles(), profile, path)
+
+    def swap_pair(self, pair_id):
+        """交换一个目录对的左右端（左右端对调）；同步基线一并清掉，避免按旧方向误判。"""
+        if self._is_busy():
+            return False, "任务运行中，不能交换左右"
+        self._persist_options()
+        job = self._active_job()
+        pair = None
+        for p in job.get("pairs", []):
+            if p["id"] == pair_id:
+                pair = p
+                break
+        if pair is None:
+            return False, "目录对不存在"
+        pair["left"], pair["right"] = pair["right"], pair["left"]
+        if not config.save_sync_jobs(self._doc):
+            return False, "保存失败"
+        try:
+            self._db.clear_sync_state([pair_id])
+        except Exception:
+            pass
+        self._reset_plan_state("已交换目录对左右端；同步记录已清空，请重新对比")
+        self._log_line("已交换目录对左右端：%s" % pair_id)
+        return True, ""
 
     def _remote_browse_dialog(self, kind, target_var, profile_name):
         """FTP/SFTP 远程目录浏览（只列子目录；双击进入；选当前目录）。"""
