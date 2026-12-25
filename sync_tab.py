@@ -17,13 +17,15 @@ import time
 import traceback
 
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 import ttkbootstrap
 
 import config
+import notify_win
 import state_db
 import sync_core
+import sync_realtime
 import sync_rules as R
 
 _VARIANT_LABELS = [config.SYNC_VARIANT_LABELS[v] for v in R.SUPPORTED_VARIANTS]
@@ -63,6 +65,13 @@ class SyncTab(object):
         self._page_size = 200
         self._page_category = ""
         self._built = False
+        self._realtime_watcher = None
+        self._realtime_thread = None
+        self._realtime_event = threading.Event()
+        self._realtime_job = None
+        self._realtime_profiles = None
+        self._realtime_retry = 0
+        self._realtime_timeout = 10
 
         # ---- 变量（名字与 web/index.html 的 data-var 逐字一致）----
         self.sync_variant = tk.StringVar(
@@ -99,6 +108,166 @@ class SyncTab(object):
             self._doc = config.default_sync_jobs()
             return self._doc["jobs"][0]
         return jobs[0]
+
+    def job_list(self):
+        return [{"id": j["id"], "name": j["name"],
+                 "active": j["id"] == self._doc.get("active")}
+                for j in self._doc.get("jobs", [])]
+
+    def _job_by_id(self, job_id):
+        for j in self._doc.get("jobs", []):
+            if j["id"] == job_id:
+                return j
+        return None
+
+    def _job_by_name(self, name):
+        for j in self._doc.get("jobs", []):
+            if j["name"] == name:
+                return j
+        return None
+
+    @staticmethod
+    def _name_problem(name):
+        name = (name or "").strip()
+        if not name:
+            return "任务名不能为空"
+        if len(name) > 60:
+            return "任务名不能超过 60 个字"
+        if any(c in name for c in '\\/:*?"<>|') or any(ord(c) < 32 for c in name):
+            return '任务名不能包含 \\ / : * ? " < > | 或控制字符'
+        return ""
+
+    def _load_job_vars(self, job):
+        self.sync_variant.set(config.SYNC_VARIANT_LABELS.get(
+            job.get("variant"), _VARIANT_LABELS[0]))
+        self.sync_compare.set(config.SYNC_COMPARE_LABELS.get(
+            job.get("compare"), _COMPARE_LABELS[0]))
+        self.sync_tolerance.set(int(job.get("mtime_tolerance_s", 2)))
+        self.sync_threads.set(int(job.get("threads", 2)))
+        self.sync_allow_delete.set(bool(job.get("allow_delete")))
+        self.sync_empty_dirs.set(bool(job.get("sync_empty_dirs", True)))
+        self.sync_file_filter.set(job.get("file_filter", ""))
+        self.sync_include_patterns.set(job.get("include_patterns", ""))
+        self.sync_exclude_patterns.set(job.get("exclude_patterns", ""))
+        self.sync_min_size_kb.set(int(job.get("min_size_kb", 0) or 0))
+        self.sync_max_size_kb.set(int(job.get("max_size_kb", 0) or 0))
+        self.sync_min_age_days.set(int(job.get("min_age_days", 0) or 0))
+        self.sync_max_age_days.set(int(job.get("max_age_days", 0) or 0))
+
+    def _reset_plan_state(self, message):
+        with self._lock:
+            self._plan = None
+            self._plan_valid = False
+            self._cleanup_list = []
+            self._result = None
+            self._progress = {}
+            self._status = "idle"
+            self._message = message
+            self._page_offset = 0
+            self._page_category = ""
+            self._page_rows = []
+        self._refresh_pairs_list()
+        self._refresh_job_combo()
+        self._refresh_plan_view()
+
+    def _refresh_job_combo(self):
+        if not self._built:
+            return
+        try:
+            names = [j["name"] for j in self._doc.get("jobs", [])]
+            self.sync_job_combo.configure(values=names)
+            self.sync_job_combo.set(self._active_job().get("name", ""))
+        except Exception:
+            pass
+
+    def select_job(self, job_id):
+        if self._is_busy():
+            return False, "任务运行中，不能切换同步任务"
+        if job_id == self._doc.get("active"):
+            return True, ""
+        if self._job_by_id(job_id) is None:
+            return False, "同步任务不存在"
+        self._persist_options()
+        self._doc["active"] = job_id
+        if not config.save_sync_jobs(self._doc):
+            return False, "保存失败"
+        job = self._active_job()
+        self._load_job_vars(job)
+        self._reset_plan_state("已切换到同步任务：%s；请重新对比" % job.get("name", ""))
+        self._log_line("切换到同步任务：%s" % job.get("name", ""))
+        return True, ""
+
+    def new_job(self, name):
+        if self._is_busy():
+            return False, "任务运行中，不能新建同步任务"
+        name = (name or "").strip()
+        problem = self._name_problem(name)
+        if problem:
+            return False, problem
+        if self._job_by_name(name) is not None:
+            return False, "已有同名同步任务：%s" % name
+        self._persist_options()
+        job = config._clean_sync_job({"name": name, "pairs": []})
+        job["pairs"] = []
+        self._doc.setdefault("jobs", []).append(job)
+        self._doc["active"] = job["id"]
+        if not config.save_sync_jobs(self._doc):
+            return False, "保存失败"
+        self._load_job_vars(job)
+        self._reset_plan_state("已新建同步任务：%s；请添加目录对并对比" % name)
+        self._log_line("新建同步任务：%s" % name)
+        return True, ""
+
+    def save_job_as(self, name):
+        if self._is_busy():
+            return False, "任务运行中，不能另存同步任务"
+        name = (name or "").strip()
+        problem = self._name_problem(name)
+        if problem:
+            return False, problem
+        if self._job_by_name(name) is not None:
+            return False, "已有同名同步任务：%s" % name
+        self._persist_options()
+        src = self._active_job()
+        job = config._clean_sync_job(src)
+        job["id"] = config.new_sync_id("j-")
+        job["name"] = name
+        for p in job.get("pairs", []):
+            p["id"] = config.new_sync_id("p-")
+        self._doc.setdefault("jobs", []).append(job)
+        self._doc["active"] = job["id"]
+        if not config.save_sync_jobs(self._doc):
+            return False, "保存失败"
+        self._load_job_vars(job)
+        self._reset_plan_state("已另存为同步任务：%s（同步记录从头开始）" % name)
+        self._log_line("另存为同步任务：%s" % name)
+        return True, ""
+
+    def delete_job(self, job_id=None):
+        if self._is_busy():
+            return False, "任务运行中，不能删除同步任务"
+        job_id = job_id or self._doc.get("active")
+        job = self._job_by_id(job_id)
+        if job is None:
+            return False, "同步任务不存在"
+        if len(self._doc.get("jobs", [])) <= 1:
+            return False, "至少保留一个同步任务"
+        try:
+            ids = [p["id"] for p in job.get("pairs", [])]
+            if ids:
+                self._db.clear_sync_state(ids)
+        except Exception as e:              # noqa: BLE001
+            return False, "清理同步记录失败：%s" % e
+        self._doc["jobs"] = [j for j in self._doc["jobs"] if j["id"] != job_id]
+        if self._doc.get("active") == job_id:
+            self._doc["active"] = self._doc["jobs"][0]["id"]
+        if not config.save_sync_jobs(self._doc):
+            return False, "保存失败"
+        job = self._active_job()
+        self._load_job_vars(job)
+        self._reset_plan_state("已删除同步任务；当前任务：%s" % job.get("name", ""))
+        self._log_line("删除同步任务：%s" % (job_id,))
+        return True, ""
 
     def pairs(self):
         return [dict(p) for p in self._active_job().get("pairs", [])]
@@ -243,6 +412,33 @@ class SyncTab(object):
         self._log_line("已保存自定义规则")
         return True, ""
 
+    # ---------- 加入 Windows 定时任务 ----------
+
+    def schedule_job(self):
+        """把当前同步任务加成一条每天 02:30 的 Windows 计划任务（可在「定时任务」页改）。"""
+        if self._is_busy():
+            return False, "任务运行中"
+        job = self._persist_options()
+        if not job.get("pairs"):
+            return False, "请先给同步任务添加目录对"
+        sched_name = ("同步-" + str(job.get("name") or "默认同步"))[:60]
+        rec = {"name": sched_name, "enabled": True,
+               "trigger": {"type": "daily", "time": "02:30"},
+               "params": {"kind": "sync", "job": job.get("name")},
+               "kind": "sync", "job": job.get("name")}
+        clean = config._clean_schedule(rec)
+        if clean is None:
+            return False, "生成定时任务记录失败（任务名可能不合法）"
+        sched = getattr(self._host, "_sched", None)
+        if sched is None:
+            return False, "定时任务页不可用"
+        try:
+            sched._sched_save(clean)
+        except Exception as e:              # noqa: BLE001
+            return False, "写入定时任务失败：%s" % e
+        self._log_line("已加入定时任务：%s（每天 02:30；可在「定时任务」页修改）" % sched_name)
+        return True, sched_name
+
     # ==================== 日志 ====================
 
     def _log_line(self, msg):
@@ -270,7 +466,8 @@ class SyncTab(object):
             return self._status in ("comparing", "running", "stopping")
 
     def is_active(self):
-        return self._is_busy() or (self._worker is not None and self._worker.is_alive())
+        return (self._is_busy() or self._realtime_watcher is not None
+                or (self._worker is not None and self._worker.is_alive()))
 
     def _set_error(self, msg):
         with self._lock:
@@ -279,6 +476,11 @@ class SyncTab(object):
         self._log_line("[错误] " + msg)
 
     def shutdown(self):
+        if self._realtime_watcher is not None:
+            try:
+                self.stop_realtime()
+            except Exception:
+                pass
         ev = self._stop_event
         if ev is not None:
             ev.set()
@@ -376,6 +578,12 @@ class SyncTab(object):
                     self._progress = {}
                     self._status = res.status
                     self._message = self._run_summary(res)
+                try:
+                    notify_win.notify(
+                        "同步完成" if res.status == "done" else "同步结束",
+                        self._run_summary(res), error=(res.status != "done"))
+                except Exception:
+                    pass
                 if res.status != "done":
                     self._log_line("同步结束（%s）：%s" % (res.status, self._run_summary(res)))
             except state_db.TaskLockedError:
@@ -401,6 +609,158 @@ class SyncTab(object):
             if self._status in ("comparing", "running"):
                 self._status = "stopping"
                 self._message = "正在停止（等当前文件收尾）…"
+
+    # ---------- 清理备份独有 ----------
+
+    # ---------- 实时监控（只盯左端本地目录）----------
+
+    def _realtime_active(self):
+        return self._realtime_watcher is not None
+
+    def start_realtime(self):
+        if self._realtime_watcher is not None:
+            return False, "已经在实时监控"
+        if self._is_busy():
+            return False, "正在运行，稍后再试"
+        job = self._persist_options()
+        if not job.get("pairs"):
+            return False, "请先添加目录对"
+        roots = []
+        for p in job["pairs"]:
+            if p["left"]["kind"] == "local":
+                path = p["left"]["path"]
+                if path and os.path.isdir(path):
+                    roots.append(path)
+        if not roots:
+            return False, "实时监控只支持左端（源）是本地目录的同步任务"
+        self._realtime_job = job
+        self._realtime_profiles = self._profiles()
+        self._realtime_retry = self._int_of(getattr(self._host, "retry_count", None), 0) \
+            if getattr(self._host, "retry_count", None) is not None else 0
+        self._realtime_timeout = self._int_of(getattr(self._host, "ftp_timeout", None), 10) \
+            if getattr(self._host, "ftp_timeout", None) is not None else 10
+        self._realtime_event.clear()
+        try:
+            watcher = sync_realtime.RealtimeWatcher(
+                roots, self._on_realtime_change, debounce_s=2.0,
+                log=self._log_line)
+            watcher.start()
+        except Exception as e:              # noqa: BLE001
+            return False, "启动实时监控失败：%s" % e
+        self._realtime_watcher = watcher
+        with self._lock:
+            self._status = "watching"
+            self._message = "实时监控中（左端本地目录有变化时自动同步；停止前不能手动对比）"
+            self._progress = {}
+        self._realtime_thread = threading.Thread(
+            target=self._realtime_worker, name="sync-realtime-worker", daemon=True)
+        self._realtime_thread.start()
+        self._log_line("实时监控已启动：%s" % "；".join(roots))
+        return True, ""
+
+    def stop_realtime(self):
+        watcher = self._realtime_watcher
+        if watcher is None:
+            return False, "没有在实时监控"
+        self._realtime_watcher = None
+        try:
+            watcher.stop()
+        except Exception:
+            pass
+        self._realtime_event.set()
+        th = self._realtime_thread
+        if th is not None and th is not threading.current_thread():
+            th.join(timeout=5.0)
+        self._realtime_thread = None
+        with self._lock:
+            if self._status == "watching":
+                self._status = "idle"
+                self._message = "实时监控已停止"
+            elif self._status in ("running", "stopping"):
+                self._message = "实时监控已停止（当前这次同步会收尾）"
+        self._log_line("实时监控已停止")
+        return True, ""
+
+    def _on_realtime_change(self):
+        if self._is_busy():
+            return
+        self._realtime_event.set()
+
+    def _realtime_worker(self):
+        while self._realtime_watcher is not None:
+            if not self._realtime_event.wait(0.5):
+                continue
+            self._realtime_event.clear()
+            if self._realtime_watcher is None:
+                break
+            if self._is_busy():
+                continue
+            job = self._realtime_job
+            profiles = self._realtime_profiles or []
+            if job is None:
+                break
+            stop_ev = threading.Event()
+            self._stop_event = stop_ev
+            with self._lock:
+                self._status = "running"
+                self._message = "实时同步中…"
+                self._result = None
+                self._progress = {}
+            try:
+                eng = sync_core.SyncEngine(
+                    self._db, log=self._log_line, retry_count=self._realtime_retry,
+                    ftp_timeout=self._realtime_timeout)
+                plan = eng.build_plan(job, profiles, stop_event=stop_ev,
+                                      progress=self._on_progress)
+                res = eng.execute(job, plan, profiles, stop_event=stop_ev,
+                                  progress=self._on_progress)
+                with self._lock:
+                    self._plan = plan
+                    self._plan_valid = False
+                    self._result = res
+                    self._progress = {}
+                    self._status = "watching"
+                    self._message = "实时监控中：上次同步 " + self._run_summary(res)
+                self._log_line("实时同步结束：" + self._run_summary(res))
+            except state_db.TaskLockedError:
+                self._log_line("实时同步跳过：已有任务在运行")
+                with self._lock:
+                    self._status = "watching"
+                    self._message = "实时监控中（上次触发时另一个任务在跑，已跳过）"
+            except sync_core.SyncError as e:
+                self._log_line("实时同步失败：%s" % e)
+                with self._lock:
+                    self._status = "watching"
+                    self._message = "实时监控中：上次同步失败：%s" % e
+            except Exception as e:          # noqa: BLE001
+                self._log_line("实时同步异常：%s" % e)
+                with self._lock:
+                    self._status = "watching"
+                    self._message = "实时监控中：上次同步异常：%s" % e
+            finally:
+                self._realtime_event.clear()
+        with self._lock:
+            if self._status == "watching":
+                self._status = "idle"
+                self._message = "实时监控已停止"
+
+    def _on_realtime(self):
+        if self._realtime_watcher is not None:
+            self.stop_realtime()
+            return
+        if self._is_busy():
+            return
+        job = self._preview_job()
+        if job.get("allow_delete") and job.get("variant") in ("mirror", "two-way", "custom"):
+            if not messagebox.askyesno(
+                    "实时监控",
+                    "实时监控会按当前设置自动执行；你开了「允许删除」，\n"
+                    "所以源端删除/镜像删除会不经再次确认就执行（文件仍会进版本目录）。\n\n"
+                    "确定开始吗？"):
+                return
+        ok, msg = self.start_realtime()
+        if not ok:
+            messagebox.showerror("实时监控", msg)
 
     # ---------- 清理备份独有 ----------
 
@@ -542,7 +902,9 @@ class SyncTab(object):
         busy = status in ("comparing", "running", "stopping")
         cleanup = self.cleanup_candidates() if (plan is not None and valid and not stale) else []
         text = self._status_text(status, message, progress)
-        can_start = bool(plan is not None and valid and not stale and not busy)
+        realtime = self._realtime_watcher is not None
+        can_start = bool(plan is not None and valid and not stale and not busy
+                         and not realtime)
         return {
             "status": status, "message": message, "text": text,
             "stale": stale, "plan_valid": valid,
@@ -551,14 +913,17 @@ class SyncTab(object):
             "result": result.to_dict() if result is not None else None,
             "progress": progress,
             "pairs": self.pairs(),
-            "can_compare": not busy, "can_start": can_start,
-            "can_stop": busy, "can_edit": not busy,
-            "can_cleanup": bool(can_start and cleanup),
+            "can_compare": not busy and not realtime, "can_start": can_start,
+            "can_stop": busy, "can_edit": not busy and not realtime,
+            "can_cleanup": bool(can_start and not realtime and cleanup),
+            "realtime": realtime, "can_realtime": (not busy) or realtime,
             "cleanup_items": [{"pair_id": c["pair_id"], "rel": c["rel"],
                                "size": c["size"]} for c in cleanup[:500]],
             "cleanup_total": len(cleanup),
             "variant": _LABEL_TO_VARIANT.get(self.sync_variant.get(), "backup"),
             "custom_rules": self.custom_rules(),
+            "jobs": self.job_list(),
+            "active_job": self._doc.get("active", ""),
             "page": {"offset": self._page_offset, "limit": self._page_size,
                      "category": self._page_category},
             "log": self._public_log(120),
@@ -627,18 +992,44 @@ class SyncTab(object):
 
         # ---- ① 目录对 ----
         pg = ttkbootstrap.Labelframe(main, text="目录对（左端 = 源 / 备份来源，右端 = 备份 / 目标）")
-        pg.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        pg.grid(row=0, column=0, sticky="ew", pady=(0, 4))
         pg.columnconfigure(0, weight=1)
+        jrow = ttkbootstrap.Frame(pg)
+        jrow.grid(row=0, column=0, columnspan=3, sticky="ew", padx=6, pady=(4, 0))
+        ttkbootstrap.Label(jrow, text="同步任务").pack(side="left")
+        self.sync_job_combo = ttk.Combobox(jrow, state="readonly", width=22)
+        self.sync_job_combo.pack(side="left", padx=(4, 8))
+        self.sync_job_combo.bind("<<ComboboxSelected>>", self._on_job_select)
+        self.sync_job_new_btn = ttkbootstrap.Button(
+            jrow, text="新建…", command=self._on_job_new,
+            bootstyle="secondary-outline")
+        self.sync_job_new_btn.pack(side="left", padx=(0, 3))
+        self.sync_job_saveas_btn = ttkbootstrap.Button(
+            jrow, text="另存为…", command=self._on_job_save_as,
+            bootstyle="secondary-outline")
+        self.sync_job_saveas_btn.pack(side="left", padx=(0, 3))
+        self.sync_job_delete_btn = ttkbootstrap.Button(
+            jrow, text="删除", command=self._on_job_delete,
+            bootstyle="secondary-outline")
+        self.sync_job_delete_btn.pack(side="left")
+        self.sync_sched_btn = ttkbootstrap.Button(
+            jrow, text="加入定时任务", command=self._on_schedule_sync,
+            bootstyle="secondary-outline")
+        self.sync_sched_btn.pack(side="left", padx=(8, 0))
+        self.sync_realtime_btn = ttkbootstrap.Button(
+            jrow, text="开始实时监控", command=self._on_realtime,
+            bootstyle="secondary-outline")
+        self.sync_realtime_btn.pack(side="left", padx=(4, 0))
         self.sync_pairs_list = tk.Listbox(
-            pg, height=3, exportselection=False, activestyle="none",
+            pg, height=2, exportselection=False, activestyle="none",
             relief="flat", borderwidth=0, highlightthickness=1)
-        self.sync_pairs_list.grid(row=0, column=0, sticky="ew", padx=(6, 4), pady=4)
+        self.sync_pairs_list.grid(row=1, column=0, sticky="ew", padx=(6, 4), pady=4)
         self._pair_sb = ttkbootstrap.Scrollbar(pg, orient="vertical",
                                                command=self.sync_pairs_list.yview)
-        self._pair_sb.grid(row=0, column=1, sticky="ns", pady=4)
+        self._pair_sb.grid(row=1, column=1, sticky="ns", pady=4)
         self.sync_pairs_list.configure(yscrollcommand=self._pair_sb.set)
         pbtns = ttkbootstrap.Frame(pg)
-        pbtns.grid(row=0, column=2, sticky="ne", padx=6, pady=4)
+        pbtns.grid(row=1, column=2, sticky="ne", padx=6, pady=4)
         self.sync_add_pair_btn = ttkbootstrap.Button(
             pbtns, text="添加目录对…", command=self._on_add_pair,
             bootstyle="secondary-outline")
@@ -654,7 +1045,7 @@ class SyncTab(object):
 
         # ---- ② 同步设置 ----
         og = ttkbootstrap.Labelframe(main, text="同步设置")
-        og.grid(row=1, column=0, sticky="ew", pady=(0, 6))
+        og.grid(row=1, column=0, sticky="ew", pady=(0, 4))
         r1 = ttkbootstrap.Frame(og)
         r1.pack(fill="x", padx=6, pady=(4, 0))
         ttkbootstrap.Label(r1, text="模式").pack(side="left")
@@ -667,7 +1058,7 @@ class SyncTab(object):
         ttkbootstrap.Spinbox(r1, from_=config.SYNC_TOLERANCE_RANGE[0],
                              to=config.SYNC_TOLERANCE_RANGE[1], width=5,
                              textvariable=self.sync_tolerance).pack(side="left", padx=(4, 10))
-        ttkbootstrap.Label(r1, text="并发(仅本地)").pack(side="left")
+        ttkbootstrap.Label(r1, text="并发(复制)").pack(side="left")
         ttkbootstrap.Spinbox(r1, from_=config.SYNC_THREADS_RANGE[0],
                              to=config.SYNC_THREADS_RANGE[1], width=3,
                              textvariable=self.sync_threads).pack(side="left", padx=(4, 0))
@@ -698,7 +1089,7 @@ class SyncTab(object):
 
         # ---- ③ 操作 + 进度 + 状态 ----
         ag = ttkbootstrap.Frame(main)
-        ag.grid(row=2, column=0, sticky="ew", pady=(0, 6))
+        ag.grid(row=2, column=0, sticky="ew", pady=(0, 4))
         ab = ttkbootstrap.Frame(ag)
         ab.pack(fill="x")
         self.sync_compare_btn = ttkbootstrap.Button(
@@ -727,7 +1118,7 @@ class SyncTab(object):
 
         # ---- ④ 计划 ----
         sg = ttkbootstrap.Labelframe(main, text="计划（先对比；确认后才会执行）")
-        sg.grid(row=3, column=0, sticky="nsew", pady=(0, 6))
+        sg.grid(row=3, column=0, sticky="nsew", pady=(0, 4))
         main.rowconfigure(3, weight=1)
         sg.columnconfigure(0, weight=1)
         top = ttkbootstrap.Frame(sg)
@@ -782,6 +1173,7 @@ class SyncTab(object):
 
         self._built = True
         self._refresh_pairs_list()
+        self._refresh_job_combo()
         self.root.after(_TICK_MS, self._tick)
 
     # ---------- 目录对列表 / 对话框 ----------
@@ -805,6 +1197,67 @@ class SyncTab(object):
         if self._is_busy():
             return
         self._pair_dialog(None)
+
+    def _on_job_select(self, _event=None):
+        name = self.sync_job_combo.get()
+        job = self._job_by_name(name)
+        if job is None:
+            return
+        ok, msg = self.select_job(job["id"])
+        if not ok:
+            messagebox.showerror("同步任务", msg)
+            self._refresh_job_combo()
+
+    def _on_job_new(self):
+        if self._is_busy():
+            return
+        name = simpledialog.askstring("新建同步任务", "任务名：", parent=self.root)
+        if name is None:
+            return
+        ok, msg = self.new_job(name)
+        if not ok:
+            messagebox.showerror("新建同步任务", msg)
+
+    def _on_job_save_as(self):
+        if self._is_busy():
+            return
+        initial = self._active_job().get("name", "") + " 副本"
+        name = simpledialog.askstring("另存为同步任务", "任务名：",
+                                      initialvalue=initial, parent=self.root)
+        if name is None:
+            return
+        ok, msg = self.save_job_as(name)
+        if not ok:
+            messagebox.showerror("另存为同步任务", msg)
+
+    def _on_job_delete(self):
+        if self._is_busy():
+            return
+        job = self._active_job()
+        if len(self._doc.get("jobs", [])) <= 1:
+            messagebox.showinfo("删除同步任务", "至少保留一个同步任务")
+            return
+        if not messagebox.askyesno(
+                "删除同步任务",
+                "删除同步任务「%s」？\n\n它的目录对设置和同步记录会被删除（两端文件不受影响）。"
+                % job.get("name", "")):
+            return
+        ok, msg = self.delete_job(job["id"])
+        if not ok:
+            messagebox.showerror("删除同步任务", msg)
+
+    def _on_schedule_sync(self):
+        if self._is_busy():
+            return
+        ok, msg = self.schedule_job()
+        if ok:
+            messagebox.showinfo(
+                "定时任务",
+                "已加入「定时任务」页：%s\n\n"
+                "时间默认是每天 02:30；要改时间/启停，到「定时任务」页编辑即可。"
+                % msg)
+        else:
+            messagebox.showerror("定时任务", msg)
 
     def _on_edit_pair(self):
         if self._is_busy():
@@ -1277,6 +1730,21 @@ class SyncTab(object):
             for b in (self.sync_add_pair_btn, self.sync_edit_pair_btn,
                       self.sync_remove_pair_btn):
                 self._set_enabled(b, st.get("can_edit"))
+            for b in (self.sync_job_new_btn, self.sync_job_saveas_btn,
+                      self.sync_job_delete_btn):
+                self._set_enabled(b, st.get("can_edit"))
+            self._set_enabled(self.sync_sched_btn, st.get("can_edit"))
+            self._set_enabled(self.sync_realtime_btn, st.get("can_realtime"))
+            try:
+                self.sync_realtime_btn.configure(
+                    text=("停止实时监控" if st.get("realtime") else "开始实时监控"))
+            except Exception:
+                pass
+            try:
+                self.sync_job_combo.configure(
+                    state=("readonly" if st.get("can_edit") else "disabled"))
+            except Exception:
+                pass
             # 进度条
             prog = st.get("progress") or {}
             pct = 0.0

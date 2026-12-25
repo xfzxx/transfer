@@ -88,7 +88,7 @@ MAX_LOG_LINES = 1000
 
 # 程序版本（窗口标题 / 「关于」/ 诊断包共用这一份）。以前标题里写死 "v2.4"，
 # 换了包版本号也不会变；集中到这里之后，改版本只需改这一行。
-APP_VERSION = "2.6.1"
+APP_VERSION = "2.7.0"
 
 # ===================== 阶段1：线程安全 UI 通道参数 =====================
 # 【回滚开关】置 False 即整体退回"后台线程直接 root.after"的旧行为。
@@ -1511,6 +1511,13 @@ def _clean_schedule(d):
         # （`_apply_ux_state_dict`）逐项验，两份验证必然漂移 —— 一份就够。
         "params": params,
     }
+    # 【同步】同步计划任务：kind='sync' + job=同步任务名。传输任务没有这两个键。
+    if d.get("kind") == "sync":
+        job = d.get("job")
+        if not isinstance(job, str) or not job.strip():
+            return None
+        out["kind"] = "sync"
+        out["job"] = job.strip()
     # 运行痕迹：读回来只为显示与"上次任务怎么了"的提示，验得浅一点，
     # 但**类型不对就丢掉**（不是留着让界面去炸）。
     for k in ("last_run", "last_log", "last_status"):
@@ -1690,7 +1697,7 @@ def schtasks_task_name(name):
     return "%s\\%s" % (SCHEDULE_TOP_FOLDER, name)
 
 
-def schtasks_run_command(exe_path, name, script=None):
+def schtasks_run_command(exe_path, name, script=None, kind="transfer"):
     """`/TR` 的值：`"<exe>" [ "<脚本>" ] --run-task "<名字>"`（**一个** argv 元素）。
 
     【`script` 是给"从源码跑"用的】打包好的 exe 直接就是 `<exe> --run-task X`
@@ -1703,7 +1710,7 @@ def schtasks_run_command(exe_path, name, script=None):
     parts = [_win_arg(exe_path)]
     if script is not None:
         parts.append(_win_arg(script))
-    parts += ["--run-task", _win_arg(name)]
+    parts += ["--run-sync" if kind == "sync" else "--run-task", _win_arg(name)]
     return " ".join(parts)
 
 
@@ -1720,8 +1727,10 @@ def schtasks_create_args(exe_path, rec, script=None):
     没有 `/F` 会被"任务已存在"顶回来。
     """
     trig = rec["trigger"]
+    kind = rec.get("kind") or "transfer"
+    arg_name = rec.get("job") if kind == "sync" else rec["name"]
     args = ["schtasks", "/Create", "/TN", schtasks_task_name(rec["name"]),
-            "/TR", schtasks_run_command(exe_path, rec["name"], script), "/F"]
+           "/TR", schtasks_run_command(exe_path, arg_name, script, kind), "/F"]
     t = trig["type"]
     if t == "daily":
         args += ["/SC", "DAILY", "/ST", trig["time"]]

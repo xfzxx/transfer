@@ -436,14 +436,18 @@ class FtpEndpoint(object):
         self.root = (raw.rstrip("/") or "/") if raw else "/"
         self._log = log or (lambda m: None)
         self._timeout = timeout
-        self._conn = None
+        # 每线程一条连接（并发复制时各用各的）；close() 时统一关掉。
+        self._tls = threading.local()
+        self._conns = []
+        self._conns_lock = threading.Lock()
 
     def describe(self):
         return "FTP %s%s" % (self.profile.get("host", "?"), self.root)
 
     def _get_conn(self):
-        if self._conn is not None:
-            return self._conn
+        conn = getattr(self._tls, "conn", None)
+        if conn is not None:
+            return conn
         if not self.profile:
             raise SyncError("FTP 配置不存在：%r（请先在设置页新建/选择配置）" % self.profile_name)
         host = self.profile.get("host") or ""
@@ -455,16 +459,20 @@ class FtpEndpoint(object):
             timeout=self._timeout, log_callback=self._log,
             tls_mode=self.profile.get("tls_mode", "none"),
             allow_selfsigned=self.profile.get("allow_selfsigned", False))
-        self._conn = conn
+        self._tls.conn = conn
+        with self._conns_lock:
+            self._conns.append(conn)
         return conn
 
     def close(self):
-        conn, self._conn = self._conn, None
-        if conn is not None:
+        with self._conns_lock:
+            conns, self._conns = self._conns, []
+        for conn in conns:
             try:
                 conn.close()
             except Exception:
                 pass
+        self._tls = threading.local()
 
     def validate(self):
         conn = self._get_conn()
@@ -604,15 +612,17 @@ class SftpEndpoint(object):
         self.root = (raw.rstrip("/") or "/") if raw else "/"
         self._log = log or (lambda m: None)
         self._timeout = timeout
-        self._client = None
-        self._sftp = None
+        self._tls = threading.local()
+        self._conns = []
+        self._conns_lock = threading.Lock()
 
     def describe(self):
         return "SFTP %s%s" % (self.profile.get("host", "?"), self.root)
 
     def _get_conn(self):
-        if self._sftp is not None:
-            return self._sftp
+        sftp = getattr(self._tls, "sftp", None)
+        if sftp is not None:
+            return sftp
         if paramiko is None:
             raise SyncError("使用 SFTP 需要安装 paramiko：pip install -r requirements.txt")
         if not self.profile:
@@ -635,23 +645,25 @@ class SftpEndpoint(object):
         except Exception as e:              # noqa: BLE001
             raise SyncError("连接 SFTP 失败（%s:%s）：%s" % (
                 host, self.profile.get("port") or 22, e)) from e
-        self._client = client
-        self._sftp = sftp
+        self._tls.sftp = sftp
+        self._tls.client = client
+        with self._conns_lock:
+            self._conns.append((client, sftp))
         return sftp
 
     def close(self):
-        sftp, self._sftp = self._sftp, None
-        client, self._client = self._client, None
-        if sftp is not None:
+        with self._conns_lock:
+            conns, self._conns = self._conns, []
+        for client, sftp in conns:
             try:
                 sftp.close()
             except Exception:
                 pass
-        if client is not None:
             try:
                 client.close()
             except Exception:
                 pass
+        self._tls = threading.local()
 
     def validate(self):
         sftp = self._get_conn()
@@ -1335,9 +1347,7 @@ class SyncEngine(object):
                 workers = max(1, min(int(job.get("threads") or 1), 8))
                 parallel, serial = [], []
                 for it in ordered:
-                    if (it.action in (R.ACT_COPY_L2R, R.ACT_COPY_R2L)
-                            and endpoints[it.pair_id][0].kind == "local"
-                            and endpoints[it.pair_id][1].kind == "local"):
+                    if it.action in (R.ACT_COPY_L2R, R.ACT_COPY_R2L):
                         parallel.append(it)
                     else:
                         serial.append(it)

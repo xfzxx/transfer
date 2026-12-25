@@ -271,3 +271,16 @@ def test_ftp_endpoint_passes_tls_settings(monkeypatch):
     assert captured["tls_mode"] == "explicit"
     assert captured["allow_selfsigned"] is True
     assert captured["timeout"] == 7
+
+
+def test_ftp_parallel_upload_uses_threads(ftp_env):
+    env = ftp_env
+    for i in range(6):
+        write(env.local / ("f%02d.dcm" % i), b"data-%d" % i, 1000 + i)
+    job = env.job(threads=3)
+    plan, res = env.run(job)
+    assert res.status == "done" and res.copied == 6 and res.failed == 0
+    for i in range(6):
+        assert (env.ftp_root / "backup" / ("f%02d.dcm" % i)).read_bytes() \
+            == b"data-%d" % i
+    assert len(env.db.load_sync_state("p-1")) == 6

@@ -425,11 +425,15 @@ class WebBridge(object):
             if rec is None:
                 raise ValueError("请先在列表里选一条任务。")
             initial = dict(rec)
-        try:
-            params = sched._collect_task_params()
-            preview = sched._params_preview(params)
-        except Exception:                               # noqa: BLE001 — 取不到预览不该拦住建表单
-            params, preview = {}, ""
+        if initial.get("kind") == "sync":
+            params = dict(initial.get("params") or {})
+            preview = "同步任务：%s（按同步页当前任务设置执行）" % initial.get("job", "")
+        else:
+            try:
+                params = sched._collect_task_params()
+                preview = sched._params_preview(params)
+            except Exception:                           # noqa: BLE001 — 取不到预览不该拦住建表单
+                params, preview = {}, ""
         return {"initial": self._jsonable(initial),
                 "params": self._jsonable(params),
                 "preview": preview,
@@ -917,6 +921,18 @@ class WebBridge(object):
             return {"ok": bool(ok), "error": msg}
         if action == "sync_custom_rules_save":
             ok, msg = app._sync.save_custom_rules(payload.get("rules") or {})
+            return {"ok": bool(ok), "error": msg}
+        if action == "sync_job_select":
+            ok, msg = app._sync.select_job(payload.get("job_id") or "")
+            return {"ok": bool(ok), "error": msg}
+        if action == "sync_job_new":
+            ok, msg = app._sync.new_job(payload.get("name") or "")
+            return {"ok": bool(ok), "error": msg}
+        if action == "sync_job_save_as":
+            ok, msg = app._sync.save_job_as(payload.get("name") or "")
+            return {"ok": bool(ok), "error": msg}
+        if action == "sync_job_delete":
+            ok, msg = app._sync.delete_job(payload.get("job_id") or None)
             return {"ok": bool(ok), "error": msg}
         raise ValueError("未知语义动作：%r" % (action,))
 
@@ -1788,6 +1804,10 @@ def main(argv=None):
     #   这里不分派的话，到点只会弹出一个界面，任务等于没跑，而界面上那条任务
     #   看起来一切正常。**必须排在任何 GUI 动作之前**（含单实例互斥、耦合检查的
     #   弹框路径、`build()` 装替身）。
+    import sync_cli
+    _sync_name = sync_cli.parse_run_sync_arg(argv)
+    if _sync_name is not None:
+        return sync_cli.run_sync_job(_sync_name)
     if sched_tab._parse_run_task_arg(argv) is not None:
         import file_transfer
         return file_transfer.run_headless(sched_tab._parse_run_task_arg(argv))

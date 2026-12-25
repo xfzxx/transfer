@@ -312,7 +312,7 @@ class ScheduleDialog(tk.Toplevel):
         self.date_entry.insert(0, trig.get("date", ""))
 
         # ---- 参数预览（只读，来自调用方）----
-        tk.Label(self, text="这个任务会用到的传输设置（保存那一刻的「传输」页）:",
+        tk.Label(self, text="这个任务会用到的设置（保存那一刻的页面）:",
                  anchor="w", fg="#666666").pack(fill="x", padx=12, pady=(10, 0))
         tk.Label(self, text=params_preview or "（未从界面取到任何参数）",
                  anchor="w", justify="left", fg="#666666",

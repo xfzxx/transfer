@@ -59,6 +59,9 @@ pywebview==6.2.1
 # LGPL-2.1；连同它依赖的 cryptography / bcrypt / pynacl 一起装。测试环境 2026-12-25 实测 5.1.0。
 paramiko==5.1.0
 
+# 【同步三期】实时同步（监控本地目录变化；Apache-2.0；懒导入：没有它只影响实时监控）。
+watchdog==7.1.1
+
 # ============ 构建 exe 需要（运行不需要）============
 
 # 打包必须用它自带的 文件传输工具.spec，不能手敲 pyinstaller -F

@@ -683,3 +683,37 @@ $py = "D:\AI\08-env\python312\python.exe"
 - Tk 真实窗口装配冒烟：双向首轮同步 → 两端都改 → 冲突 → `set_conflict_choice(...,"both")` → 执行 →
   两侧都出现原名（左端内容）与 `.conflict-<时间戳>` 副本（右端内容），状态 done
 - `requirements.txt` 新增 `paramiko==5.1.0`（运行期，懒导入）；`requirements-dev.txt` 仍只有 `pyftpdlib` 等测试依赖
+
+---
+
+## 15. 三期实施记录（2026-12-25，版本 2.7.0）
+
+### 15.1 已实现
+
+| 项 | 实现 | 验证 |
+|---|---|---|
+| 命名同步任务 | `SyncTab` 增加 新建 / 另存为 / 删除 / 切换（`select_job` 等）；任务名唯一、非法字符沿用原规则；另存为会生成新的任务 id 与目录对 id（基线从头开始）；Tk 用任务下拉框 + 对话框，Web 用下拉框 + `askText` + 语义动作 `sync_job_select/new/save_as/delete` | Tk 真窗口冒烟（新建/另存/切换）；绑定检查 0/0 |
+| 命令行 | 新 `sync_cli.py`：`--run-sync <任务名>`（也认 `--run-sync=名字`）；不建窗口、直接调引擎；退出码沿用 0/1/2/3/4；日志写 `data\.ftp_transfer_logs\sync-<任务>.log`；写回对应同步计划任务的上次结果 | `tests/test_sync_cli.py` 7 例 |
+| 接入 Windows 定时任务 | 同步页「加入定时任务」→ 生成 `kind="sync"` 的定时任务记录（默认每天 02:30，名字 `同步-<同步任务名>`），复用现有 `sched_tab` 注册/`schtasks`；`config.schtasks_run_command` 对同步任务用 `--run-sync <job>`；`定时任务` 页可编辑时间/启停/删除；编辑同步任务时不覆盖它的 job/params | 记录清洗 / argv 断言在 `test_sync_cli.py`；未在真实系统计划任务里跑过到点触发 |
+| 实时同步 | 新 `sync_realtime.py`（watchdog 7.1.1，Apache-2.0）：递归监控**左端本地目录**，防抖 2 秒后自动跑一次 compare+execute；只盯左端；忽略 `.transfer_versions`/临时文件/`.part`；同步运行期间的变化会在结束后丢弃（不循环触发）；实时监控期间禁止手动对比/编辑；开始前若开了「允许删除」会再次确认 | `tests/test_sync_realtime.py` 2 例（PollingObserver）；Tk 冒烟：源端新增文件 → 自动复制到右端；停止后状态回 idle |
+| 并发扩大 | `threads` 现在对**所有复制动作**生效（本地/FTP/SFTP）；FTP/SFTP 端点改为每线程一条连接（线程本地 + 统一 close），删除/改名/保留两份仍串行；界面标签改「并发(复制)」 | FTP 3 线程 6 文件集成测试；SFTP keep-both 仍通过；原有本地线程测试 |
+| 通知 | 手动同步结束调 `notify_win.notify`（成功/失败）；无头 CLI 结束也发；实时同步不弹通知（避免刷屏） | 冒烟/代码路径；没有自动断言（系统托盘无法在 CI 验） |
+
+### 15.2 仍未做 / 已知边界
+
+- **空目录删除**：仍未做（镜像/双向不会删除目标端多出来的空目录；只创建缺失的空目录）。
+- **实时同步只盯左端本地目录**：右端改动不会触发；左端是 FTP/SFTP 的同步任务不能开实时监控；没有常驻服务/开机自启（仅界面打开时）。
+- **FTP/SFTP 的真实服务器现场验证**：仍未跑；FTPS/SFTP 均有真实协议代码但只用假客户端/本机明文 FTP 验证过。
+- **file id 级重命名检测**：仍是内容哈希启发式；改名并改内容/时间识别不出。
+- **版本目录自动清理**：没有保留期/自动回收。
+- **同步页的 FTP/SFTP 远程目录浏览**：仍是手填。
+- 定时同步默认每天 02:30，没有在「加入定时任务」时就地选时间（到「定时任务」页改）；真实 plan 任务到点执行未在本轮实测。
+
+### 15.3 本次验证结果（2026-12-25 实跑）
+
+- `python -m pytest -q` → **260 passed**
+- `python -m ruff check .` → All checks passed
+- `python tools/check_bindings.py` → ERROR 0 / WARN 0
+- `node --check web/app.js` → 通过
+- Tk 真窗口冒烟：命名任务新建/另存/切换、实时监控触发复制、停止监控均通过
+- 版本号 `config.APP_VERSION` 2.6.1 → **2.7.0**（安装包名与 exe 版本资源随之）

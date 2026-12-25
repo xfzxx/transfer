@@ -655,10 +655,15 @@ class SchedTab(object):
         if rec is None:
             messagebox.showwarning("编辑定时任务", "请先在列表里选一条任务。")
             return
-        params = self._collect_task_params()
+        if rec.get("kind") == "sync":
+            params = dict(rec.get("params") or {})
+            preview = "同步任务：%s（按同步页当前任务设置执行）" % rec.get("job", "")
+        else:
+            params = self._collect_task_params()
+            preview = self._params_preview(params)
         dlg = ui_dialogs.ScheduleDialog(
             self.root, initial=rec, params=params,
-            params_preview=self._params_preview(params))
+            params_preview=preview)
         self.root.wait_window(dlg)
         if dlg.result is None:
             return

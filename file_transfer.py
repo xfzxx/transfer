@@ -1278,6 +1278,10 @@ def run_headless(task_name):
 if __name__ == "__main__":
     # 【顺序】无头必须排在 GUI 的一切之前：耦合检查的 GUI 分支会建 Tk 并弹框，
     #   而计划任务里没有人点那个框。
+    import sync_cli
+    _sync_name = sync_cli.parse_run_sync_arg(sys.argv[1:])
+    if _sync_name is not None:
+        sys.exit(sync_cli.run_sync_job(_sync_name))
     _headless_name = sched_tab._parse_run_task_arg(sys.argv[1:])
     if _headless_name is not None:
         sys.exit(run_headless(_headless_name))

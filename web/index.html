@@ -274,6 +274,15 @@
           <button class="btn btn-outline" data-click="sync_remove_pair_btn">删除</button>
         </div>
       </div>
+      <div class="row">
+        <span class="lbl">同步任务</span>
+        <select class="input" id="sync-job-select"></select>
+        <button class="btn btn-outline" id="sync_job_new_btn">新建…</button>
+        <button class="btn btn-outline" id="sync_job_saveas_btn">另存为…</button>
+        <button class="btn btn-outline" id="sync_job_delete_btn">删除</button>
+        <button class="btn btn-outline" data-click="sync_sched_btn">加入定时任务</button>
+        <button class="btn btn-outline" data-click="sync_realtime_btn" id="sync_realtime_btn">开始实时监控</button>
+      </div>
       <ul class="list" id="sync-pair-list"></ul>
     </div>
 
@@ -296,7 +305,7 @@
         </select>
         <span class="lbl">容差(秒)</span>
         <input class="input input-num" type="number" min="0" max="3600" data-var="sync_tolerance">
-        <span class="lbl">并发(仅本地)</span>
+        <span class="lbl">并发(复制)</span>
         <input class="input input-num" type="number" min="1" max="8" data-var="sync_threads">
       </div>
       <div class="row">

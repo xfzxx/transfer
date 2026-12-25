@@ -1667,6 +1667,32 @@ function renderSync() {
   setDis("#sync_edit_pair_btn", !s.can_edit);
   setDis("#sync_custom_rules_btn", !s.can_edit);
   setDis("#sync_filter_btn", !s.can_edit);
+  setDis("#sync_job_new_btn", !s.can_edit);
+  setDis("#sync_job_saveas_btn", !s.can_edit);
+  setDis("#sync_job_delete_btn", !s.can_edit);
+  setDis("#sync_realtime_btn", !s.can_realtime);
+  const rtBtn = $("#sync_realtime_btn");
+  if (rtBtn) rtBtn.textContent = s.realtime ? "停止实时监控" : "开始实时监控";
+
+  /* 同步任务下拉 */
+  const jobSel = $("#sync-job-select");
+  if (jobSel) {
+    const jobs = s.jobs || [];
+    const jsig = jobs.map((j) => j.id + ":" + j.name).join("|")
+      + "|" + (s.active_job || "");
+    if (jobSel.dataset.sig !== jsig) {
+      jobSel.dataset.sig = jsig;
+      jobSel.innerHTML = "";
+      jobs.forEach((j) => {
+        const o = document.createElement("option");
+        o.value = j.id;
+        o.textContent = j.name;
+        jobSel.appendChild(o);
+      });
+      jobSel.value = s.active_job || "";
+    }
+    jobSel.disabled = !s.can_edit;
+  }
 
   /* 目录对列表（字符串来自后端 Listbox 模型；选中态也由后端 select_list 维护） */
   const m = wmodel("sync_pairs_list");
@@ -1972,6 +1998,45 @@ function bindSync() {
     const s = (state && state.sync) || {};
     if (s.can_edit === false) return;
     openSyncPairForm(null);
+  });
+  $("#sync-job-select").addEventListener("change", async () => {
+    const res = await semantic("sync_job_select", {
+      job_id: $("#sync-job-select").value,
+    }, true);
+    if (!res || res.ok !== true) toast((res && res.error) || "切换失败");
+  });
+  $("#sync_job_new_btn").addEventListener("click", async () => {
+    const s = (state && state.sync) || {};
+    if (s.can_edit === false) return;
+    const name = await askText("新建同步任务", "任务名：", "");
+    if (name === null || name === undefined || !String(name).trim()) return;
+    const res = await semantic("sync_job_new", { name: String(name).trim() }, true);
+    if (!res || res.ok !== true) toast((res && res.error) || "新建失败");
+    else toast("已新建同步任务");
+  });
+  $("#sync_job_saveas_btn").addEventListener("click", async () => {
+    const s = (state && state.sync) || {};
+    if (s.can_edit === false) return;
+    const cur = (s.jobs || []).find((j) => j.id === s.active_job);
+    const initial = cur ? (cur.name + " 副本") : "";
+    const name = await askText("另存为同步任务", "任务名：", initial);
+    if (name === null || name === undefined || !String(name).trim()) return;
+    const res = await semantic("sync_job_save_as", { name: String(name).trim() }, true);
+    if (!res || res.ok !== true) toast((res && res.error) || "另存失败");
+    else toast("已另存为同步任务");
+  });
+  $("#sync_job_delete_btn").addEventListener("click", async () => {
+    const s = (state && state.sync) || {};
+    if (s.can_edit === false) return;
+    if ((s.jobs || []).length <= 1) { toast("至少保留一个同步任务"); return; }
+    const cur = (s.jobs || []).find((j) => j.id === s.active_job);
+    if (!window.confirm("删除同步任务「" + ((cur && cur.name) || "") +
+      "」？它的目录对设置和同步记录会被删除（两端文件不受影响）。")) return;
+    const res = await semantic("sync_job_delete", {
+      job_id: s.active_job || "",
+    }, true);
+    if (!res || res.ok !== true) toast((res && res.error) || "删除失败");
+    else toast("已删除同步任务");
   });
   $("#sync_edit_pair_btn").addEventListener("click", () => {
     const s = (state && state.sync) || {};
