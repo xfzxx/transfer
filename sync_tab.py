@@ -610,7 +610,7 @@ class SyncTab(object):
                     self._plan_valid = True
                     self._cleanup_list = [
                         {"pair_id": it.pair_id, "rel": it.rel, "size": it.r_size}
-                        for it in plan.items
+                        for it in plan.real_items
                         if plan.job.get("variant") == "backup"
                         and it.category in (R.CAT_RIGHT_ONLY,
                                             R.CAT_RIGHT_AFTER_LEFT_DELETE)]
@@ -931,7 +931,7 @@ class SyncTab(object):
         a = plan.action_counts
         parts = [R.CATEGORY_LABELS.get(k, k) + " %d" % v
                  for k, v in sorted(c.items()) if k != R.CAT_EQUAL]
-        head = "共 %d 项（相同 %d）" % (len(plan.items), c.get(R.CAT_EQUAL, 0))
+        head = "共 %d 项（相同 %d）" % (plan.total(), c.get(R.CAT_EQUAL, 0))
         will = []
         if a.get(R.ACT_COPY_L2R):
             will.append("复制 %d" % a[R.ACT_COPY_L2R])

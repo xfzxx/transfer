@@ -975,3 +975,33 @@ web_kit 替身层限制：仍用 Listbox，不引入 Treeview）：
 
 - equal 项懒加载 / 减少逐文件 PlanItem —— 计划段 3.5～4.5x 后未继续。
 - 覆盖类复制原生批处理；FTP/SFTP 复制仍走连接逐文件。
+
+---
+
+## 22. equal 项懒加载（2026-12-25，v2.7.7）
+
+### 22.1 做了什么
+
+- `SyncPlan` 拆成 `_real_items`（差异/冲突/错误，以及 content/custom 回退路径里的相同项）+
+  `_equal_rows`（紧凑 tuple：pair_id、rel、两侧 size/mtime/precision、两侧 file id、baseline_dirty）。
+- `SyncPlan.items` 改为属性：只有真正访问它时才把 `_equal_rows` 物化成 `PlanItem`，并按
+  (目录对顺序, 相对路径) 合并排序；`real_items` 属性只给非懒项。
+- `recount()` / `summary()` / `total()` 不物化 equal 项；`page(hide_equal=True)` 只过滤 `_real_items`；
+  `category="equal"` 或「全部」（`hide_equal=False`）才物化（用户明确要看全部时）。
+- `set_choice()` 用 `_real_items`；`execute` 的工作队列用 `_real_items`，懒 equal 行直接按
+  `result.skipped += len(_equal_rows)` 计数，并在 baseline_dirty 时用 `_row_from_equal(t)` 写基线
+  （不建 PlanItem）。清理备份独有列表与 Tk 摘要改用 `real_items` / `plan.total()`。
+- 只有原生分类路径产出的 equal 行会懒加载；content 比较 / custom 模式回退 Python，仍为真实 PlanItem。
+
+### 22.2 实测与结论（6000 文件 / 60 目录，有基线重复对比）
+
+- `build_plan` 仍然约 **0.13～0.17s**（与 v2.7.6 同一量级）。原因：
+  PlanItem 创建本来只占约 0.02s，equal 项主要成本在扫描 / 基线读取 / 原生数组与 Python 循环，
+  懒加载省掉的不是大头。**这一项没有带来新的计划段加速**，如实记录。
+- 收益在内存与界面：「只看差异」默认不建 equal PlanItem；只有点「全部/相同」或导出 CSV / 测试访问
+  `plan.items` 时才物化；执行时 equal 行不再进工作队列。
+- 全部测试通过（见 §22.3）；没有改变同步语义。
+
+### 22.3 验证
+
+- 本地/FTP/SFTP/CLI/native 等价测试 91 例通过；全量见最终报告

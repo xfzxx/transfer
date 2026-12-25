@@ -175,15 +175,19 @@ class PlanItem(object):
 
 
 class SyncPlan(object):
-    __slots__ = ("job_token", "job", "items", "pair_infos", "dirs_to_create",
+    __slots__ = ("job_token", "job", "_real_items", "_equal_rows", "_items_cache",
+                 "pair_infos", "dirs_to_create",
                  "dirs_to_delete", "baseline_gone", "counts", "action_counts",
                  "created_at", "elapsed_s", "rev")
 
     def __init__(self, job_token, job, items, pair_infos, dirs_to_create,
-                 baseline_gone, created_at, elapsed_s=0.0, dirs_to_delete=None):
+                 baseline_gone, created_at, elapsed_s=0.0, dirs_to_delete=None,
+                 equal_rows=None):
         self.job_token = job_token
         self.job = job
-        self.items = items
+        self._real_items = items
+        self._equal_rows = equal_rows or []
+        self._items_cache = None
         self.pair_infos = pair_infos
         self.dirs_to_create = dirs_to_create
         self.dirs_to_delete = dirs_to_delete or {}
@@ -193,11 +197,37 @@ class SyncPlan(object):
         self.rev = 0
         self.recount()
 
+    @property
+    def items(self):
+        """兼容旧接口：需要时把懒加载的相同项物化成 PlanItem（按目录对、相对路径排序）。"""
+        if self._items_cache is None:
+            if not self._equal_rows:
+                self._items_cache = self._real_items
+            else:
+                merged = list(self._real_items)
+                merged.extend(_equal_row_item(t) for t in self._equal_rows)
+                order = {p.get("id"): i
+                         for i, p in enumerate(self.job.get("pairs", []))}
+                merged.sort(key=lambda it: (order.get(it.pair_id, 9999), it.rel))
+                self._items_cache = merged
+        return self._items_cache
+
+    @property
+    def real_items(self):
+        """非懒加载项（差异/冲突/错误，以及回退路径里的相同项）。"""
+        return self._real_items
+
+    def total(self):
+        return len(self._real_items) + len(self._equal_rows)
+
     def recount(self):
         counts, actions = {}, {}
-        for it in self.items:
+        for it in self._real_items:
             counts[it.category] = counts.get(it.category, 0) + 1
             actions[it.action] = actions.get(it.action, 0) + 1
+        if self._equal_rows:
+            counts[R.CAT_EQUAL] = counts.get(R.CAT_EQUAL, 0) + len(self._equal_rows)
+            actions[R.ACT_NONE] = actions.get(R.ACT_NONE, 0) + len(self._equal_rows)
         self.counts = counts
         self.action_counts = actions
 
@@ -205,7 +235,7 @@ class SyncPlan(object):
         """给一条双向冲突项记下人工选择并换算成动作。返回被改的 PlanItem。"""
         if choice not in R.TWO_WAY_CHOICES:
             raise SyncError("未知的冲突处理方式：%r" % (choice,))
-        for it in self.items:
+        for it in self._real_items:
             if it.pair_id != pair_id or it.rel != rel:
                 continue
             if it.category not in (R.CAT_CONFLICT, R.CAT_TIME_UNKNOWN):
@@ -223,7 +253,7 @@ class SyncPlan(object):
 
     def summary(self):
         return {
-            "job_token": self.job_token, "total": len(self.items),
+            "job_token": self.job_token, "total": self.total(),
             "counts": dict(self.counts), "actions": dict(self.action_counts),
             "pairs": list(self.pair_infos), "created_at": self.created_at,
             "elapsed_s": self.elapsed_s,
@@ -233,11 +263,15 @@ class SyncPlan(object):
         }
 
     def page(self, offset=0, limit=200, category=None, hide_equal=False):
-        rows = self.items
         if category and category != "all":
-            rows = [it for it in rows if it.category == category]
+            if category == R.CAT_EQUAL and self._equal_rows:
+                rows = [it for it in self.items if it.category == category]
+            else:
+                rows = [it for it in self._real_items if it.category == category]
         elif hide_equal:
-            rows = [it for it in rows if it.category != R.CAT_EQUAL]
+            rows = [it for it in self._real_items if it.category != R.CAT_EQUAL]
+        else:
+            rows = self.items
         total = len(rows)
         try:
             offset = max(0, int(offset))
@@ -1231,6 +1265,7 @@ class SyncEngine(object):
         t0 = time.time()
         items, pair_infos, dirs_to_create, baseline_gone = [], [], {}, {}
         dirs_to_delete = {}
+        equal_rows = []
         with self._compare_guard() as (task_id, fin):
             for idx, pair in enumerate(job["pairs"]):
                 if stop_event is not None and stop_event.is_set():
@@ -1243,11 +1278,12 @@ class SyncEngine(object):
                     dirs_to_delete[pair["id"]] = one["dirs_delete"]
                 if one["gone"]:
                     baseline_gone[pair["id"]] = one["gone"]
+                equal_rows.extend(one.get("equal_rows") or ())
                 pair_infos.append(one["info"])
                 fin["total_seen"] = len(items)
         plan = SyncPlan(job_token(job), job, items, pair_infos, dirs_to_create,
                         baseline_gone, _now(), elapsed_s=round(time.time() - t0, 3),
-                        dirs_to_delete=dirs_to_delete)
+                        dirs_to_delete=dirs_to_delete, equal_rows=equal_rows)
         self._log("对比完成：%d 项（%s）" % (
             len(items), ", ".join("%s=%d" % (R.CATEGORY_LABELS.get(k, k), v)
                                   for k, v in sorted(plan.counts.items()))))
@@ -1285,11 +1321,13 @@ class SyncEngine(object):
             self._log("对比 [%s] %s ↔ %s：左 %d 个文件 / 右 %d 个文件" % (
                 pair["id"], left.describe(), right.describe(),
                 len(lres.files), len(rres.files)))
-            pair_items, pair_dirs, gone, pair_dirs_del = self._build_pair_items(
+            (pair_items, pair_dirs, gone, pair_dirs_del,
+             pair_equal) = self._build_pair_items(
                 job, pair, left, right, baseline, lres, rres, stop_event, progress)
             return {
                 "items": pair_items, "dirs": pair_dirs, "gone": gone,
                 "dirs_delete": pair_dirs_del,
+                "equal_rows": pair_equal,
                 "info": {
                     "pair_id": pair["id"],
                     "left": pair["left"], "right": pair["right"],
@@ -1319,6 +1357,7 @@ class SyncEngine(object):
         self._fill_side_file_ids(left, lres, baseline, "l")
         self._fill_side_file_ids(right, rres, baseline, "r")
         items = []
+        equal_rows = []
         rels = sorted(set(lres.files) | set(rres.files))
 
         # 仅大小写不同的跨端同名文件：Windows 本地端会撞在一起。双方都标错误、不执行。
@@ -1402,6 +1441,22 @@ class SyncEngine(object):
                 action = R.action_for(variant, cat, allow_delete=allow_delete,
                                       custom_rules=job.get("custom_rules"))
                 dirty = _baseline_dirty(base_row, left_side, right_side, tol)
+            if (nat is not None and cat == R.CAT_EQUAL
+                    and lhash is None and rhash is None and not reason):
+                equal_rows.append((
+                    pair["id"], rel,
+                    le.size if le is not None else None,
+                    le.mtime if le is not None else None,
+                    le.precision if le is not None else None,
+                    re_.size if re_ is not None else None,
+                    re_.mtime if re_ is not None else None,
+                    re_.precision if re_ is not None else None,
+                    le.file_id if le is not None else None,
+                    re_.file_id if re_ is not None else None,
+                    bool(dirty)))
+                if progress is not None and n and n % 1000 == 0:
+                    progress({"phase": "classify", "pair": 0, "files": n})
+                continue
             item = PlanItem(
                 pair["id"], rel, cat, action, reason,
                 l_size=le.size if le is not None else None,
@@ -1437,7 +1492,7 @@ class SyncEngine(object):
                 key=lambda d: d.count("/"), reverse=True)
         self._detect_renames(job, left, right, baseline, lres, rres, items, tol,
                              stop_event)
-        return items, dirs_to_create, gone, dirs_to_delete
+        return items, dirs_to_create, gone, dirs_to_delete, equal_rows
 
     @staticmethod
     def _native_classify(job, rels, lres, rres, baseline):
@@ -1610,18 +1665,18 @@ class SyncEngine(object):
         if plan.job_token != job_token(job):
             raise SyncError("设置已变化，请重新对比后再开始同步")
         pmap = _profile_map(profiles)
-        result = RunResult(total=len(plan.items))
+        result = RunResult(total=plan.total())
         result.started_at = _now()
         result.bytes_total = sum(
-            (it.l_size or 0) for it in plan.items if it.action == R.ACT_COPY_L2R)
+            (it.l_size or 0) for it in plan.real_items if it.action == R.ACT_COPY_L2R)
         result.bytes_total += sum(
-            (it.r_size or 0) for it in plan.items if it.action == R.ACT_COPY_R2L)
+            (it.r_size or 0) for it in plan.real_items if it.action == R.ACT_COPY_R2L)
         result.bytes_total += sum(
             (it.l_size or 0) + (it.r_size or 0)
-            for it in plan.items if it.action == R.ACT_KEEP_BOTH)
+            for it in plan.real_items if it.action == R.ACT_KEEP_BOTH)
 
         with self._task_lock(job) as (task_id, fin):
-            fin["total_seen"] = len(plan.items)
+            fin["total_seen"] = plan.total()
             stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S") + "-%d" % task_id
             writer = _BaselineBatch(self._db)
             pairs = {p["id"]: p for p in job["pairs"]}
@@ -1641,7 +1696,7 @@ class SyncEngine(object):
 
                 # 无动作 / 相同 / 跳过：标状态；相同但基线脏的刷新基线
                 work = []
-                for it in plan.items:
+                for it in plan.real_items:
                     if it.action in (R.ACT_COPY_L2R, R.ACT_COPY_R2L,
                                      R.ACT_DELETE_L, R.ACT_DELETE_R,
                                      R.ACT_KEEP_BOTH, R.ACT_RENAME_R,
@@ -1652,6 +1707,11 @@ class SyncEngine(object):
                     result.skipped += 1
                     if it.category == R.CAT_EQUAL and it.baseline_dirty:
                         writer.upsert(it.pair_id, _row_from_item(it, "equal"))
+                if plan._equal_rows:
+                    result.skipped += len(plan._equal_rows)
+                    for t in plan._equal_rows:
+                        if t[10]:
+                            writer.upsert(t[0], _row_from_equal(t))
 
                 # 先写入类（复制），后删除类 —— 少一个「删了还没补」的窗口
                 ordered = [it for it in work if it.action in (R.ACT_COPY_L2R, R.ACT_COPY_R2L)]
@@ -1659,7 +1719,8 @@ class SyncEngine(object):
                 ordered += [it for it in work if it.action in (R.ACT_RENAME_R, R.ACT_RENAME_L)]
                 ordered += [it for it in work if it.action in (R.ACT_DELETE_L, R.ACT_DELETE_R)]
                 done_n = 0
-                manual_n = sum(1 for it in plan.items if it.action == R.ACT_MANUAL)
+                manual_n = sum(1 for it in plan.real_items
+                               if it.action == R.ACT_MANUAL)
                 if manual_n:
                     self._log("有 %d 条冲突还没有处理，本次会跳过它们" % manual_n)
 
@@ -2369,4 +2430,23 @@ def _row_from_item(item, last_action):
         "r_size": item.r_size, "r_mtime": item.r_mtime, "r_precision": item.r_precision,
         "l_file_id": item.l_file_id, "r_file_id": item.r_file_id,
         "l_hash": item.l_hash, "r_hash": item.r_hash, "last_action": last_action,
+    }
+
+
+def _equal_row_item(t):
+    (pid, rel, ls, lm, lp, rs, rm, rp, lf, rf, dirty) = t
+    return PlanItem(pid, rel, R.CAT_EQUAL, R.ACT_NONE, "",
+                    l_size=ls, l_mtime=lm, l_precision=lp,
+                    r_size=rs, r_mtime=rm, r_precision=rp,
+                    l_file_id=lf, r_file_id=rf, baseline_dirty=dirty)
+
+
+def _row_from_equal(t):
+    (pid, rel, ls, lm, lp, rs, rm, rp, lf, rf, dirty) = t
+    return {
+        "rel_path": rel,
+        "l_size": ls, "l_mtime": lm, "l_precision": lp,
+        "r_size": rs, "r_mtime": rm, "r_precision": rp,
+        "l_file_id": lf, "r_file_id": rf,
+        "l_hash": None, "r_hash": None, "last_action": "equal",
     }
