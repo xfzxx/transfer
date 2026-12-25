@@ -303,6 +303,7 @@ class FTPHelper:
     def __init__(self, host, user='', password='', port=21, timeout=10,
                  data_idle_timeout=None, tls_mode="none", allow_selfsigned=False):
         self.host = host
+        self._mlsd_ok = True
         self.user = user
         self.password = password
         self.port = port
@@ -597,14 +598,17 @@ class FTPHelper:
             self.ftp.cwd(path)
         except ftplib.error_perm as e:
             raise IOError("无法进入远程目录 %s：%s" % (path, e)) from e
-        try:
-            lines = []
-            self.ftp.retrlines('MLSD', lines.append)
-            return self._parse_mlsd_lines(lines)
-        except ftplib.error_perm:
-            lines = []
-            self.ftp.retrlines('LIST', lines.append)
-            return self._parse_list_lines(lines)
+        # 服务器不支持 MLSD 时只试一次：同一条连接后面直接用 LIST，别再每个目录白付一次失败往返。
+        if self._mlsd_ok:
+            try:
+                lines = []
+                self.ftp.retrlines('MLSD', lines.append)
+                return self._parse_mlsd_lines(lines)
+            except ftplib.error_perm:
+                self._mlsd_ok = False
+        lines = []
+        self.ftp.retrlines('LIST', lines.append)
+        return self._parse_list_lines(lines)
 
     def _parse_mlsd_lines(self, lines):
         """MLSD 输出 → (files, subdirs)。字段语义与 `_recursive_list` 的 MLSD 分支一致。"""

@@ -748,6 +748,27 @@ def test_rename_detection_uses_file_id_when_mtime_changed(tmp_path):
     assert (env.right / "b.dcm").read_bytes() == b"AAAA"
 
 
+def test_file_id_reuse_skips_stat_for_unchanged(tmp_path, monkeypatch):
+    env = Env(tmp_path)
+    write(env.left / "a.dcm", b"A", 1000)
+    job = env.job()
+    env.run(job)
+    calls = []
+    orig = sync_core.LocalEndpoint.fill_file_id
+
+    def counting(self, entry):
+        calls.append(entry.rel)
+        return orig(self, entry)
+
+    monkeypatch.setattr(sync_core.LocalEndpoint, "fill_file_id", counting)
+    plan = env.plan(job)
+    assert plan.counts == {R.CAT_EQUAL: 1}
+    assert calls == [], "未改动文件不应再 os.stat 取 file id"
+    write(env.left / "b.dcm", b"B", 1000)
+    plan = env.plan(job)
+    assert "b.dcm" in calls and "a.dcm" not in calls
+
+
 # ===================== 空目录删除（二期尾巴） =====================
 
 def test_mirror_deletes_extra_empty_dirs(tmp_path):

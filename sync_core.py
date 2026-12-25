@@ -25,7 +25,8 @@ import tempfile
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import (FIRST_COMPLETED, ThreadPoolExecutor, as_completed,
+                                wait)
 
 import config
 import ftp_client
@@ -342,7 +343,7 @@ class LocalEndpoint(object):
             return None
         return Entry(rel, st.st_size, int(st.st_mtime), "s", _file_id_of(st))
 
-    def scan(self, flt=None, stop_event=None, progress=None):
+    def scan(self, flt=None, stop_event=None, progress=None, workers=1):
         """递归扫描本地目录。不跟随符号链接/目录联接；保留名跳过。"""
         res = ScanResult()
         root = self.root
@@ -364,24 +365,28 @@ class LocalEndpoint(object):
                     res.reserved += 1
                     continue
                 try:
-                    if de.is_symlink() or _is_junction(de.path):
+                    if de.is_symlink():
                         res.links += 1
                         continue
                     if de.is_dir(follow_symlinks=False):
+                        # junction 只可能是目录；文件不用逐个 lstat（这一下原来每文件都要付）
+                        if _is_junction(de.path):
+                            res.links += 1
+                            continue
                         res.dirs.add(rel)
                         stack.append((de.path, rel))
                         continue
                     if not de.is_file(follow_symlinks=False):
                         continue
-                    # ⚠️ Windows 上 DirEntry.stat() 的 st_ino 是 0；必须 os.stat 才有稳定 file id
-                    st = os.stat(de.path, follow_symlinks=False)
+                    # 用 DirEntry 自带的元数据（Windows 上来自 FindFirstFile，不再多一次 syscall）；
+                    # file id 另按需补：没变/已有基线的文件不调 os.stat。
+                    st = de.stat(follow_symlinks=False)
                 except OSError as e:
                     res.errors.append((rel, str(e)))
                     continue
                 if not R.passes_filter(rel, st.st_size, int(st.st_mtime), flt):
                     continue
-                res.files[rel] = Entry(rel, st.st_size, int(st.st_mtime), "s",
-                                       _file_id_of(st))
+                res.files[rel] = Entry(rel, st.st_size, int(st.st_mtime), "s")
                 count += 1
                 res.total_bytes += int(st.st_size)
                 if progress is not None and count % _SCAN_PROGRESS_EVERY == 0:
@@ -452,6 +457,14 @@ class LocalEndpoint(object):
         if not rel_dir:
             return
         os.makedirs(self.child_path(rel_dir), exist_ok=True)
+
+    def fill_file_id(self, entry):
+        """需要时才 os.stat 取稳定 file id（Windows 的 DirEntry.stat 没有 st_ino）。"""
+        try:
+            st = os.stat(self.child_path(entry.rel), follow_symlinks=False)
+            entry.file_id = _file_id_of(st)
+        except OSError:
+            entry.file_id = None
 
     def close(self):
         pass
@@ -545,6 +558,12 @@ class FtpEndpoint(object):
             try:
                 files, _dirs = conn.list_dir_strict(self._abs(parent_rel))
             except Exception as e:
+                # 父目录本来就不存在（新目录还没建）→ 这个文件当然不存在，返回 None；
+                # 父目录存在但列举失败（权限/断线）才是真错误。
+                try:
+                    conn.cwd(self._abs(parent_rel))
+                except Exception:
+                    return None
                 raise SyncError("读取远端属性失败：%s（%s）" % (abs_path, e)) from e
             name = rel.rpartition("/")[2]
             for n, s, _mraw, mnorm, mprec in files:
@@ -554,8 +573,10 @@ class FtpEndpoint(object):
         mtime = conn.mtime(abs_path)
         return Entry(rel, size, mtime, "s")
 
-    def scan(self, flt=None, stop_event=None, progress=None):
+    def scan(self, flt=None, stop_event=None, progress=None, workers=1):
         res = ScanResult()
+        if workers and int(workers) > 1:
+            return _scan_parallel(self, flt, stop_event, progress, workers)
         conn = self._get_conn()
         stack = [("", self.root)]
         count = 0
@@ -758,8 +779,10 @@ class SftpEndpoint(object):
             return None
         return Entry(rel, st.st_size, int(st.st_mtime) if st.st_mtime is not None else None, "s")
 
-    def scan(self, flt=None, stop_event=None, progress=None):
+    def scan(self, flt=None, stop_event=None, progress=None, workers=1):
         res = ScanResult()
+        if workers and int(workers) > 1:
+            return _scan_parallel(self, flt, stop_event, progress, workers)
         sftp = self._get_conn()
         stack = [("", self.root)]
         count = 0
@@ -923,6 +946,103 @@ class SftpEndpoint(object):
         if got != expected_size:
             raise SyncError("下载字节数不符：%s（期望 %s，实际 %s）" % (
                 rel, expected_size, got))
+
+
+def _scan_chunk(ep, rel_dir, flt):
+    """并行扫描 worker：列一个目录并做过滤。返回 (entries, subdirs, reserved, links)。"""
+    reserved = 0
+    links = 0
+    entries = []
+    subdirs = []
+    if ep.kind == "ftp":
+        files, dirs = ep._get_conn().list_dir_strict(ep._abs(rel_dir))
+        for name, size, _mraw, mnorm, mprec in files:
+            rel = name if not rel_dir else rel_dir + "/" + name
+            if R.is_reserved_rel(rel):
+                reserved += 1
+                continue
+            if not R.passes_filter(rel, size, mnorm, flt):
+                continue
+            entries.append((rel, size, mnorm, mprec or "s"))
+        for name in dirs:
+            rel = name if not rel_dir else rel_dir + "/" + name
+            if R.is_reserved_rel(rel):
+                reserved += 1
+                continue
+            subdirs.append(rel)
+        return entries, subdirs, reserved, links
+
+    sftp = ep._get_conn()
+    attrs = sftp.listdir_attr(ep._abs(rel_dir))
+    for a in attrs:
+        name = a.filename
+        rel = name if not rel_dir else rel_dir + "/" + name
+        if R.is_reserved_rel(rel):
+            reserved += 1
+            continue
+        mode = a.st_mode or 0
+        if mode == 0:
+            try:
+                mode = sftp.stat(ep._abs(rel)).st_mode or 0
+            except Exception:
+                mode = 0
+        if stat.S_ISDIR(mode):
+            subdirs.append(rel)
+        elif stat.S_ISLNK(mode):
+            links += 1
+        elif stat.S_ISREG(mode):
+            if not R.passes_filter(rel, a.st_size, a.st_mtime, flt):
+                continue
+            entries.append((rel, a.st_size, a.st_mtime, "s"))
+    return entries, subdirs, reserved, links
+
+
+def _scan_parallel(ep, flt, stop_event, progress, workers):
+    """FTP/SFTP 并行扫描：用 workers 条线程（每条线程一条连接）同时列目录。"""
+    res = ScanResult()
+    workers = max(1, int(workers or 1))
+    todo = [""]
+    futures = {}
+    count = 0
+    try:
+        with ThreadPoolExecutor(max_workers=workers,
+                                thread_name_prefix="sync-scan") as ex:
+            while todo or futures:
+                if stop_event is not None and stop_event.is_set():
+                    for f in list(futures):
+                        f.cancel()
+                    raise SyncCancelled("已停止")
+                while todo and len(futures) < workers:
+                    rel_dir = todo.pop()
+                    fut = ex.submit(_scan_chunk, ep, rel_dir, flt)
+                    futures[fut] = rel_dir
+                if not futures:
+                    break
+                done, _pending = wait(list(futures), return_when=FIRST_COMPLETED)
+                for fut in done:
+                    rel_dir = futures.pop(fut)
+                    try:
+                        entries, subdirs, reserved, links = fut.result()
+                    except Exception as e:      # noqa: BLE001
+                        res.errors.append((rel_dir or ".", str(e)))
+                        continue
+                    res.reserved += reserved
+                    res.links += links
+                    for rel, size, mnorm, mprec in entries:
+                        res.files[rel] = Entry(rel, size, mnorm, mprec)
+                        res.total_bytes += int(size or 0)
+                        count += 1
+                        if progress is not None and count % _SCAN_PROGRESS_EVERY == 0:
+                            progress({"files": count, "bytes": res.total_bytes,
+                                      "dirs": len(res.dirs)})
+                    for rel in subdirs:
+                        res.dirs.add(rel)
+                        todo.append(rel)
+    finally:
+        if progress is not None:
+            progress({"files": count, "bytes": res.total_bytes,
+                      "dirs": len(res.dirs)})
+    return res
 
 
 def _make_endpoint(ep, profiles, log=None, timeout=10):
@@ -1122,8 +1242,9 @@ class SyncEngine(object):
                 if progress is not None:
                     progress({"phase": "scan", "pair": _idx, "side": "right", **d})
 
-            lres = left.scan(flt, stop_event, _lprog)
-            rres = right.scan(flt, stop_event, _rprog)
+            scan_workers = max(1, min(int(job.get("threads") or 1), 4))
+            lres = left.scan(flt, stop_event, _lprog, workers=scan_workers)
+            rres = right.scan(flt, stop_event, _rprog, workers=scan_workers)
             if lres.errors or rres.errors:
                 msg = _format_scan_errors(lres.errors, "左端") + \
                     _format_scan_errors(rres.errors, "右端")
@@ -1160,6 +1281,10 @@ class SyncEngine(object):
         tol = job["mtime_tolerance_s"]
         variant = job["variant"]
         allow_delete = job["allow_delete"]
+        # 本地端 file id 按需补：路径没变且侧边大小/mtime 与基线一致 → 复用基线里的 id，
+        # 不调 os.stat；新增/改过的文件才 stat 一次（Windows DirEntry.stat 没有 st_ino）。
+        self._fill_side_file_ids(left, lres, baseline, "l")
+        self._fill_side_file_ids(right, rres, baseline, "r")
         items = []
         rels = sorted(set(lres.files) | set(rres.files))
 
@@ -1263,6 +1388,19 @@ class SyncEngine(object):
         self._detect_renames(job, left, right, baseline, lres, rres, items, tol,
                              stop_event)
         return items, dirs_to_create, gone, dirs_to_delete
+
+    @staticmethod
+    def _fill_side_file_ids(ep, res, baseline, side):
+        if getattr(ep, "kind", "") != "local":
+            return
+        for rel, e in res.files.items():
+            row = baseline.get(rel)
+            bid = row.get(side + "_file_id") if row else None
+            if (bid and row.get(side + "_size") == e.size
+                    and row.get(side + "_mtime") == e.mtime):
+                e.file_id = bid
+            elif hasattr(ep, "fill_file_id"):
+                ep.fill_file_id(e)
 
     def _detect_renames(self, job, left, right, baseline, lres, rres, items, tol,
                         stop_event):

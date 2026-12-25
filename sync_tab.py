@@ -1174,7 +1174,7 @@ class SyncTab(object):
         ttkbootstrap.Spinbox(r1, from_=config.SYNC_TOLERANCE_RANGE[0],
                              to=config.SYNC_TOLERANCE_RANGE[1], width=5,
                              textvariable=self.sync_tolerance).pack(side="left", padx=(4, 10))
-        ttkbootstrap.Label(r1, text="并发(复制)").pack(side="left")
+        ttkbootstrap.Label(r1, text="并发(扫描/复制)").pack(side="left")
         ttkbootstrap.Spinbox(r1, from_=config.SYNC_THREADS_RANGE[0],
                              to=config.SYNC_THREADS_RANGE[1], width=3,
                              textvariable=self.sync_threads).pack(side="left", padx=(4, 0))

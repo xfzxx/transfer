@@ -842,3 +842,48 @@ web_kit 替身层限制：仍用 Listbox，不引入 Treeview）：
 - Tk 仍是 Listbox 文本行（不是真列、不能点表头排序；用排序下拉代替）；每项字节进度仍只有整体进度 + 行状态
 - Tk 不支持拖入路径（Web 仅文本路径拖入）；Tk 目录对远程浏览按原样（FTP/SFTP 浏览对话框已支持）
 - 超过 3000 条时 Tk 同样只显示前 3000；没有 Web 那样的「加载更多」按钮（用分类/搜索）
+
+---
+
+## 19. 扫描提速（2026-12-25，v2.7.4）
+
+用户反馈「扫描速度感觉比 FreeFileSync 慢很多」，并确认场景是 **本地 ↔ 本地**、比较方式 **时间+大小**，
+要求三项优化都做。
+
+### 19.1 做了什么
+
+1. **FTP/SFTP 目录并行扫描**（`_scan_chunk` / `_scan_parallel`）
+   - `FtpEndpoint.scan(..., workers=N)` / `SftpEndpoint.scan(..., workers=N)` 新增参数；`_plan_pair` 传
+     `min(job["threads"], 4)`（默认 2）。每个扫描线程走线程本地连接（前面并发复制已经改成线程本地）。
+   - 用 `ThreadPoolExecutor` + `wait(FIRST_COMPLETED)` 动态提交发现的子目录；文件过滤、保留名、进度、
+     错误收集、停止语义与串行版一致；扫描现在也受「并发」数字影响（最多 4 条扫描连接）。
+   - 同时修了 `FtpEndpoint.stat`：父目录还不存在（新嵌套目录尚未创建）时返回 None 而不是抛错；
+     之前 FTP 上传到**新嵌套目录**会在预检阶段失败，并行测试暴露了这个老问题。
+2. **记住 MLSD 不支持**：`FTPHelper._mlsd_ok`，同一条连接第一次 MLSD 失败后后面直接用 LIST，
+   不再每个目录都白试一次 MLSD（省 1 个往返/目录）。
+3. **本地扫描不再对每个文件 os.stat**：
+   - Windows `DirEntry.stat()` 的 st_ino 是 0；以前为了 file id 对每个文件 `os.stat`。现在扫描只用
+     `DirEntry.stat()` 拿 size/mtime（来自 FindFirstFile 缓存），file id 在 `_build_pair_items` 里**按需**补：
+     基线同一路径且该侧 size/mtime 未变 → 复用基线 file id；新增/改过的文件才 `os.stat`。
+   - **另一个大头**：`LocalEndpoint.scan` 原来对每个文件都调 `_is_junction(de.path)`（Windows 上是 lstat）；
+     junction 只可能是目录，现在只对目录检查，文件不再做这个 syscall。
+4. 界面「并发(复制)」标签改成「并发(扫描/复制)」。
+
+### 19.2 验证（实跑）
+
+- `pytest -q` → **270 passed**；`ruff` 通过；`check_bindings` → ERROR 0 / WARN 0；布局测试通过
+- 新增测试：`test_ftp_parallel_scan_nested_dirs`（3 线程列嵌套目录并上传）、
+  `test_ftp_helper_remembers_mlsd_unsupported`（MLSD 只试一次）、
+  `test_file_id_reuse_skips_stat_for_unchanged`（未改文件不调 fill_file_id）
+- 本机合成基准（6000 个文件 / 60 个目录，源码直接调用引擎）：
+  - 本地纯扫描：**0.43s → 0.06s**（去掉文件上的 junction lstat 后）
+  - 首次 build_plan：**1.23s → 0.79s**（含一次性 file id）
+  - 无基线的第二次 build_plan：**1.15s → 0.80s**（真实场景第二次有基线还会再复用 file id）
+- 删除守卫登记行号随代码移动更新为 `sync_core.py:437`。
+
+### 19.3 边界
+
+- 本地扫描仍是 Python 单线程；FTP/SFTP 才并行。6000 个全相同文件 build_plan 约 0.8s，仍比 C++ 的
+  FreeFileSync 慢；想再快需要减少 equal 项的对象/to_dict 开销（未做）。
+- 第一次同步仍要为每个文件取一次 file id（建立基线）；之后未改文件不再 stat。
+- FTP/SFTP 扫描并行最多 4 条连接；「并发」默认仍 2。如果服务器怕连接多，把并发设 1 即退回串行扫描。

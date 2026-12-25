@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """同步引擎的 FTP/FTPS 端到端判据：用 pyftpdlib 在本机起一个真 FTP 服务器。"""
 import logging
+import ftplib
 import os
 import socket
 import threading
@@ -16,6 +17,7 @@ except ImportError:            # 开发环境没装测试依赖时跳过（CI �
     DummyAuthorizer = FTPHandler = FTPServer = None
 
 import config
+import ftp_client
 import state_db
 import sync_core
 import sync_rules as R
@@ -294,3 +296,35 @@ def test_ftp_list_remote_dirs(ftp_env):
     r2 = sync_core.list_remote_dirs("ftp", env.profiles, "t", "/backup")
     assert r2["ok"] is True and r2["path"] == "/backup"
     assert r2["parent"] == "/"
+
+
+def test_ftp_parallel_scan_nested_dirs(ftp_env):
+    env = ftp_env
+    write(env.local / "a" / "f1.dcm", b"1", 1000)
+    write(env.local / "b" / "f2.dcm", b"22", 1001)
+    write(env.local / "c" / "d" / "f3.dcm", b"333", 1002)
+    job = env.job(threads=3)
+    plan, res = env.run(job)
+    assert res.status == "done" and res.copied == 3 and res.failed == 0
+    for rel in ("a/f1.dcm", "b/f2.dcm", "c/d/f3.dcm"):
+        assert (env.ftp_root / "backup" / rel).exists()
+
+
+def test_ftp_helper_remembers_mlsd_unsupported():
+    class FakeFTP:
+        def __init__(self):
+            self.calls = []
+        def cwd(self, path):
+            return None
+        def retrlines(self, cmd, cb):
+            self.calls.append(cmd)
+            if cmd == "MLSD":
+                raise ftplib.error_perm("500 MLSD not understood")
+            cb("drwxr-xr-x 1 u g 0 Jan 01 2020 dir")
+
+    h = ftp_client.FTPHelper.__new__(ftp_client.FTPHelper)
+    h.ftp = FakeFTP()
+    h._mlsd_ok = True
+    h.list_dir_strict("/a")
+    h.list_dir_strict("/b")
+    assert h.ftp.calls == ["MLSD", "LIST", "LIST"]
