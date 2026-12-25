@@ -59,6 +59,8 @@ ACT_DELETE_R = "delete_r"
 ACT_SKIP = "skip"
 ACT_MANUAL = "manual"          # 双向冲突：必须人工选
 ACT_KEEP_BOTH = "keep_both"    # 双向冲突人工选「保留两份」
+ACT_RENAME_R = "rename_r"      # 跟随左端重命名：把右端旧路径改成新路径
+ACT_RENAME_L = "rename_l"      # 跟随右端重命名：把左端旧路径改成新路径
 
 ACTION_LABELS = {
     ACT_NONE: "无动作",
@@ -69,6 +71,8 @@ ACTION_LABELS = {
     ACT_SKIP: "跳过",
     ACT_MANUAL: "待人工处理",
     ACT_KEEP_BOTH: "保留两份",
+    ACT_RENAME_R: "改名（右端跟随）",
+    ACT_RENAME_L: "改名（左端跟随）",
 }
 
 # 双向上的人工选择值

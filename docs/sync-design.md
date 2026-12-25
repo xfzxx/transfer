@@ -658,13 +658,14 @@ $py = "D:\AI\08-env\python312\python.exe"
 | 自定义规则 | `custom_rules` 五桶（仅左/仅右/左新/右新/冲突），六动作（无/左→右/右→左/删左/删右/跳过）；`config._clean_sync_job` 补默认并清洗；删动作仍受 `allow_delete` 门控；Tk「自定义规则…」对话框，Web 模态框 | `test_custom_rules_execute`、`test_custom_rules_buckets_and_delete_gate`、`test_clean_sync_job_custom_rules` |
 | 过滤增强 | 新增 include/exclude 通配符（逗号/分号/换行分隔，按相对路径、不区分大小写）、大小上下限（KB）、年龄上下限（天）；年龄过滤遇 mtime 未知保守排除；Tk「高级过滤…」/Web 模态框；原扩展名过滤保留 | `test_advanced_filter_rules`、`test_plan_advanced_filters` |
 | SFTP 端点 | 新 `SftpEndpoint`（paramiko，密码认证，主机密钥首次自动信任）；上传 `.part` → 校验 → 改名；下载校验；严格目录列举；哈希；版本改名；双向保留两份；Tk/Web 端点类型加 `sftp` | `tests/test_sync_sftp.py` 7 例（用本地目录假装的 SFTP 客户端，**未连真实 SSH/SFTP 服务器**） |
+| 重命名检测 | **内容哈希版**（没走 file id）：基线旧路径消失 + 出现「大小、mtime 与基线一致」的新路径，另一端旧路径还在且没变、新路径不存在，且新旧内容 SHA-256 相同 → 认作重命名；左端改名 → 右端跟随（backup/mirror/two-way），右端改名 → 左端跟随（仅 two-way）；`update` 不做（它只增不删）；改名同时改内容/大小/时间则退回原来的复制+删除 | `test_rename_detection_backup_left_rename`、`test_rename_detection_two_way_right_rename`、`test_rename_detection_skipped_for_update`、`test_rename_detection_requires_same_content` |
 | UI | 模式下拉新增 双向/自定义；双向冲突行内选择（Tk 计划列表框双击冲突项出对话框；Web 表内 `<select>`）；`sync_conflict_choice` / `sync_custom_rules_save` 语义动作；`plan_rev` 让选择后刷新计划 | `check_bindings` ERROR 0/WARN 0、`node --check`、Tk 双向冒烟 |
 
 ### 14.2 还没做的（明确记录，不假装已做）
 
-- **重命名检测**：未做。本地端没存 file id，`sync_state` 也没这两列；双向里改名目前仍是「删旧名 + 拷新名」，
-  会造成一次额外复制（备份/镜像同理）。设计上的思路（基线存 `st_dev:st_ino`、稳定 file id 的文件系统才启用、
-  FTP/SFTP 无 file id 自动退回 copy+delete）留待后续。
+- **重命名检测的范围**：已用「大小+mtime+内容哈希」实现，不依赖 file id（所以本地/FTP/SFTP 都可用）。
+  它不是 file id 级检测：**改名同时改了内容/大小/mtime 就识别不出**，会退回复制+删除；`update` 模式不做；
+  镜像/备份模式下即使 `allow_delete=False` 也会跟随改名（改名是移动不是删除）。
 - **真实 SFTP 服务器端到端**：未跑。`SftpEndpoint` 用 paramiko 的真实 API，但测试用假 SSHClient/SFTP；
   paramiko 的 SFTP 个别服务器差异（rename 覆盖、listdir_attr 的 st_mode 是否给全）需要现场验证。
   `SftpEndpoint.scan` 对 `st_mode==0` 有 stat 兜底。
@@ -674,7 +675,7 @@ $py = "D:\AI\08-env\python312\python.exe"
 
 ### 14.3 本次验证结果（2026-12-25 实跑）
 
-- `python -m pytest -q` → **244 passed**（一期 222 + 二期新增 22）
+- `python -m pytest -q` → **248 passed**（一期 222 + 二期新增 26）
 - `python -m ruff check .` → All checks passed
 - `python -m compileall -q .` → 通过
 - `python tools/check_bindings.py` → ERROR 0 / WARN 0

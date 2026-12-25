@@ -85,7 +85,8 @@ class PlanItem(object):
     __slots__ = ("pair_id", "rel", "category", "action", "reason",
                  "l_size", "l_mtime", "l_precision",
                  "r_size", "r_mtime", "r_precision",
-                 "l_hash", "r_hash", "baseline_dirty", "choice", "status", "error")
+                 "l_hash", "r_hash", "baseline_dirty", "choice", "status", "error",
+                 "new_rel", "new_side")
 
     def __init__(self, pair_id, rel, category, action, reason="",
                  l_size=None, l_mtime=None, l_precision=None,
@@ -106,6 +107,8 @@ class PlanItem(object):
         self.r_hash = r_hash
         self.baseline_dirty = bool(baseline_dirty)
         self.choice = None                # 双向冲突的人工选择（l2r / r2l / both / skip）
+        self.new_rel = None               # 重命名检测：另一端要改成的新相对路径
+        self.new_side = None             # 重命名检测：新路径在「发起改名那端」的 (size, mtime, prec)
         self.status = "pending"          # pending / done / failed / skipped
         self.error = None
 
@@ -116,13 +119,17 @@ class PlanItem(object):
         return None if self.r_size is None else (self.r_size, self.r_mtime, self.r_precision)
 
     def to_dict(self, variant=None):
+        label = R.describe_action(variant, self.category, self.action) \
+            if variant else R.ACTION_LABELS.get(self.action, self.action)
+        if self.new_rel and self.action in (R.ACT_RENAME_R, R.ACT_RENAME_L):
+            label = label + " → " + self.new_rel
         d = {
             "pair_id": self.pair_id, "rel": self.rel,
             "category": self.category, "category_label": R.CATEGORY_LABELS.get(
                 self.category, self.category),
             "action": self.action,
-            "action_label": R.describe_action(variant, self.category, self.action)
-            if variant else R.ACTION_LABELS.get(self.action, self.action),
+            "action_label": label,
+            "new_rel": self.new_rel,
             "reason": self.reason,
             "l_size": self.l_size, "l_mtime": self.l_mtime, "l_precision": self.l_precision,
             "r_size": self.r_size, "r_mtime": self.r_mtime, "r_precision": self.r_precision,
@@ -218,7 +225,7 @@ class SyncPlan(object):
 class RunResult(object):
     __slots__ = ("status", "started_at", "finished_at", "total", "copied", "deleted",
                  "skipped", "failed", "versioned", "dirs_created", "dirs_failed",
-                 "bytes_done", "bytes_total", "errors", "end_reason")
+                 "bytes_done", "bytes_total", "errors", "end_reason", "renamed")
 
     def __init__(self, total=0, bytes_total=0):
         self.status = "done"
@@ -227,6 +234,7 @@ class RunResult(object):
         self.total = int(total)
         self.copied = 0
         self.deleted = 0
+        self.renamed = 0
         self.skipped = 0
         self.failed = 0
         self.versioned = 0
@@ -242,6 +250,7 @@ class RunResult(object):
             "status": self.status, "started_at": self.started_at,
             "finished_at": self.finished_at, "total": self.total,
             "copied": self.copied, "deleted": self.deleted,
+            "renamed": self.renamed,
             "skipped": self.skipped, "failed": self.failed,
             "versioned": self.versioned, "dirs_created": self.dirs_created,
             "dirs_failed": self.dirs_failed, "bytes_done": self.bytes_done,
@@ -384,6 +393,15 @@ class LocalEndpoint(object):
             os.replace(src, vabs)
             return vrel
         raise SyncError("版本目录里同名文件太多，无法版本化：%s" % rel)
+
+    def rename_rel(self, src_rel, dst_rel):
+        """把一端里的旧路径改名成新路径（跟随另一端检测到的重命名）。"""
+        src = self.child_path(src_rel)
+        dst = self.child_path(dst_rel)
+        parent = os.path.dirname(dst)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        os.replace(src, dst)
 
     def ensure_dir(self, rel_dir):
         if not rel_dir:
@@ -538,6 +556,12 @@ class FtpEndpoint(object):
             conn.rename(self._abs(rel), vabs)
             return vrel
         raise SyncError("版本目录里同名文件太多，无法版本化：%s" % rel)
+
+    def rename_rel(self, src_rel, dst_rel):
+        conn = self._get_conn()
+        dst = self._abs(dst_rel)
+        conn.ensure_remote_dir(dst.rpartition("/")[0])
+        conn.rename(self._abs(src_rel), dst)
 
     def ensure_dir(self, rel_dir):
         if rel_dir:
@@ -762,6 +786,12 @@ class SftpEndpoint(object):
             sftp.rename(self._abs(rel), vabs)
             return vrel
         raise SyncError("版本目录里同名文件太多，无法版本化：%s" % rel)
+
+    def rename_rel(self, src_rel, dst_rel):
+        sftp = self._get_conn()
+        dst = self._abs(dst_rel)
+        self._mkdirs(dst.rpartition("/")[0])
+        sftp.rename(self._abs(src_rel), dst)
 
     def put_local(self, local_path, rel, expected_size):
         sftp = self._get_conn()
@@ -1095,7 +1125,104 @@ class SyncEngine(object):
                 if d not in rres.dirs:
                     dirs_to_create.append(d)
         gone = [rel for rel in baseline if rel not in lres.files and rel not in rres.files]
+        self._detect_renames(job, left, right, baseline, lres, rres, items, tol,
+                             stop_event)
         return items, dirs_to_create, gone
+
+    def _detect_renames(self, job, left, right, baseline, lres, rres, items, tol,
+                        stop_event):
+        """内容哈希重命名检测（不依赖 file id，本地 / FTP / SFTP 都可用）。
+
+        什么时候认：某一端旧路径不见了、出现一个「大小与 mtime 和基线一致」的新路径，
+        另一端旧路径还在且没变、新路径不存在，并且新旧两份的 SHA-256 相同 → 认为改名。
+        左端改名 → 右端跟随（backup/mirror/two-way）；右端改名 → 左端跟随（只 two-way）。
+        update 不做 —— 它的语义是「只增不删」，把右端旧名改走会违背它。
+        任何一项不满足就原样不动 → 退回原来的复制/删除行为。
+        """
+        variant = job["variant"]
+        if variant not in ("backup", "mirror", "two-way") or not baseline:
+            return
+        if stop_event is not None and stop_event.is_set():
+            return
+        by_rel = {it.rel: it for it in items}
+        drop, used_new = set(), set()
+
+        def _match_new(entries, base_size, base_mtime):
+            for rel, e in sorted(entries.items()):
+                if rel in baseline or rel in used_new:
+                    continue
+                if e.size == base_size and e.mtime == base_mtime:
+                    return rel, e
+            return None, None
+
+        # 左端改名 → 右端跟随
+        for old_rel in sorted(baseline):
+            row = baseline[old_rel]
+            if row.get("l_size") is None or old_rel in lres.files:
+                continue
+            if row.get("r_size") is None:
+                continue
+            r_old = rres.files.get(old_rel)
+            if r_old is None:
+                continue
+            if not R.side_unchanged(r_old.side(), row.get("r_size"),
+                                    row.get("r_mtime"), row.get("r_precision"), tol):
+                continue
+            new_rel, l_new = _match_new(lres.files, row.get("l_size"),
+                                        row.get("l_mtime"))
+            if new_rel is None or new_rel in rres.files:
+                continue
+            if not self._same_content(left, right, l_new, r_old):
+                continue
+            old_item, new_item = by_rel.get(old_rel), by_rel.get(new_rel)
+            if old_item is None or new_item is None:
+                continue
+            old_item.action = R.ACT_RENAME_R
+            old_item.new_rel = new_rel
+            old_item.new_side = l_new.side()
+            old_item.reason = "检测到左端重命名（内容一致）"
+            drop.add(new_rel)
+            used_new.add(new_rel)
+
+        # 右端改名 → 左端跟随（只双向）
+        if variant == "two-way":
+            for old_rel in sorted(baseline):
+                row = baseline[old_rel]
+                if row.get("r_size") is None or old_rel in rres.files:
+                    continue
+                if row.get("l_size") is None:
+                    continue
+                l_old = lres.files.get(old_rel)
+                if l_old is None:
+                    continue
+                if not R.side_unchanged(l_old.side(), row.get("l_size"),
+                                        row.get("l_mtime"), row.get("l_precision"), tol):
+                    continue
+                new_rel, r_new = _match_new(rres.files, row.get("r_size"),
+                                            row.get("r_mtime"))
+                if new_rel is None or new_rel in lres.files:
+                    continue
+                if not self._same_content(left, right, l_old, r_new):
+                    continue
+                old_item, new_item = by_rel.get(old_rel), by_rel.get(new_rel)
+                if old_item is None or new_item is None:
+                    continue
+                old_item.action = R.ACT_RENAME_L
+                old_item.new_rel = new_rel
+                old_item.new_side = r_new.side()
+                old_item.reason = "检测到右端重命名（内容一致）"
+                drop.add(new_rel)
+                used_new.add(new_rel)
+        if drop:
+            items[:] = [it for it in items if it.rel not in drop]
+
+    @staticmethod
+    def _same_content(left, right, l_entry, r_entry):
+        """两端文件内容是否一致（SHA-256）；读不到/算不了就当不一致（退回 copy/delete）。"""
+        try:
+            return left.hash_file(l_entry) == right.hash_file(r_entry)
+        except Exception:
+            return False
 
     # ---------- 执行 ----------
 
@@ -1143,7 +1270,8 @@ class SyncEngine(object):
                 for it in plan.items:
                     if it.action in (R.ACT_COPY_L2R, R.ACT_COPY_R2L,
                                      R.ACT_DELETE_L, R.ACT_DELETE_R,
-                                     R.ACT_KEEP_BOTH):
+                                     R.ACT_KEEP_BOTH, R.ACT_RENAME_R,
+                                     R.ACT_RENAME_L):
                         work.append(it)
                         continue
                     it.status = "skipped"
@@ -1154,6 +1282,7 @@ class SyncEngine(object):
                 # 先写入类（复制），后删除类 —— 少一个「删了还没补」的窗口
                 ordered = [it for it in work if it.action in (R.ACT_COPY_L2R, R.ACT_COPY_R2L)]
                 ordered += [it for it in work if it.action == R.ACT_KEEP_BOTH]
+                ordered += [it for it in work if it.action in (R.ACT_RENAME_R, R.ACT_RENAME_L)]
                 ordered += [it for it in work if it.action in (R.ACT_DELETE_L, R.ACT_DELETE_R)]
                 done_n = 0
                 manual_n = sum(1 for it in plan.items if it.action == R.ACT_MANUAL)
@@ -1275,7 +1404,7 @@ class SyncEngine(object):
             else:
                 result.status = "done"
                 result.end_reason = "finished"
-            fin["done_count"] = result.copied + result.deleted
+            fin["done_count"] = result.copied + result.deleted + result.renamed
             fin["skipped_count"] = result.skipped
             fin["failed_count"] = result.failed + result.dirs_failed
             fin["status"] = "aborted" if result.status in ("stopped", "error", "partial") \
@@ -1353,6 +1482,8 @@ class SyncEngine(object):
             return out
         if action == R.ACT_KEEP_BOTH:
             return self._keep_both(job, item, left, right, stamp, stop_event)
+        if action in (R.ACT_RENAME_R, R.ACT_RENAME_L):
+            return self._rename_follow(job, item, left, right, stop_event)
         raise SyncError("一期不执行这个动作：%r" % (action,))
 
     @staticmethod
@@ -1365,6 +1496,7 @@ class SyncEngine(object):
             writer.delete(item.pair_id, out["delete"])
         result.copied += out.get("copied", 0)
         result.deleted += out.get("deleted", 0)
+        result.renamed += out.get("renamed", 0)
         result.versioned += out.get("versioned", 0)
         result.bytes_done += out.get("bytes", 0)
         item.status = "done"
@@ -1535,6 +1667,44 @@ class SyncEngine(object):
                 _row_from_entries(c_rel, new_l_c, r_copy, "conflict_copy",
                                   None, None),
             ],
+        }
+
+    def _rename_follow(self, job, item, left, right, stop_event):
+        """跟随另一端检测到的重命名：把本端旧路径改名成新路径，并更新基线。"""
+        tol = job["mtime_tolerance_s"]
+        new_rel, new_side = item.new_rel, item.new_side
+        if not new_rel or new_side is None:
+            raise SyncError("重命名项缺少新路径信息：%s" % item.rel)
+        if stop_event is not None and stop_event.is_set():
+            raise SyncCancelled("已停止")
+        if item.action == R.ACT_RENAME_R:
+            mover, other = right, left
+        else:
+            mover, other = left, right
+        old_now_m = mover.stat(item.rel)
+        new_now_m = mover.stat(new_rel)
+        old_now_o = other.stat(item.rel)
+        new_now_o = other.stat(new_rel)
+        if old_now_m is None:
+            raise PlanStaleError("要改名的文件已经不存在：%s" % item.rel)
+        if new_now_m is not None:
+            raise PlanStaleError("改名目标已经存在：%s" % new_rel)
+        if old_now_o is not None:
+            raise PlanStaleError("另一端的旧文件名又出现了：%s" % item.rel)
+        if new_now_o is None or not R.side_unchanged(
+                new_now_o.side(), new_side[0], new_side[1], new_side[2], tol):
+            raise PlanStaleError("另一端的新文件名状态变了：%s" % new_rel)
+        mover.rename_rel(item.rel, new_rel)
+        l_new = left.stat(new_rel)
+        r_new = right.stat(new_rel)
+        if l_new is None or r_new is None:
+            raise SyncError("改名后校验失败：%s → %s" % (item.rel, new_rel))
+        self._log("[改名] %s → %s" % (item.rel, new_rel))
+        return {
+            "copied": 0, "deleted": 0, "renamed": 1, "versioned": 0, "bytes": 0,
+            "upsert": None, "delete": item.rel,
+            "upserts": [_row_from_entries(new_rel, l_new, r_new, item.action,
+                                          item.l_hash, item.r_hash)],
         }
 
     def _retry(self, fn, stop_event=None):

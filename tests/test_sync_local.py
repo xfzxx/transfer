@@ -651,3 +651,79 @@ def test_plan_advanced_filters(tmp_path):
                    min_age_days=5)
     plan = env.plan(job2)
     assert {i.rel for i in plan.items} == {"old.dcm"}
+
+
+# ===================== 重命名检测（二期） =====================
+
+def test_rename_detection_backup_left_rename(tmp_path):
+    env = Env(tmp_path)
+    write(env.left / "a.dcm", b"AAAA", 1000)
+    job = env.job()
+    env.run(job)
+    assert (env.right / "a.dcm").read_bytes() == b"AAAA"
+
+    (env.left / "a.dcm").rename(env.left / "b.dcm")
+    plan = env.plan(job)
+    assert len(plan.items) == 1
+    it = plan.items[0]
+    assert it.rel == "a.dcm" and it.action == R.ACT_RENAME_R
+    assert it.new_rel == "b.dcm"
+    res = env.execute(job, plan)
+    assert res.renamed == 1 and res.copied == 0 and res.failed == 0
+    assert (env.right / "b.dcm").read_bytes() == b"AAAA"
+    assert not (env.right / "a.dcm").exists()
+    st = env.db.load_sync_state("p-1")
+    assert "b.dcm" in st and "a.dcm" not in st
+    plan2 = env.plan(job)
+    assert plan2.counts == {R.CAT_EQUAL: 1}
+
+
+def test_rename_detection_two_way_right_rename(tmp_path):
+    env = Env(tmp_path)
+    write(env.left / "a.dcm", b"R1", 1000)
+    write(env.right / "a.dcm", b"R1", 1000)
+    job = env.job(variant="two-way")
+    env.run(job)                     # 两端相同，首次会写基线
+    (env.right / "a.dcm").rename(env.right / "b.dcm")
+    plan = env.plan(job)
+    assert len(plan.items) == 1
+    it = plan.items[0]
+    assert it.rel == "a.dcm" and it.action == R.ACT_RENAME_L
+    assert it.new_rel == "b.dcm"
+    res = env.execute(job, plan)
+    assert res.renamed == 1 and res.copied == 0
+    assert (env.left / "b.dcm").read_bytes() == b"R1"
+    assert not (env.left / "a.dcm").exists()
+    assert set(env.db.load_sync_state("p-1")) == {"b.dcm"}
+
+
+def test_rename_detection_skipped_for_update(tmp_path):
+    env = Env(tmp_path)
+    write(env.left / "a.dcm", b"A", 1000)
+    job = env.job(variant="update")
+    env.run(job)
+    (env.left / "a.dcm").rename(env.left / "b.dcm")
+    plan = env.plan(job)
+    acts = {i.rel: i.action for i in plan.items}
+    assert acts == {"a.dcm": R.ACT_NONE, "b.dcm": R.ACT_COPY_L2R}
+    res = env.execute(job, plan)
+    assert res.renamed == 0 and res.copied == 1
+    assert (env.right / "a.dcm").exists() and (env.right / "b.dcm").exists()
+
+
+def test_rename_detection_requires_same_content(tmp_path):
+    env = Env(tmp_path)
+    write(env.left / "a.dcm", b"AAAA", 1000)
+    job = env.job()
+    env.run(job)
+    # 改名但把内容改了、mtime 伪装成旧的 → 哈希不同，不能当重命名
+    (env.left / "a.dcm").rename(env.left / "b.dcm")
+    write(env.left / "b.dcm", b"BBBB", 1000)
+    plan = env.plan(job)
+    acts = {i.rel: i.action for i in plan.items}
+    assert acts.get("b.dcm") == R.ACT_COPY_L2R
+    assert R.ACT_RENAME_R not in acts.values()
+    res = env.execute(job, plan)
+    assert res.renamed == 0 and res.copied == 1
+    assert (env.right / "b.dcm").read_bytes() == b"BBBB"
+    assert (env.right / "a.dcm").read_bytes() == b"AAAA"

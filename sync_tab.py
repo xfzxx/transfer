@@ -499,8 +499,9 @@ class SyncTab(object):
 
     @staticmethod
     def _run_summary(res):
-        return "复制 %d / 删除 %d / 跳过 %d / 失败 %d / 版本 %d" % (
-            res.copied, res.deleted, res.skipped, res.failed, res.versioned)
+        return "复制 %d / 删除 %d / 改名 %d / 跳过 %d / 失败 %d / 版本 %d" % (
+            res.copied, res.deleted, res.renamed, res.skipped, res.failed,
+            res.versioned)
 
     def _status_text(self, status, message, progress):
         if status == "comparing" and progress.get("phase") == "scan":
