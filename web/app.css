@@ -306,3 +306,35 @@ main { padding: 16px 18px 40px; max-width: 960px; margin: 0 auto; }
   padding: 6px 8px;
   border-bottom: 1px solid #eee;
 }
+
+/* ================= 同步页 ================= */
+.sync-table-wrap {
+  max-height: 250px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  margin-top: 4px;
+}
+.sync-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.sync-table th, .sync-table td {
+  text-align: left;
+  padding: 4px 8px;
+  border-bottom: 1px solid #eef0f3;
+  vertical-align: top;
+}
+.sync-table th {
+  position: sticky;
+  top: 0;
+  background: #f8f9fb;
+  font-weight: 600;
+  z-index: 1;
+}
+.sync-table td.rel { word-break: break-all; min-width: 220px; }
+.sync-table td.sz { white-space: nowrap; color: #495057; }
+.sync-table tr.sync-row-error td { color: #b02a37; }
+.sync-table tr.sync-row-conflict td { color: #b45309; }
+.sync-table tr.sync-row-left_only td, .sync-table tr.sync-row-right_only td { color: #0a58ca; }

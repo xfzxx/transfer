@@ -289,7 +289,9 @@ class MaintenanceWorker(object):
                                  ftp_cfg['password'], ftp_cfg['port'],
                                  log_callback=self._ui._threadsafe_log,
                                  timeout=self._core._task_ftp_timeout,
-                                 reconnect_attempts=self._core._task_reconnect_attempts)
+                                 reconnect_attempts=self._core._task_reconnect_attempts,
+                                 tls_mode=ftp_cfg.get('tls_mode', 'none'),
+                                 allow_selfsigned=ftp_cfg.get('allow_selfsigned', False))
             cutoff = time.time() - config.UPLOAD_PART_RECLAIM_DAYS * 86400.0
             base = '/' + str(remote_base or '/').strip().replace('\\', '/').lstrip('/')
             base = base.rstrip('/') or '/'

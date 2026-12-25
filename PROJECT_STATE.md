@@ -196,6 +196,15 @@
 
 合计 **13,889 行**（12 个模块）。另有 `文件传输工具.spec`（打包用）与 `*.py.bak_*`（拆分前的旧件，非生产）。
 
+> **【同步 · 2026-12-25】新增 3 个模块（一期）**：
+> `sync_rules.py`（L0，纯规则）、`sync_core.py`（L2，引擎：端点/扫描/计划/执行/版本/基线/锁）、
+> `sync_tab.py`（L6，第四页「同步」Tk 界面 + 后台线程调度）。
+> `config.py` 加同步任务 JSON 与 `sync_state` 表（`DB_SCHEMA_VERSION` 3→4）；
+> `state_db.py` 加 v3→v4 迁移、基线读写、`heartbeat_short` / `finish_task_short`；
+> `ftp_client.py` 的连接池开始透传 `tls_mode/allow_selfsigned`（修既有池路径 FTPS 退化明文）；
+> `web_app.py` 加 `sync` 快照、`/api/sync/plan`、5 个同步语义动作；`web/` 加同步页与两个模态框。
+> 设计与实施记录：`docs/sync-design.md`（§13 是偏差与验证结果）。
+
 ### 0.2 铁规（**判据真在守它，不是口号**）
 
 1. **每一层只许 import 它下面的层；下层永不知道上层存在。**

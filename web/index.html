@@ -27,6 +27,7 @@
   <button class="tab is-active" data-tab="transfer">传输</button>
   <button class="tab" data-tab="settings">设置</button>
   <button class="tab" data-tab="schedule">定时任务</button>
+  <button class="tab" data-tab="sync">同步</button>
 </nav>
 
 <main>
@@ -261,6 +262,99 @@
       <p class="hint" id="sync-text-2"></p>
     </div>
   </section>
+
+  <!-- ================= 同步（FreeFileSync 式）================= -->
+  <section class="pane" id="pane-sync">
+    <div class="card">
+      <div class="card-head">
+        <span>目录对（左端 = 源 / 备份来源，右端 = 备份 / 目标）</span>
+        <div class="head-actions">
+          <button class="btn btn-outline" id="sync_add_pair_btn">添加目录对…</button>
+          <button class="btn btn-outline" id="sync_edit_pair_btn">编辑…</button>
+          <button class="btn btn-outline" data-click="sync_remove_pair_btn">删除</button>
+        </div>
+      </div>
+      <ul class="list" id="sync-pair-list"></ul>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><span>同步设置</span></div>
+      <div class="row">
+        <span class="lbl">模式</span>
+        <select class="input" data-var="sync_variant">
+          <option value="备份（源为准，不删备份）">备份（源为准，不删备份）</option>
+          <option value="镜像">镜像</option>
+          <option value="更新">更新</option>
+        </select>
+        <span class="lbl">比较</span>
+        <select class="input" data-var="sync_compare">
+          <option value="时间+大小">时间+大小</option>
+          <option value="内容">内容</option>
+          <option value="仅大小">仅大小</option>
+        </select>
+        <span class="lbl">容差(秒)</span>
+        <input class="input input-num" type="number" min="0" max="3600" data-var="sync_tolerance">
+        <span class="lbl">并发(仅本地)</span>
+        <input class="input input-num" type="number" min="1" max="8" data-var="sync_threads">
+      </div>
+      <div class="row">
+        <label class="check"><input type="checkbox" data-var="sync_allow_delete"> 允许删除（镜像/双向；删除的文件进版本目录）</label>
+        <label class="check"><input type="checkbox" data-var="sync_empty_dirs"> 同步空目录</label>
+        <span class="lbl">文件类型过滤</span>
+        <input class="input grow" data-var="sync_file_filter" type="text" placeholder="如 .dcm,.txt" spellcheck="false">
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><span>操作与进度</span></div>
+      <div class="row btns">
+        <button class="btn btn-primary" data-click="sync_compare_btn">对比</button>
+        <button class="btn btn-primary" data-click="sync_start_btn">开始同步</button>
+        <button class="btn btn-outline" data-click="sync_stop_btn">停止</button>
+        <button class="btn btn-outline" id="sync_cleanup_btn">清理备份独有文件…</button>
+        <button class="btn btn-outline" data-click="sync_reset_btn">重置同步记录</button>
+      </div>
+      <div class="progress"><div class="progress-fill" id="sync-prog-fill"></div></div>
+      <p class="hint" id="sync-status-text"></p>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <span>计划（先对比；确认后才会执行）</span>
+        <div class="head-actions">
+          <select class="input" id="sync-cat-filter">
+            <option value="">全部</option>
+            <option value="equal">相同</option>
+            <option value="left_only">仅左端（新）</option>
+            <option value="right_only">仅右端（新）</option>
+            <option value="left_after_right_delete">仅左端（右端曾删除）</option>
+            <option value="right_after_left_delete">仅右端（左端曾删除）</option>
+            <option value="left_newer">左端较新</option>
+            <option value="right_newer">右端较新</option>
+            <option value="conflict">冲突</option>
+            <option value="time_unknown">时间不可用</option>
+            <option value="error">错误</option>
+          </select>
+          <button class="btn btn-outline" id="sync_prev_page_btn">上一页</button>
+          <button class="btn btn-outline" id="sync_next_page_btn">下一页</button>
+          <span class="muted" id="sync-page-label">第 0/0 页（共 0 条）</span>
+          <button class="btn btn-outline" id="sync_export_plan_btn">导出 CSV</button>
+        </div>
+      </div>
+      <div class="sync-table-wrap">
+        <table class="sync-table" id="sync-plan-table">
+          <thead><tr><th>分类</th><th>相对路径</th><th>左端</th><th>右端</th><th>将执行</th></tr></thead>
+          <tbody id="sync-plan-body"></tbody>
+        </table>
+      </div>
+      <p class="hint" id="sync-plan-summary"></p>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><span>同步日志</span></div>
+      <pre class="log log-sm" id="sync-log"></pre>
+    </div>
+  </section>
 </main>
 
 <div class="modal" id="picker" hidden>
@@ -440,6 +534,60 @@
     <div class="modal-foot">
       <button class="btn btn-primary" id="dialog-yes">确定</button>
       <button class="btn btn-outline" id="dialog-no">取消</button>
+    </div>
+  </div>
+</div>
+
+<!-- 同步目录对：左/右端点（本地或 FTP） -->
+<div class="modal" id="sync-pair-form" hidden>
+  <div class="modal-box modal-box-sm">
+    <div class="modal-head">
+      <span id="sp-title">添加目录对</span>
+      <button class="btn btn-outline" id="sp-close">关闭</button>
+    </div>
+    <div class="row">
+      <span class="lbl">左端类型</span>
+      <select class="input" id="sp-left-kind">
+        <option value="local">本地</option>
+        <option value="ftp">FTP</option>
+      </select>
+      <input class="input grow" id="sp-left-path" type="text" spellcheck="false" placeholder="本地目录或 FTP 远程目录">
+      <button class="btn btn-outline" id="sp-left-browse">浏览…</button>
+      <select class="input" id="sp-left-profile"></select>
+    </div>
+    <div class="row">
+      <span class="lbl">右端类型</span>
+      <select class="input" id="sp-right-kind">
+        <option value="local">本地</option>
+        <option value="ftp">FTP</option>
+      </select>
+      <input class="input grow" id="sp-right-path" type="text" spellcheck="false" placeholder="本地目录或 FTP 远程目录">
+      <button class="btn btn-outline" id="sp-right-browse">浏览…</button>
+      <select class="input" id="sp-right-profile"></select>
+    </div>
+    <p class="hint">FTP 端点选一个「设置」页里的配置名；本地端该选项无效。两端不能都是 FTP，也不能是同一个目录。</p>
+    <p class="hint" id="sp-hint"></p>
+    <div class="modal-foot">
+      <button class="btn btn-primary" id="sp-save">保存</button>
+      <button class="btn btn-outline" id="sp-cancel">取消</button>
+    </div>
+  </div>
+</div>
+
+<!-- 清理备份独有文件：先列出来、勾选、再确认 -->
+<div class="modal" id="sync-cleanup-form" hidden>
+  <div class="modal-box">
+    <div class="modal-head">
+      <span>清理备份独有文件</span>
+      <button class="btn btn-outline" id="sc-close">关闭</button>
+    </div>
+    <p class="hint" id="sc-note"></p>
+    <ul class="list list-scroll" id="sc-list"></ul>
+    <p class="hint">选中的文件会移到备份端根目录下的版本目录（不会直接删除）；执行前会重新核实源端现在没有它们。</p>
+    <div class="modal-foot">
+      <button class="btn btn-outline" id="sc-all">全选 / 全不选</button>
+      <button class="btn btn-primary" id="sc-confirm">清理选中</button>
+      <button class="btn btn-outline" id="sc-cancel">取消</button>
     </div>
   </div>
 </div>

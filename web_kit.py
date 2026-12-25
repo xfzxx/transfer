@@ -959,7 +959,7 @@ def facades():
 
 _TARGET_MODULES = ("file_transfer", "transfer_form", "sched_tab", "ui_dialogs",
                    "app_bootstrapper", "ui_channel", "transfer_core",
-                   "maintenance_worker")
+                   "maintenance_worker", "sync_tab")
 
 
 def patch_module(mod):

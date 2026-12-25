@@ -610,6 +610,15 @@ class FileTransferApp:
     # 【阶段2a-修改原因】关闭窗口前把未完成任务显式标为 aborted（reason='user_abort'），
     # 避免任务级锁被一条心跳停止的 running 行占住，直到 30 秒超时才被清掉。
     def _on_close(self):
+        # 【同步】同步在跑时先确认并让它收尾（它也用同一把任务锁，不能直接杀）。
+        try:
+            if self._sync is not None and self._sync.is_active():
+                if not messagebox.askokcancel(
+                        "退出", "同步正在进行，关闭窗口将中断同步（当前文件收尾后停止）。\n确定退出吗？"):
+                    return
+                self._sync.shutdown()
+        except AttributeError:
+            pass
         # 传输中（开始按钮被禁用）关闭窗口会中断任务并留下不完整文件，需确认
         if str(self.start_btn["state"]) == "disabled":
             if messagebox.askokcancel("退出", "传输正在进行，关闭窗口将中断任务并留下不完整文件。\n确定退出吗？"):
@@ -705,12 +714,16 @@ class FileTransferApp:
         #   任务的勾选状态、命令行框里显示的那条命令、顶部那条"工具已移动"的提示，
         #   切走再切回来一个字都不会变，因为没有任何代码有本事去重置它们。
         self.tab_schedule = ttkbootstrap.Frame(self.notebook)
+        # 【同步】第 4 个 Tab。与前三页同一条纪律：一次建好、永不销毁。
+        self.tab_sync = ttkbootstrap.Frame(self.notebook)
         self.notebook.add(self.tab_transfer, text="传输")
         self.notebook.add(self.tab_settings, text="设置")
         self.notebook.add(self.tab_schedule, text="定时任务")
+        self.notebook.add(self.tab_sync, text="同步")
         self._form._build_transfer_tab(self.tab_transfer)
         self._form._build_settings_tab(self.tab_settings)
         self._build_task_tab(self.tab_schedule)
+        self._sync._build_sync_tab(self.tab_sync)
 
     # ==================== 阶段四：Tab3「定时任务」 ====================
     def _build_task_tab(self, main):

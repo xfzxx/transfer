@@ -1,0 +1,1306 @@
+# -*- coding: utf-8 -*-
+r"""同步引擎（FreeFileSync 式）—— 不碰 Tk/Web，只做 IO + 编排。
+
+设计见 docs/sync-design.md。分工：
+  * sync_rules.py  —— 纯规则（分类 / 动作表 / 容差 / 版本路径）；
+  * 本模块         —— 端点（本地 / FTP）、扫描、构建计划、执行、版本目录、基线、任务锁；
+  * sync_tab.py    —— Tk 同步页 + 后台线程调度。
+
+对 UI 的约定：本模块方法都是**同步**的（阻塞到完成），由调用方放进后台线程；
+停止靠传进来的 stop_event；进度/日志靠回调。
+
+任务锁：复用 state_db.claim_task 的同一把锁（tasks 表里 src_type='sync' 的一行），
+所以同步运行期间传输页/计划任务的 claim_task 会拿到 TaskLockedError，反之亦然。
+"""
+
+import contextlib
+import datetime
+import hashlib
+import json
+import os
+import shutil
+import stat
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+import config
+import ftp_client
+import sync_rules as R
+
+_MAX_HASH_READ = 1024 * 1024
+_SCAN_PROGRESS_EVERY = 200
+
+
+class SyncError(Exception):
+    """同步的配置 / 环境错误（不可重试）。"""
+
+
+class SyncCancelled(SyncError):
+    """用户点了停止。"""
+
+
+class PlanStaleError(SyncError):
+    """对比之后文件/设置变了 —— 这一条不执行，要求重新对比。"""
+
+
+# ===================== 数据结构 =====================
+
+
+class Entry(object):
+    """一次扫描得到的一个文件。mtime 统一为 epoch 秒（整数）。"""
+    __slots__ = ("rel", "size", "mtime", "precision")
+
+    def __init__(self, rel, size, mtime, precision="s"):
+        self.rel = rel
+        self.size = int(size)
+        self.mtime = None if mtime is None else int(mtime)
+        self.precision = precision or "s"
+
+    def side(self):
+        return (self.size, self.mtime, self.precision)
+
+
+class ScanResult(object):
+    __slots__ = ("files", "dirs", "errors", "reserved", "links", "total_bytes")
+
+    def __init__(self):
+        self.files = {}
+        self.dirs = set()
+        self.errors = []
+        self.reserved = 0
+        self.links = 0
+        self.total_bytes = 0
+
+
+class PlanItem(object):
+    __slots__ = ("pair_id", "rel", "category", "action", "reason",
+                 "l_size", "l_mtime", "l_precision",
+                 "r_size", "r_mtime", "r_precision",
+                 "l_hash", "r_hash", "baseline_dirty", "status", "error")
+
+    def __init__(self, pair_id, rel, category, action, reason="",
+                 l_size=None, l_mtime=None, l_precision=None,
+                 r_size=None, r_mtime=None, r_precision=None,
+                 l_hash=None, r_hash=None, baseline_dirty=False):
+        self.pair_id = pair_id
+        self.rel = rel
+        self.category = category
+        self.action = action
+        self.reason = reason or ""
+        self.l_size = l_size
+        self.l_mtime = l_mtime
+        self.l_precision = l_precision
+        self.r_size = r_size
+        self.r_mtime = r_mtime
+        self.r_precision = r_precision
+        self.l_hash = l_hash
+        self.r_hash = r_hash
+        self.baseline_dirty = bool(baseline_dirty)
+        self.status = "pending"          # pending / done / failed / skipped
+        self.error = None
+
+    def side_l(self):
+        return None if self.l_size is None else (self.l_size, self.l_mtime, self.l_precision)
+
+    def side_r(self):
+        return None if self.r_size is None else (self.r_size, self.r_mtime, self.r_precision)
+
+    def to_dict(self, variant=None):
+        d = {
+            "pair_id": self.pair_id, "rel": self.rel,
+            "category": self.category, "category_label": R.CATEGORY_LABELS.get(
+                self.category, self.category),
+            "action": self.action,
+            "action_label": R.describe_action(variant, self.category, self.action)
+            if variant else R.ACTION_LABELS.get(self.action, self.action),
+            "reason": self.reason,
+            "l_size": self.l_size, "l_mtime": self.l_mtime, "l_precision": self.l_precision,
+            "r_size": self.r_size, "r_mtime": self.r_mtime, "r_precision": self.r_precision,
+            "status": self.status, "error": self.error,
+        }
+        return d
+
+
+class SyncPlan(object):
+    __slots__ = ("job_token", "job", "items", "pair_infos", "dirs_to_create",
+                 "baseline_gone", "counts", "action_counts", "created_at",
+                 "elapsed_s")
+
+    def __init__(self, job_token, job, items, pair_infos, dirs_to_create,
+                 baseline_gone, created_at, elapsed_s=0.0):
+        self.job_token = job_token
+        self.job = job
+        self.items = items
+        self.pair_infos = pair_infos
+        self.dirs_to_create = dirs_to_create
+        self.baseline_gone = baseline_gone
+        self.created_at = created_at
+        self.elapsed_s = elapsed_s
+        counts, actions = {}, {}
+        for it in items:
+            counts[it.category] = counts.get(it.category, 0) + 1
+            actions[it.action] = actions.get(it.action, 0) + 1
+        self.counts = counts
+        self.action_counts = actions
+
+    def summary(self):
+        return {
+            "job_token": self.job_token, "total": len(self.items),
+            "counts": dict(self.counts), "actions": dict(self.action_counts),
+            "pairs": list(self.pair_infos), "created_at": self.created_at,
+            "elapsed_s": self.elapsed_s,
+            "dirs_to_create": sum(len(v) for v in self.dirs_to_create.values()),
+        }
+
+    def page(self, offset=0, limit=200, category=None):
+        rows = self.items
+        if category and category != "all":
+            rows = [it for it in rows if it.category == category]
+        total = len(rows)
+        try:
+            offset = max(0, int(offset))
+        except (TypeError, ValueError):
+            offset = 0
+        try:
+            limit = max(1, min(1000, int(limit)))
+        except (TypeError, ValueError):
+            limit = 200
+        variant = self.job.get("variant")
+        return {"total": total, "offset": offset, "limit": limit,
+                "rows": [it.to_dict(variant) for it in rows[offset:offset + limit]]}
+
+    def all_rows(self):
+        variant = self.job.get("variant")
+        return [it.to_dict(variant) for it in self.items]
+
+
+class RunResult(object):
+    __slots__ = ("status", "started_at", "finished_at", "total", "copied", "deleted",
+                 "skipped", "failed", "versioned", "dirs_created", "dirs_failed",
+                 "bytes_done", "bytes_total", "errors", "end_reason")
+
+    def __init__(self, total=0, bytes_total=0):
+        self.status = "done"
+        self.started_at = None
+        self.finished_at = None
+        self.total = int(total)
+        self.copied = 0
+        self.deleted = 0
+        self.skipped = 0
+        self.failed = 0
+        self.versioned = 0
+        self.dirs_created = 0
+        self.dirs_failed = 0
+        self.bytes_done = 0
+        self.bytes_total = int(bytes_total)
+        self.errors = []
+        self.end_reason = ""
+
+    def to_dict(self):
+        return {
+            "status": self.status, "started_at": self.started_at,
+            "finished_at": self.finished_at, "total": self.total,
+            "copied": self.copied, "deleted": self.deleted,
+            "skipped": self.skipped, "failed": self.failed,
+            "versioned": self.versioned, "dirs_created": self.dirs_created,
+            "dirs_failed": self.dirs_failed, "bytes_done": self.bytes_done,
+            "bytes_total": self.bytes_total, "errors": list(self.errors),
+            "end_reason": self.end_reason,
+        }
+
+
+def job_token(job):
+    """把 job 规范化后算一个稳定指纹，用于判断「计划是不是还在为同一套设置算的」。"""
+    cleaned = config._clean_sync_job(job)
+    raw = json.dumps(cleaned, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+
+
+def _side(entry):
+    return entry.side() if entry is not None else None
+
+
+def _now():
+    return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _profile_map(profiles):
+    if isinstance(profiles, dict):
+        return {str(k): v for k, v in profiles.items() if isinstance(v, dict)}
+    out = {}
+    for p in (profiles or []):
+        if isinstance(p, dict) and p.get("name"):
+            out[str(p["name"])] = p
+    return out
+
+
+# ===================== 端点 =====================
+
+
+class LocalEndpoint(object):
+    kind = "local"
+
+    def __init__(self, ep):
+        self.root = os.path.abspath(ep.get("path") or "")
+        self.profile = ""
+
+    def describe(self):
+        return "本地 " + self.root
+
+    def validate(self):
+        if not self.root:
+            raise SyncError("本地路径为空")
+        if not os.path.isdir(self.root):
+            raise SyncError("本地目录不存在或不是文件夹：%s" % self.root)
+
+    def child_path(self, rel):
+        rel = R.normalize_rel(rel)
+        if not rel:
+            return self.root
+        return os.path.join(self.root, *rel.split("/"))
+
+    def stat(self, rel):
+        p = self.child_path(rel)
+        try:
+            st = os.stat(p, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        except OSError as e:
+            raise SyncError("读取文件属性失败：%s（%s）" % (p, e)) from e
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        return Entry(rel, st.st_size, int(st.st_mtime), "s")
+
+    def scan(self, extensions=None, stop_event=None, progress=None):
+        """递归扫描本地目录。不跟随符号链接/目录联接；保留名跳过。"""
+        res = ScanResult()
+        root = self.root
+        stack = [(root, "")]
+        count = 0
+        while stack:
+            if stop_event is not None and stop_event.is_set():
+                raise SyncCancelled("已停止")
+            abs_dir, rel_dir = stack.pop()
+            try:
+                with os.scandir(abs_dir) as it:
+                    entries = list(it)
+            except OSError as e:
+                res.errors.append((rel_dir or ".", str(e)))
+                continue
+            for de in entries:
+                rel = de.name if not rel_dir else rel_dir + "/" + de.name
+                if R.is_reserved_rel(rel):
+                    res.reserved += 1
+                    continue
+                try:
+                    if de.is_symlink() or _is_junction(de.path):
+                        res.links += 1
+                        continue
+                    if de.is_dir(follow_symlinks=False):
+                        res.dirs.add(rel)
+                        stack.append((de.path, rel))
+                        continue
+                    if not de.is_file(follow_symlinks=False):
+                        continue
+                    st = de.stat(follow_symlinks=False)
+                except OSError as e:
+                    res.errors.append((rel, str(e)))
+                    continue
+                if not R.matches_filter(rel, extensions):
+                    continue
+                res.files[rel] = Entry(rel, st.st_size, int(st.st_mtime), "s")
+                count += 1
+                res.total_bytes += int(st.st_size)
+                if progress is not None and count % _SCAN_PROGRESS_EVERY == 0:
+                    progress({"files": count, "bytes": res.total_bytes,
+                              "dirs": len(res.dirs)})
+        if progress is not None:
+            progress({"files": count, "bytes": res.total_bytes, "dirs": len(res.dirs)})
+        return res
+
+    def hash_file(self, entry):
+        h = hashlib.sha256()
+        path = self.child_path(entry.rel)
+        with open(path, "rb") as f:
+            while True:
+                chunk = f.read(_MAX_HASH_READ)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return h.hexdigest()
+
+    def move_to_version(self, rel, stamp):
+        """把 rel 移到 `root/.transfer_versions/<stamp>/<rel>`；返回版本相对路径。"""
+        src = self.child_path(rel)
+        for n in range(0, 1000):
+            vrel = config.SYNC_VERSION_DIR + "/" + R.version_rel_path(stamp, rel, n)
+            vabs = self.child_path(vrel)
+            if os.path.exists(vabs):
+                continue
+            parent = os.path.dirname(vabs)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            os.replace(src, vabs)
+            return vrel
+        raise SyncError("版本目录里同名文件太多，无法版本化：%s" % rel)
+
+    def ensure_dir(self, rel_dir):
+        if not rel_dir:
+            return
+        os.makedirs(self.child_path(rel_dir), exist_ok=True)
+
+    def close(self):
+        pass
+
+
+def _is_junction(path):
+    fn = getattr(os.path, "isjunction", None)
+    if fn is None:
+        return False
+    try:
+        return bool(fn(path))
+    except OSError:
+        return False
+
+
+class FtpEndpoint(object):
+    """FTP / FTPS 端点。用 FTPPooledConn（带断线重连与 TLS 参数）做所有 IO。"""
+    kind = "ftp"
+
+    def __init__(self, ep, profiles=None, log=None, timeout=10):
+        self.profile_name = ep.get("profile") or ""
+        self.profile = _profile_map(profiles).get(self.profile_name) or {}
+        raw = (ep.get("path") or "").strip() or \
+            (self.profile.get("remote_dir") or "").strip()
+        if raw and not raw.startswith("/"):
+            raw = "/" + raw.replace("\\", "/")
+        self.root = (raw.rstrip("/") or "/") if raw else "/"
+        self._log = log or (lambda m: None)
+        self._timeout = timeout
+        self._conn = None
+
+    def describe(self):
+        return "FTP %s%s" % (self.profile.get("host", "?"), self.root)
+
+    def _get_conn(self):
+        if self._conn is not None:
+            return self._conn
+        if not self.profile:
+            raise SyncError("FTP 配置不存在：%r（请先在设置页新建/选择配置）" % self.profile_name)
+        host = self.profile.get("host") or ""
+        if not host:
+            raise SyncError("FTP 配置 %r 缺少服务器地址" % self.profile_name)
+        conn = ftp_client.FTPPooledConn(
+            host, self.profile.get("user") or "", self.profile.get("password") or "",
+            int(self.profile.get("port") or 21),
+            timeout=self._timeout, log_callback=self._log,
+            tls_mode=self.profile.get("tls_mode", "none"),
+            allow_selfsigned=self.profile.get("allow_selfsigned", False))
+        self._conn = conn
+        return conn
+
+    def close(self):
+        conn, self._conn = self._conn, None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def validate(self):
+        conn = self._get_conn()
+        try:
+            conn.cwd(self.root)
+        except Exception as e:
+            raise SyncError("无法进入远程目录 %s：%s" % (self.root, e)) from e
+
+    def _abs(self, rel):
+        rel = R.normalize_rel(rel)
+        if self.root == "/":
+            return "/" + rel if rel else "/"
+        return self.root + "/" + rel if rel else self.root
+
+    def child_path(self, rel):
+        return self._abs(rel)
+
+    def stat(self, rel):
+        conn = self._get_conn()
+        abs_path = self._abs(rel)
+        size = conn.size(abs_path)
+        if size is None:
+            # 服务器不支持 SIZE，或文件不存在 → 用父目录严格列举区分
+            parent_rel = R.normalize_rel(rel).rpartition("/")[0]
+            try:
+                files, _dirs = conn.list_dir_strict(self._abs(parent_rel))
+            except Exception as e:
+                raise SyncError("读取远端属性失败：%s（%s）" % (abs_path, e)) from e
+            name = rel.rpartition("/")[2]
+            for n, s, _mraw, mnorm, mprec in files:
+                if n == name:
+                    return Entry(rel, s, mnorm, mprec or "s")
+            return None
+        mtime = conn.mtime(abs_path)
+        return Entry(rel, size, mtime, "s")
+
+    def scan(self, extensions=None, stop_event=None, progress=None):
+        res = ScanResult()
+        conn = self._get_conn()
+        stack = [("", self.root)]
+        count = 0
+        while stack:
+            if stop_event is not None and stop_event.is_set():
+                raise SyncCancelled("已停止")
+            rel_dir, abs_dir = stack.pop()
+            try:
+                files, subdirs = conn.list_dir_strict(abs_dir)
+            except Exception as e:      # noqa: BLE001 —— 交给 build_plan 判"扫描不完整"
+                res.errors.append((rel_dir or ".", str(e)))
+                continue
+            for name, size, _mraw, mnorm, mprec in files:
+                rel = name if not rel_dir else rel_dir + "/" + name
+                if R.is_reserved_rel(rel):
+                    res.reserved += 1
+                    continue
+                if not R.matches_filter(rel, extensions):
+                    continue
+                res.files[rel] = Entry(rel, size, mnorm, mprec or "s")
+                res.total_bytes += int(size)
+                count += 1
+                if progress is not None and count % _SCAN_PROGRESS_EVERY == 0:
+                    progress({"files": count, "bytes": res.total_bytes,
+                              "dirs": len(res.dirs)})
+            for name in subdirs:
+                rel = name if not rel_dir else rel_dir + "/" + name
+                if R.is_reserved_rel(rel):
+                    res.reserved += 1
+                    continue
+                res.dirs.add(rel)
+                stack.append((rel, self._abs(rel)))
+        if progress is not None:
+            progress({"files": count, "bytes": res.total_bytes, "dirs": len(res.dirs)})
+        return res
+
+    def hash_file(self, entry):
+        return self._get_conn().hash_file(self._abs(entry.rel), "sha256")
+
+    def move_to_version(self, rel, stamp):
+        conn = self._get_conn()
+        for n in range(0, 1000):
+            vrel = config.SYNC_VERSION_DIR + "/" + R.version_rel_path(stamp, rel, n)
+            vabs = self._abs(vrel)
+            try:
+                if conn.size(vabs) is not None:
+                    continue
+            except Exception:
+                pass
+            conn.ensure_remote_dir(vabs.rpartition("/")[0])
+            conn.rename(self._abs(rel), vabs)
+            return vrel
+        raise SyncError("版本目录里同名文件太多，无法版本化：%s" % rel)
+
+    def ensure_dir(self, rel_dir):
+        if rel_dir:
+            self._get_conn().ensure_remote_dir(self._abs(rel_dir))
+
+    def put_local(self, local_path, rel, expected_size):
+        """本地上传到本端点（远端原子 .part 上传 + SIZE 校验），返回新的远端 Entry。"""
+        conn = self._get_conn()
+        abs_path = self._abs(rel)
+        conn.ensure_remote_dir(abs_path.rpartition("/")[0])
+        conn.upload_file(local_path, abs_path)
+        new = self.stat(rel)
+        if new is None or new.size != expected_size:
+            raise SyncError("上传后校验失败：%s" % rel)
+        return new
+
+    def get_to_local(self, rel, local_path, expected_size):
+        """从本端点下载到 local_path（调用方负责给它一个临时名字）。"""
+        conn = self._get_conn()
+        conn.download_file(self._abs(rel), local_path, None)
+        try:
+            got = os.path.getsize(local_path)
+        except OSError as e:
+            raise SyncError("下载后读不到文件：%s（%s）" % (rel, e)) from e
+        if got != expected_size:
+            raise SyncError("下载字节数不符：%s（期望 %s，实际 %s）" % (rel, expected_size, got))
+
+
+def _make_endpoint(ep, profiles, log=None, timeout=10):
+    kind = ep.get("kind")
+    if kind == "local":
+        return LocalEndpoint(ep)
+    if kind == "ftp":
+        return FtpEndpoint(ep, profiles, log=log, timeout=timeout)
+    raise SyncError("不支持的端点类型：%r" % (kind,))
+
+
+# ===================== 引擎 =====================
+
+
+class _BaselineBatch(object):
+    """批量写基线：攒够 config.DB_BATCH_SIZE 条或收尾时一次事务提交。"""
+
+    def __init__(self, db):
+        self._db = db
+        self._ops = {}
+        self._pending = 0
+
+    def _bucket(self, pair_id):
+        b = self._ops.get(pair_id)
+        if b is None:
+            b = {"upserts": {}, "deletes": set()}
+            self._ops[pair_id] = b
+        return b
+
+    def upsert(self, pair_id, row):
+        b = self._bucket(pair_id)
+        rel = row["rel_path"]
+        b["deletes"].discard(rel)
+        b["upserts"][rel] = row
+        self._pending += 1
+        self._maybe_flush()
+
+    def delete(self, pair_id, rel):
+        b = self._bucket(pair_id)
+        b["upserts"].pop(rel, None)
+        if rel not in b["deletes"]:
+            b["deletes"].add(rel)
+            self._pending += 1
+        self._maybe_flush()
+
+    def _maybe_flush(self):
+        if self._pending >= config.DB_BATCH_SIZE:
+            self.flush()
+
+    def flush(self):
+        for pair_id, b in list(self._ops.items()):
+            ups = list(b["upserts"].values())
+            dels = list(b["deletes"])
+            if ups or dels:
+                self._db.apply_sync_state_ops(pair_id, upserts=ups, deletes=dels)
+        self._ops = {}
+        self._pending = 0
+
+
+class SyncEngine(object):
+    def __init__(self, db, log=None, retry_count=0, ftp_timeout=10):
+        self._db = db
+        self._log = log or (lambda msg: None)
+        self._retry_count = max(0, int(retry_count or 0))
+        self._ftp_timeout = int(ftp_timeout or 10)
+
+    # ---------- 任务锁 / 心跳 ----------
+
+    @contextlib.contextmanager
+    def _task_lock(self, job):
+        if self._db is None:
+            raise SyncError("状态库不可用，不能运行同步")
+        task_id = self._db.claim_task(
+            "sync", str(job.get("name") or "同步"),
+            "sync", "", str(job.get("variant") or "sync"), set(), 0)
+        fin = {"total_seen": 0, "done_count": 0, "skipped_count": 0,
+               "failed_count": 0, "end_reason": "", "status": "finished"}
+        stop_beat = threading.Event()
+
+        def _beat():
+            while not stop_beat.wait(config.DB_HEARTBEAT_INTERVAL_S):
+                try:
+                    self._db.heartbeat_short(task_id)
+                except Exception:
+                    pass
+
+        th = threading.Thread(target=_beat, name="sync-heartbeat", daemon=True)
+        th.start()
+        try:
+            yield task_id, fin
+        except BaseException as exc:
+            stop_beat.set()
+            th.join(timeout=2.0)
+            try:
+                self._db.abort_task(
+                    task_id, "stopped" if isinstance(exc, SyncCancelled) else "error")
+            except Exception:
+                pass
+            raise
+        else:
+            stop_beat.set()
+            th.join(timeout=2.0)
+            try:
+                self._db.finish_task_short(
+                    task_id, fin.get("status", "finished"),
+                    total_seen=fin["total_seen"], done_count=fin["done_count"],
+                    skipped_count=fin["skipped_count"], failed_count=fin["failed_count"],
+                    end_reason=fin["end_reason"])
+            except Exception:
+                pass
+
+    # ---------- 计划 ----------
+
+    def build_plan(self, job, profiles=None, *, stop_event=None, progress=None):
+        job = config._clean_sync_job(job)
+        if job is None:
+            raise SyncError("同步配置无效")
+        self._check_variant(job)
+        if not job["pairs"]:
+            raise SyncError("请先添加目录对")
+        pmap = _profile_map(profiles)
+        t0 = time.time()
+        items, pair_infos, dirs_to_create, baseline_gone = [], [], {}, {}
+        with self._task_lock(job) as (task_id, fin):
+            for idx, pair in enumerate(job["pairs"]):
+                if stop_event is not None and stop_event.is_set():
+                    raise SyncCancelled("已停止")
+                one = self._plan_pair(job, pair, idx, pmap, stop_event, progress)
+                items.extend(one["items"])
+                if one["dirs"]:
+                    dirs_to_create[pair["id"]] = one["dirs"]
+                if one["gone"]:
+                    baseline_gone[pair["id"]] = one["gone"]
+                pair_infos.append(one["info"])
+                fin["total_seen"] = len(items)
+        plan = SyncPlan(job_token(job), job, items, pair_infos, dirs_to_create,
+                        baseline_gone, _now(), elapsed_s=round(time.time() - t0, 3))
+        self._log("对比完成：%d 项（%s）" % (
+            len(items), ", ".join("%s=%d" % (R.CATEGORY_LABELS.get(k, k), v)
+                                  for k, v in sorted(plan.counts.items()))))
+        return plan
+
+    def _plan_pair(self, job, pair, idx, pmap, stop_event, progress):
+        left = _make_endpoint(pair["left"], pmap, log=self._log,
+                              timeout=self._ftp_timeout)
+        right = _make_endpoint(pair["right"], pmap, log=self._log,
+                               timeout=self._ftp_timeout)
+        try:
+            left.validate()
+            right.validate()
+            try:
+                baseline = self._db.load_sync_state(pair["id"]) if self._db else {}
+            except Exception as e:
+                raise SyncError("读取同步基线失败：%s" % e) from e
+            exts = R.parse_extensions(job["file_filter"])
+
+            def _lprog(d, _idx=idx):
+                if progress is not None:
+                    progress({"phase": "scan", "pair": _idx, "side": "left", **d})
+
+            def _rprog(d, _idx=idx):
+                if progress is not None:
+                    progress({"phase": "scan", "pair": _idx, "side": "right", **d})
+
+            lres = left.scan(exts, stop_event, _lprog)
+            rres = right.scan(exts, stop_event, _rprog)
+            if lres.errors or rres.errors:
+                msg = _format_scan_errors(lres.errors, "左端") + \
+                    _format_scan_errors(rres.errors, "右端")
+                raise SyncError("扫描不完整，本次不生成计划（避免误删）：" + msg)
+            self._log("对比 [%s] %s ↔ %s：左 %d 个文件 / 右 %d 个文件" % (
+                pair["id"], left.describe(), right.describe(),
+                len(lres.files), len(rres.files)))
+            pair_items, pair_dirs, gone = self._build_pair_items(
+                job, pair, left, right, baseline, lres, rres, stop_event, progress)
+            return {
+                "items": pair_items, "dirs": pair_dirs, "gone": gone,
+                "info": {
+                    "pair_id": pair["id"],
+                    "left": pair["left"], "right": pair["right"],
+                    "files_left": len(lres.files), "files_right": len(rres.files),
+                    "baseline_rows": len(baseline),
+                    "dirs_to_create": len(pair_dirs),
+                },
+            }
+        finally:
+            left.close()
+            right.close()
+
+    def _check_variant(self, job):
+        variant = job.get("variant")
+        if variant not in R.PHASE1_VARIANTS:
+            raise SyncError("同步模式「%s」在二期才实现；一期只支持 备份/镜像/更新" % (
+                config.SYNC_VARIANT_LABELS.get(variant, variant)))
+
+    def _build_pair_items(self, job, pair, left, right, baseline, lres, rres,
+                          stop_event, progress):
+        mode = job["compare"]
+        tol = job["mtime_tolerance_s"]
+        variant = job["variant"]
+        allow_delete = job["allow_delete"]
+        items = []
+        rels = sorted(set(lres.files) | set(rres.files))
+
+        # 仅大小写不同的跨端同名文件：Windows 本地端会撞在一起。双方都标错误、不执行。
+        case_errors = {}
+        r_case = {}
+        for rel in rres.files:
+            r_case.setdefault(rel.casefold(), []).append(rel)
+        for rel in lres.files:
+            if rel in rres.files:
+                continue
+            for other in r_case.get(rel.casefold(), ()):
+                if other != rel:
+                    reason = "仅大小写不同（左 %s / 右 %s），不自动处理" % (rel, other)
+                    case_errors[rel] = reason
+                    case_errors[other] = reason
+
+        for n, rel in enumerate(rels):
+            if stop_event is not None and stop_event.is_set():
+                raise SyncCancelled("已停止")
+            le = lres.files.get(rel)
+            re_ = rres.files.get(rel)
+            lhash = rhash = None
+            reason = ""
+            if rel in case_errors:
+                cat, action = R.CAT_ERROR, R.ACT_SKIP
+                reason = case_errors[rel]
+                base_row = None
+                dirty = True
+            else:
+                base_row = baseline.get(rel)
+                left_side = le.side() if le is not None else None
+                right_side = re_.side() if re_ is not None else None
+                content_equal = None
+                if mode == "content" and le is not None and re_ is not None:
+                    try:
+                        lhash = left.hash_file(le)
+                        rhash = right.hash_file(re_)
+                        content_equal = lhash == rhash
+                    except Exception as e:      # noqa: BLE001 —— 单个文件读失败只影响这一条
+                        cat, action = R.CAT_ERROR, R.ACT_SKIP
+                        reason = "计算哈希失败：%s" % e
+                        items.append(PlanItem(
+                            pair["id"], rel, cat, action, reason,
+                            l_size=le.size if le else None,
+                            l_mtime=le.mtime if le else None,
+                            l_precision=le.precision if le else None,
+                            r_size=re_.size if re_ else None,
+                            r_mtime=re_.mtime if re_ else None,
+                            r_precision=re_.precision if re_ else None,
+                            baseline_dirty=True))
+                        continue
+                cat = R.classify(left_side, right_side, base_row, mode=mode,
+                                 tolerance=tol, content_equal=content_equal)
+                if R.needs_hash_check(cat, left_side, right_side):
+                    try:
+                        lhash = left.hash_file(le)
+                        rhash = right.hash_file(re_)
+                        cat = R.hash_equal_refines(cat, lhash == rhash)
+                    except Exception as e:      # noqa: BLE001
+                        cat = R.CAT_ERROR
+                        reason = "计算哈希失败：%s" % e
+                action = R.action_for(variant, cat, allow_delete=allow_delete)
+                dirty = _baseline_dirty(base_row, left_side, right_side, tol)
+            item = PlanItem(
+                pair["id"], rel, cat, action, reason,
+                l_size=le.size if le is not None else None,
+                l_mtime=le.mtime if le is not None else None,
+                l_precision=le.precision if le is not None else None,
+                r_size=re_.size if re_ is not None else None,
+                r_mtime=re_.mtime if re_ is not None else None,
+                r_precision=re_.precision if re_ is not None else None,
+                l_hash=lhash, r_hash=rhash, baseline_dirty=dirty)
+            items.append(item)
+            if progress is not None and n and n % 1000 == 0:
+                progress({"phase": "classify", "pair": 0, "files": n})
+        # 源端的空目录（其下没有文件）→ 目标端缺的那些
+        dirs_to_create = []
+        if job["sync_empty_dirs"]:
+            ancestors = set()
+            for rel in lres.files:
+                parts = rel.split("/")
+                for i in range(1, len(parts)):
+                    ancestors.add("/".join(parts[:i]))
+            for d in sorted(lres.dirs):
+                if d in ancestors:
+                    continue
+                if d not in rres.dirs:
+                    dirs_to_create.append(d)
+        gone = [rel for rel in baseline if rel not in lres.files and rel not in rres.files]
+        return items, dirs_to_create, gone
+
+    # ---------- 执行 ----------
+
+    def execute(self, job, plan, profiles=None, *, stop_event=None, progress=None):
+        job = config._clean_sync_job(job)
+        if job is None:
+            raise SyncError("同步配置无效")
+        self._check_variant(job)
+        if plan is None:
+            raise SyncError("还没有对比结果")
+        if plan.job_token != job_token(job):
+            raise SyncError("设置已变化，请重新对比后再开始同步")
+        pmap = _profile_map(profiles)
+        result = RunResult(total=len(plan.items))
+        result.started_at = _now()
+        result.bytes_total = sum(
+            (it.l_size or 0) for it in plan.items if it.action == R.ACT_COPY_L2R)
+        result.bytes_total += sum(
+            (it.r_size or 0) for it in plan.items if it.action == R.ACT_COPY_R2L)
+
+        with self._task_lock(job) as (task_id, fin):
+            fin["total_seen"] = len(plan.items)
+            stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S") + "-%d" % task_id
+            writer = _BaselineBatch(self._db)
+            pairs = {p["id"]: p for p in job["pairs"]}
+            endpoints = {}
+            for p in job["pairs"]:
+                endpoints[p["id"]] = (
+                    _make_endpoint(p["left"], pmap, log=self._log,
+                                   timeout=self._ftp_timeout),
+                    _make_endpoint(p["right"], pmap, log=self._log,
+                                   timeout=self._ftp_timeout))
+            stopped = False
+            try:
+                # 基线里「两端都没了」的行：直接清掉
+                for pair_id, rels in plan.baseline_gone.items():
+                    for rel in rels:
+                        writer.delete(pair_id, rel)
+
+                # 无动作 / 相同 / 跳过：标状态；相同但基线脏的刷新基线
+                work = []
+                for it in plan.items:
+                    if it.action in (R.ACT_COPY_L2R, R.ACT_COPY_R2L,
+                                     R.ACT_DELETE_L, R.ACT_DELETE_R):
+                        work.append(it)
+                        continue
+                    it.status = "skipped"
+                    result.skipped += 1
+                    if it.category == R.CAT_EQUAL and it.baseline_dirty:
+                        writer.upsert(it.pair_id, _row_from_item(it, "equal"))
+
+                # 先写入类（复制），后删除类 —— 少一个「删了还没补」的窗口
+                ordered = [it for it in work if it.action in (R.ACT_COPY_L2R, R.ACT_COPY_R2L)]
+                ordered += [it for it in work if it.action in (R.ACT_DELETE_L, R.ACT_DELETE_R)]
+                done_n = 0
+
+                def _report(it):
+                    if progress is not None:
+                        progress({
+                            "phase": "run", "done": done_n, "total": len(ordered),
+                            "copied": result.copied, "deleted": result.deleted,
+                            "failed": result.failed, "skipped": result.skipped,
+                            "bytes_done": result.bytes_done,
+                            "bytes_total": result.bytes_total,
+                            "current": it.rel,
+                        })
+
+                def _fail(it, exc):
+                    it.status = "failed"
+                    it.error = str(exc)
+                    result.failed += 1
+                    result.errors.append({"pair_id": it.pair_id, "rel": it.rel,
+                                          "error": str(exc)})
+                    self._log("[失败] %s：%s" % (it.rel, exc))
+
+                def _run_serial(items_):
+                    nonlocal done_n, stopped
+                    for it in items_:
+                        if stop_event is not None and stop_event.is_set():
+                            stopped = True
+                            break
+                        if pairs.get(it.pair_id) is None:
+                            _fail(it, SyncError("目录对已不存在"))
+                        else:
+                            left, right = endpoints[it.pair_id]
+                            try:
+                                out = self._run_item(job, it, left, right, stamp,
+                                                     stop_event)
+                                self._apply_outcome(it, out, writer, result)
+                            except SyncCancelled:
+                                stopped = True
+                                break
+                            except Exception as e:      # noqa: BLE001
+                                _fail(it, e)
+                        done_n += 1
+                        _report(it)
+
+                # 并发只对「本地↔本地 的复制」生效（LocalEndpoint 无状态，可共享）；
+                # FTP 端点持有连接，仍按顺序走。删除永远在复制之后、串行。
+                workers = max(1, min(int(job.get("threads") or 1), 8))
+                parallel, serial = [], []
+                for it in ordered:
+                    if (it.action in (R.ACT_COPY_L2R, R.ACT_COPY_R2L)
+                            and endpoints[it.pair_id][0].kind == "local"
+                            and endpoints[it.pair_id][1].kind == "local"):
+                        parallel.append(it)
+                    else:
+                        serial.append(it)
+                if workers > 1 and len(parallel) > 1:
+                    with ThreadPoolExecutor(max_workers=workers,
+                                            thread_name_prefix="sync-copy") as ex:
+                        fut_map = {}
+                        for it in parallel:
+                            if stop_event is not None and stop_event.is_set():
+                                stopped = True
+                                break
+                            if pairs.get(it.pair_id) is None:
+                                _fail(it, SyncError("目录对已不存在"))
+                                done_n += 1
+                                _report(it)
+                                continue
+                            left, right = endpoints[it.pair_id]
+                            fut = ex.submit(self._run_item, job, it, left, right,
+                                            stamp, stop_event)
+                            fut_map[fut] = it
+                        for fut in as_completed(fut_map):
+                            it = fut_map[fut]
+                            try:
+                                out = fut.result()
+                                self._apply_outcome(it, out, writer, result)
+                            except SyncCancelled:
+                                stopped = True
+                            except Exception as e:      # noqa: BLE001
+                                _fail(it, e)
+                            done_n += 1
+                            _report(it)
+                    if not stopped:
+                        _run_serial(serial)
+                else:
+                    _run_serial(ordered)
+                # 空目录创建
+                for pair_id, dirs in plan.dirs_to_create.items():
+                    if stop_event is not None and stop_event.is_set():
+                        stopped = True
+                        break
+                    eps = endpoints.get(pair_id)
+                    if not eps:
+                        continue
+                    for d in dirs:
+                        try:
+                            eps[1].ensure_dir(d)
+                            result.dirs_created += 1
+                        except Exception as e:      # noqa: BLE001
+                            result.dirs_failed += 1
+                            result.errors.append({"pair_id": pair_id, "rel": d,
+                                                  "error": "创建目录失败：%s" % e})
+            finally:
+                writer.flush()
+                for left_ep, right_ep in endpoints.values():
+                    left_ep.close()
+                    right_ep.close()
+
+            if stopped:
+                result.status = "stopped"
+                result.end_reason = "stopped"
+            elif result.failed or result.dirs_failed:
+                result.status = "partial" if (result.copied + result.deleted) else "error"
+                result.end_reason = "errors"
+            else:
+                result.status = "done"
+                result.end_reason = "finished"
+            fin["done_count"] = result.copied + result.deleted
+            fin["skipped_count"] = result.skipped
+            fin["failed_count"] = result.failed + result.dirs_failed
+            fin["status"] = "aborted" if result.status in ("stopped", "error", "partial") \
+                else "finished"
+            fin["end_reason"] = result.end_reason
+        result.finished_at = _now()
+        self._log("同步结束：%s（复制 %d / 删除 %d / 跳过 %d / 失败 %d / 版本 %d）" % (
+            result.status, result.copied, result.deleted, result.skipped,
+            result.failed, result.versioned))
+        return result
+
+    def _run_item(self, job, item, left, right, stamp, stop_event):
+        """执行一条动作，返回 outcome（不碰 result/writer —— 由主线程合并）。"""
+        if stop_event is not None and stop_event.is_set():
+            raise SyncCancelled("已停止")
+        tol = job["mtime_tolerance_s"]
+        action = item.action
+        out = {"copied": 0, "deleted": 0, "versioned": 0, "bytes": 0,
+               "upsert": None, "delete": None}
+        if action == R.ACT_COPY_L2R:
+            l_now = left.stat(item.rel)
+            r_now = right.stat(item.rel)
+            self._assert_planned(item, l_now, r_now, tol)
+            if l_now is None:
+                raise SyncError("源文件不存在：%s" % item.rel)
+            if r_now is not None:
+                right.move_to_version(item.rel, stamp)
+                out["versioned"] += 1
+            new = self._retry(
+                lambda: self._copy_payload(job, left, right, item, l_now, tol),
+                stop_event)
+            out["upsert"] = _row_from_entries(
+                item.rel, l_now, new, item.action, item.l_hash, item.r_hash)
+            out["copied"] = 1
+            out["bytes"] = l_now.size
+            return out
+        if action == R.ACT_COPY_R2L:
+            r_now = right.stat(item.rel)
+            l_now = left.stat(item.rel)
+            self._assert_planned(item, l_now, r_now, tol)
+            if r_now is None:
+                raise SyncError("源文件不存在：%s" % item.rel)
+            if l_now is not None:
+                left.move_to_version(item.rel, stamp)
+                out["versioned"] += 1
+            new = self._retry(
+                lambda: self._copy_payload(job, right, left, item, r_now, tol),
+                stop_event)
+            out["upsert"] = _row_from_entries(
+                item.rel, new, r_now, item.action, item.l_hash, item.r_hash)
+            out["copied"] = 1
+            out["bytes"] = r_now.size
+            return out
+        if action == R.ACT_DELETE_R:
+            l_now = left.stat(item.rel)
+            r_now = right.stat(item.rel)
+            self._assert_planned(item, l_now, r_now, tol)
+            if r_now is None:
+                raise PlanStaleError("目标文件已经不存在，请重新对比")
+            right.move_to_version(item.rel, stamp)
+            out["delete"] = item.rel
+            out["deleted"] = 1
+            out["versioned"] = 1
+            return out
+        if action == R.ACT_DELETE_L:
+            l_now = left.stat(item.rel)
+            r_now = right.stat(item.rel)
+            self._assert_planned(item, l_now, r_now, tol)
+            if l_now is None:
+                raise PlanStaleError("源文件已经不存在，请重新对比")
+            left.move_to_version(item.rel, stamp)
+            out["delete"] = item.rel
+            out["deleted"] = 1
+            out["versioned"] = 1
+            return out
+        raise SyncError("一期不执行这个动作：%r" % (action,))
+
+    @staticmethod
+    def _apply_outcome(item, out, writer, result):
+        if out.get("upsert"):
+            writer.upsert(item.pair_id, out["upsert"])
+        if out.get("delete"):
+            writer.delete(item.pair_id, out["delete"])
+        result.copied += out.get("copied", 0)
+        result.deleted += out.get("deleted", 0)
+        result.versioned += out.get("versioned", 0)
+        result.bytes_done += out.get("bytes", 0)
+        item.status = "done"
+        item.error = None
+
+    def _assert_planned(self, item, l_now, r_now, tol):
+        if not R.side_unchanged(_side(l_now), item.l_size, item.l_mtime,
+                                item.l_precision, tol):
+            raise PlanStaleError("对比后左端文件已变化，请重新对比：%s" % item.rel)
+        if not R.side_unchanged(_side(r_now), item.r_size, item.r_mtime,
+                                item.r_precision, tol):
+            raise PlanStaleError("对比后右端文件已变化，请重新对比：%s" % item.rel)
+
+    def _copy_payload(self, job, src, dst, item, src_now, tol):
+        """把 src.rel 的内容复制到 dst.rel（原子），返回目标端的新 Entry。"""
+        if src.kind == "local" and dst.kind == "local":
+            return self._copy_local_to_local(job, src, dst, item, src_now, tol)
+        if src.kind == "local" and dst.kind == "ftp":
+            return self._copy_local_to_ftp(job, src, dst, item, src_now, tol)
+        if src.kind == "ftp" and dst.kind == "local":
+            return self._copy_ftp_to_local(job, src, dst, item, src_now, tol)
+        raise SyncError("不支持的复制方向：%s → %s" % (src.kind, dst.kind))
+
+    def _copy_local_to_local(self, job, src, dst, item, src_now, tol):
+        rel = item.rel
+        src_path = src.child_path(rel)
+        dst_path = dst.child_path(rel)
+        parent = os.path.dirname(dst_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp = os.path.join(parent or ".", config.SYNC_TMP_TAG + uuid.uuid4().hex +
+                           "." + os.path.basename(dst_path))
+        try:
+            shutil.copy2(src_path, tmp, follow_symlinks=False)
+            if os.path.getsize(tmp) != src_now.size:
+                raise SyncError("复制字节数不符：%s" % rel)
+            again = src.stat(rel)
+            if again is None or not R.side_unchanged(
+                    again.side(), src_now.size, src_now.mtime, src_now.precision, tol):
+                raise PlanStaleError("复制过程中源文件发生变化：%s" % rel)
+            os.replace(tmp, dst_path)
+            tmp = None
+        finally:
+            if tmp and os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+        new = dst.stat(rel)
+        if new is None or new.size != src_now.size:
+            raise SyncError("写入后校验失败：%s" % rel)
+        return new
+
+    def _copy_local_to_ftp(self, job, src, dst, item, src_now, tol):
+        # 目标端若原来有文件，_run_item 已经把它移到版本目录了；这里直接原子上传。
+        new = dst.put_local(src.child_path(item.rel), item.rel, src_now.size)
+        return new
+
+    def _copy_ftp_to_local(self, job, src, dst, item, src_now, tol):
+        rel = item.rel
+        dst_path = dst.child_path(rel)
+        parent = os.path.dirname(dst_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp = os.path.join(parent or ".", config.SYNC_TMP_TAG + uuid.uuid4().hex +
+                           "." + os.path.basename(dst_path))
+        try:
+            src.get_to_local(rel, tmp, src_now.size)
+            after = src.stat(rel)
+            if after is None or not R.side_unchanged(
+                    after.side(), src_now.size, src_now.mtime, src_now.precision, tol):
+                raise PlanStaleError("下载过程中源文件发生变化：%s" % rel)
+            os.replace(tmp, dst_path)
+            tmp = None
+        finally:
+            if tmp and os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+        new = dst.stat(rel)
+        if new is None or new.size != src_now.size:
+            raise SyncError("写入后校验失败：%s" % rel)
+        return new
+
+    def _retry(self, fn, stop_event=None):
+        attempts = 1 + self._retry_count
+        last = None
+        for i in range(attempts):
+            if stop_event is not None and stop_event.is_set():
+                raise SyncCancelled("已停止")
+            try:
+                return fn()
+            except (PlanStaleError, SyncCancelled, SyncError):
+                raise
+            except OSError as e:
+                last = e
+                if i + 1 >= attempts:
+                    raise
+                wait = config.RETRY_BACKOFF_S[min(i, len(config.RETRY_BACKOFF_S) - 1)]
+                self._log("[重试] %s 失败（%s），%d 秒后再试" % (getattr(fn, "__name__", "复制"), e, wait))
+                time.sleep(wait)
+        raise last
+
+    # ---------- 清理备份独有文件 ----------
+
+    def cleanup_backup_only(self, job, targets, profiles=None, *, stop_event=None,
+                            progress=None):
+        """把备份端独有文件移到右端版本目录（显式操作；只用于 backup 模式）。
+
+        targets: [(pair_id, rel), ...]。执行前会重新核实：源端现在没有、目标端还在。
+        """
+        job = config._clean_sync_job(job)
+        if job is None:
+            raise SyncError("同步配置无效")
+        if job["variant"] != "backup":
+            raise SyncError("「清理备份独有文件」只在备份模式下提供")
+        targets = [(str(pid), str(rel)) for pid, rel in (targets or [])]
+        pmap = _profile_map(profiles)
+        result = RunResult(total=len(targets))
+        result.started_at = _now()
+        if not targets:
+            result.status = "done"
+            result.end_reason = "finished"
+            result.finished_at = _now()
+            return result
+        with self._task_lock(job) as (task_id, fin):
+            stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S") + "-%d" % task_id
+            writer = _BaselineBatch(self._db)
+            pairs = {p["id"]: p for p in job["pairs"]}
+            endpoints = {p["id"]: (
+                _make_endpoint(p["left"], pmap, log=self._log,
+                               timeout=self._ftp_timeout),
+                _make_endpoint(p["right"], pmap, log=self._log,
+                               timeout=self._ftp_timeout))
+                         for p in job["pairs"]}
+            stopped = False
+            try:
+                done = 0
+                for pair_id, rel in targets:
+                    if stop_event is not None and stop_event.is_set():
+                        stopped = True
+                        break
+                    try:
+                        if pair_id not in pairs:
+                            raise SyncError("目录对已不存在")
+                        left, right = endpoints[pair_id]
+                        l_now = left.stat(rel)
+                        r_now = right.stat(rel)
+                        if l_now is not None:
+                            raise SyncError("源端现在有这个文件，已取消清理")
+                        if r_now is None:
+                            raise PlanStaleError("备份端文件已经不存在")
+                        right.move_to_version(rel, stamp)
+                        writer.delete(pair_id, rel)
+                        result.deleted += 1
+                        result.versioned += 1
+                    except SyncCancelled:
+                        stopped = True
+                        break
+                    except Exception as e:          # noqa: BLE001
+                        result.failed += 1
+                        result.errors.append({"pair_id": pair_id, "rel": rel,
+                                              "error": str(e)})
+                    done += 1
+                    if progress is not None:
+                        progress({"phase": "cleanup", "done": done, "total": len(targets),
+                                  "current": rel})
+            finally:
+                writer.flush()
+                for left_ep, right_ep in endpoints.values():
+                    left_ep.close()
+                    right_ep.close()
+            if stopped:
+                result.status = "stopped"
+            elif result.failed:
+                result.status = "partial" if result.deleted else "error"
+            else:
+                result.status = "done"
+            result.end_reason = result.status
+            fin.update({"total_seen": len(targets),
+                        "done_count": result.deleted,
+                        "failed_count": result.failed,
+                        "status": "aborted" if result.status != "done" else "finished",
+                        "end_reason": result.end_reason})
+        result.finished_at = _now()
+        return result
+
+
+def _format_scan_errors(errors, side):
+    if not errors:
+        return ""
+    head = "；".join("%s: %s" % (p, e) for p, e in errors[:3])
+    more = " 等 %d 处" % len(errors) if len(errors) > 3 else ""
+    return " [%s] %s%s" % (side, head, more)
+
+
+def _baseline_dirty(base_row, left_side, right_side, tol):
+    """这一条的基线要不要刷新（两端相对基线任一端变过 / 基线根本不存在）。"""
+    if base_row is None:
+        return True
+    if not R.side_unchanged(left_side, base_row.get("l_size"),
+                            base_row.get("l_mtime"), base_row.get("l_precision"), tol):
+        return True
+    if not R.side_unchanged(right_side, base_row.get("r_size"),
+                            base_row.get("r_mtime"), base_row.get("r_precision"), tol):
+        return True
+    return False
+
+
+def _row_from_entries(rel, l_entry, r_entry, last_action, l_hash=None, r_hash=None):
+    return {
+        "rel_path": rel,
+        "l_size": l_entry.size if l_entry is not None else None,
+        "l_mtime": l_entry.mtime if l_entry is not None else None,
+        "l_precision": l_entry.precision if l_entry is not None else None,
+        "r_size": r_entry.size if r_entry is not None else None,
+        "r_mtime": r_entry.mtime if r_entry is not None else None,
+        "r_precision": r_entry.precision if r_entry is not None else None,
+        "l_hash": l_hash, "r_hash": r_hash, "last_action": last_action,
+    }
+
+
+def _row_from_item(item, last_action):
+    return {
+        "rel_path": item.rel,
+        "l_size": item.l_size, "l_mtime": item.l_mtime, "l_precision": item.l_precision,
+        "r_size": item.r_size, "r_mtime": item.r_mtime, "r_precision": item.r_precision,
+        "l_hash": item.l_hash, "r_hash": item.r_hash, "last_action": last_action,
+    }

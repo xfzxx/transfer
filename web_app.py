@@ -163,6 +163,14 @@ class WebBridge(object):
         for name, val in list(vars(self.app).items()):
             if isinstance(val, web_host.VarStub):
                 self.vars[name] = val
+        # 【同步】同步页的变量/控件挂在 app._sync 上（与 _ui 同一手法），这里补扫一次。
+        sync_tab_obj = getattr(self.app, "_sync", None)
+        if sync_tab_obj is not None:
+            for name, val in list(vars(sync_tab_obj).items()):
+                if isinstance(val, web_kit.Widget):
+                    self.widgets.setdefault(name, val)
+                elif isinstance(val, web_host.VarStub):
+                    self.vars[name] = val
 
     # ---- 主线程投递 ----
     def call_on_main(self, fn, *args, **kwargs):
@@ -563,6 +571,9 @@ class WebBridge(object):
             **_last_run_fields(),
             "data_dir": config.DATA_DIR,
             "messages": msgs,
+            # 【同步】状态摘要（不含计划大列表；计划页走 /api/sync/plan）
+            "sync": (self.app._sync.public_state()
+                     if getattr(self.app, "_sync", None) is not None else {}),
         }
 
     def snapshot(self):
@@ -584,6 +595,18 @@ class WebBridge(object):
         return {"ok": True,
                 "items": [{"name": r[0], "src": r[1], "error": r[2], "at": r[3]}
                           for r in rows]}
+
+    def sync_plan_page(self, offset=0, limit=200, category=None):
+        """同步计划的一页（只读；不走主线程 —— 引擎用锁保护 plan，读它不碰 Tk）。"""
+        try:
+            sync = getattr(self.app, "_sync", None)
+            if sync is None:
+                return {"ok": False, "error": "同步页不可用", "total": 0,
+                        "offset": 0, "limit": 0, "rows": []}
+            return sync.plan_page(offset, limit, category)
+        except Exception as e:                  # noqa: BLE001
+            return {"ok": False, "error": str(e), "total": 0, "offset": 0,
+                    "limit": 0, "rows": []}
 
     def save_settings(self, values):
         r"""校验 → 下发 → 落盘。返回 `{ok, values|errors, persisted}`。
@@ -867,6 +890,26 @@ class WebBridge(object):
             # 前端已经真把命令写进浏览器剪贴板；这里走同一份后端方法只为补那行日志
             # （文本取自同一个 `sched_cmd_text` 替身 ⇒ 两档说法一致）。
             return app._sched._sched_copy_cmd()
+        # ---- 【同步】目录对保存 / 计划导出（其余按钮走 data-click 的 Tk command）----
+        if action == "sync_pair_save":
+            ok, msg = app._sync.save_pair(payload)
+            return {"ok": bool(ok), "error": msg}
+        if action == "sync_plan_page":
+            return app._sync.plan_page(payload.get("offset", 0),
+                                       payload.get("limit", 200),
+                                       payload.get("category") or None)
+        if action == "sync_export_plan":
+            text = app._sync.plan_csv_text()
+            if text is None:
+                return {"ok": False, "error": "还没有对比结果"}
+            return {"ok": True, "text": text, "filename": "sync-plan.csv"}
+        if action == "sync_cleanup_preview":
+            return {"ok": True, "items": app._sync.cleanup_candidates()}
+        if action == "sync_cleanup_confirm":
+            targets = payload.get("targets")
+            if not isinstance(targets, list) or not targets:
+                return {"ok": False, "error": "没有选中任何项"}
+            return {"ok": bool(app._sync.cleanup(targets))}
         raise ValueError("未知语义动作：%r" % (action,))
 
     def _invoke(self, req):
@@ -1189,6 +1232,21 @@ def _make_handler(bridge):
                     lim = 200
                 return self._send(200, json.dumps(bridge.failed_list(lim),
                                                   ensure_ascii=False))
+            if path == "/api/sync/plan":
+                qs = urllib.parse.parse_qs(query)
+                try:
+                    off = int((qs.get("offset") or ["0"])[0])
+                    lim = int((qs.get("limit") or ["200"])[0])
+                except (TypeError, ValueError):
+                    off, lim = 0, 200
+                cat = (qs.get("category") or [""])[0] or None
+                try:
+                    return self._send(200, json.dumps(
+                        bridge.sync_plan_page(off, lim, cat), ensure_ascii=False))
+                except Exception as e:          # noqa: BLE001
+                    return self._send(200, json.dumps(
+                        {"ok": False, "error": str(e), "total": 0, "offset": 0,
+                         "limit": 0, "rows": []}, ensure_ascii=False))
             if path == "/api/ping":
                 # 第二个实例 / 探活脚本用；**不走主线程**（见 `WebBridge.ping`）。
                 return self._send(200, json.dumps(bridge.ping(), ensure_ascii=False))

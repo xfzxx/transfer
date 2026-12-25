@@ -21,6 +21,7 @@ import re
 import sys
 import tempfile
 import time
+import uuid
 
 
 # ===================== 数据落点（DATA_DIR） =====================
@@ -132,7 +133,7 @@ STATE_DB_FILE    = os.path.join(DATA_DIR, ".ftp_transfer_state.db")
 # 逐字对齐，多一处"两边算法不一致就静默失效"的面；而 `src_path` 本来就是库里那一列
 # 的真实内容（改前就在存全路径），判重与写库用的是**同一个字符串**，没有换算。
 # 到此为止不再加宽：路径已经是"这个文件是谁"的最小完备答案。
-DB_SCHEMA_VERSION      = 3
+DB_SCHEMA_VERSION      = 4
 
 DB_BATCH_SIZE          = 200     # 攒够这么多条记录就提交一次
 
@@ -486,6 +487,28 @@ CREATE TABLE IF NOT EXISTS overwrites (
 );
 
 CREATE INDEX IF NOT EXISTS idx_overwrites_task ON overwrites(task_id);
+
+-- 【同步-新增】FreeFileSync 式同步的「基线」：上次成功同步后两端文件的样子。
+-- pair_id 是目录对的稳定 id（见 config.load_sync_jobs），不是路径——
+-- 改路径/删目录对时调用方按 pair_id 清理，不会误伤别的目录对。
+-- 时间统一 epoch 秒；精度 'ns'/'s'/'min'；哈希是 SHA-256 十六进制（可选）。
+CREATE TABLE IF NOT EXISTS sync_state (
+    pair_id     TEXT NOT NULL,
+    rel_path    TEXT NOT NULL,
+    l_size      INTEGER,
+    l_mtime     INTEGER,
+    l_precision TEXT,
+    r_size      INTEGER,
+    r_mtime     INTEGER,
+    r_precision TEXT,
+    l_hash      TEXT,
+    r_hash      TEXT,
+    last_action TEXT,
+    updated_at  TEXT NOT NULL,
+    PRIMARY KEY (pair_id, rel_path)
+);
+
+CREATE INDEX IF NOT EXISTS idx_sync_state_pair ON sync_state(pair_id);
 """
 
 # 【阶段2a-修改原因】可读时间统一走这一个出口，避免各处格式化不一致。
@@ -1946,3 +1969,211 @@ C_UI_THEME = "bootstrap-light"
 #
 # ⚠️ 换主题/换版本前先跑 `pytest tests/test_layout_budget.py`：主题 = 字体 = 行高，
 #   这个项目历史上被"换肤把日志区挤扁"咬过两次（PROJECT_STATE §7.7 T4）。
+
+
+# ===================== 同步任务（FreeFileSync 式）配置 =====================
+# 结构说明见 docs/sync-design.md §5。这里只负责「读 / 验 / 写」，不认识控件；
+# 目录对 id 一旦生成就存进 JSON，基线表（sync_state）按它关联。
+SYNC_JOBS_FILE = os.path.join(DATA_DIR, ".ftp_transfer_sync_jobs.json")
+SYNC_JOBS_VERSION = 1
+
+SYNC_VARIANTS = ("backup", "mirror", "update", "two-way", "custom")
+SYNC_VARIANT_LABELS = {
+    "backup": "备份（源为准，不删备份）",
+    "mirror": "镜像",
+    "update": "更新",
+    "two-way": "双向",
+    "custom": "自定义",
+}
+SYNC_COMPARE_MODES = ("time_size", "content", "size")
+SYNC_COMPARE_LABELS = {"time_size": "时间+大小", "content": "内容", "size": "仅大小"}
+SYNC_ENDPOINT_KINDS = ("local", "ftp")
+
+SYNC_DEFAULT_VARIANT = "backup"
+SYNC_DEFAULT_COMPARE = "time_size"
+SYNC_DEFAULT_TOLERANCE_S = 2
+SYNC_DEFAULT_THREADS = 2
+SYNC_TOLERANCE_RANGE = (0, 3600)
+SYNC_THREADS_RANGE = (1, 8)
+
+# 保留名（同步扫描一律跳过）：版本目录 / 临时文件 / 现有传输工具的中断残留。
+SYNC_VERSION_DIR = ".transfer_versions"
+SYNC_TMP_TAG = ".__transfer_tmp__"
+SYNC_PART_SUFFIX = ".part"
+
+
+def new_sync_id(prefix="p-"):
+    """目录对 / 同步任务的稳定 id（随机 12 位十六进制）。"""
+    return prefix + uuid.uuid4().hex[:12]
+
+
+def _sync_bool(value, default):
+    return value if isinstance(value, bool) else default
+
+
+def _sync_int(value, lo, hi, default):
+    if isinstance(value, bool) or not isinstance(value, int):
+        return default
+    return value if lo <= value <= hi else default
+
+
+def _clean_sync_endpoint(d):
+    if not isinstance(d, dict):
+        return None
+    kind = d.get("kind")
+    if kind not in SYNC_ENDPOINT_KINDS:
+        return None
+    path = d.get("path")
+    if not isinstance(path, str):
+        return None
+    path = path.strip()
+    profile = d.get("profile")
+    if not isinstance(profile, str):
+        profile = ""
+    profile = profile.strip()
+    if kind == "local":
+        profile = ""            # 本地端不存在"FTP 配置名"这一说
+    return {"kind": kind, "path": path, "profile": profile}
+
+
+def _clean_sync_pair(d):
+    """一条目录对。不合法返回 None（调用方丢掉它，其余照收）。"""
+    if not isinstance(d, dict):
+        return None
+    left = _clean_sync_endpoint(d.get("left"))
+    right = _clean_sync_endpoint(d.get("right"))
+    if left is None or right is None:
+        return None
+    if not left["path"] or not right["path"]:
+        return None
+    if left["kind"] == "ftp" and right["kind"] == "ftp":
+        return None             # 一期不支持 FTP↔FTP（至少一端本地）
+    if left == right:
+        return None
+    if (left["kind"] == "local" and right["kind"] == "local"
+            and os.path.normcase(os.path.normpath(left["path"]))
+            == os.path.normcase(os.path.normpath(right["path"]))):
+        return None
+    pid = d.get("id")
+    if not isinstance(pid, str) or not pid.strip():
+        pid = new_sync_id("p-")
+    return {"id": pid.strip(), "left": left, "right": right}
+
+
+def _clean_sync_job(d):
+    """一套同步任务。名字不合法退回默认名；认不出的键一律丢掉。"""
+    if not isinstance(d, dict):
+        return None
+    name = d.get("name")
+    if not isinstance(name, str):
+        name = ""
+    name = name.strip()
+    if (not name or len(name) > 60 or any(c in name for c in '\\/:*?"<>|')
+            or any(ord(c) < 32 for c in name)):
+        name = "默认同步"
+    variant = d.get("variant")
+    if variant not in SYNC_VARIANTS:
+        variant = SYNC_DEFAULT_VARIANT
+    compare = d.get("compare")
+    if compare not in SYNC_COMPARE_MODES:
+        compare = SYNC_DEFAULT_COMPARE
+    pairs = []
+    seen_ids, seen_keys = set(), set()
+    raw_pairs = d.get("pairs")
+    if isinstance(raw_pairs, list):
+        for item in raw_pairs:
+            p = _clean_sync_pair(item)
+            if p is None or p["id"] in seen_ids:
+                continue
+            key = json.dumps([p["left"], p["right"]], sort_keys=True, ensure_ascii=False)
+            if key in seen_keys:
+                continue
+            seen_ids.add(p["id"])
+            seen_keys.add(key)
+            pairs.append(p)
+    jid = d.get("id")
+    if not isinstance(jid, str) or not jid.strip():
+        jid = new_sync_id("j-")
+    f = d.get("file_filter")
+    if not isinstance(f, str):
+        f = ""
+    return {
+        "id": jid.strip(),
+        "name": name,
+        "variant": variant,
+        "compare": compare,
+        "mtime_tolerance_s": _sync_int(d.get("mtime_tolerance_s"),
+                                       SYNC_TOLERANCE_RANGE[0],
+                                       SYNC_TOLERANCE_RANGE[1],
+                                       SYNC_DEFAULT_TOLERANCE_S),
+        "allow_delete": _sync_bool(d.get("allow_delete"), False),
+        "sync_empty_dirs": _sync_bool(d.get("sync_empty_dirs"), True),
+        "threads": _sync_int(d.get("threads"),
+                             SYNC_THREADS_RANGE[0], SYNC_THREADS_RANGE[1],
+                             SYNC_DEFAULT_THREADS),
+        "file_filter": f.strip(),
+        "pairs": pairs,
+    }
+
+
+def default_sync_jobs():
+    """一份全新的同步配置：一个空的「默认同步」任务。id 固定，便于首次加载稳定。"""
+    job = _clean_sync_job({"id": "default", "name": "默认同步"})
+    return {"version": SYNC_JOBS_VERSION, "active": job["id"], "jobs": [job]}
+
+
+def load_sync_jobs():
+    r"""读同步任务配置。返回 `{"version", "active", "jobs": [...]}`，**永远有至少一个任务**。
+
+    文件不存在 / 读坏 / 不是 dict / jobs 不是 list → 默认空任务；
+    坏的那一条丢掉，其余照收（与 load_schedules / load_profiles 同一口径）。
+    认不出的键丢掉；缺 id 的补一个（并保证不重复）。
+    """
+    if not os.path.exists(SYNC_JOBS_FILE):
+        return default_sync_jobs()
+    try:
+        with open(SYNC_JOBS_FILE, 'r', encoding='utf-8') as f:
+            d = json.load(f)
+    except (OSError, ValueError, UnicodeDecodeError):
+        return default_sync_jobs()
+    if not isinstance(d, dict):
+        return default_sync_jobs()
+    raw = d.get("jobs")
+    if not isinstance(raw, list):
+        return default_sync_jobs()
+    out, seen = [], set()
+    for item in raw:
+        j = _clean_sync_job(item)
+        if j is None or j["id"] in seen:
+            continue
+        seen.add(j["id"])
+        out.append(j)
+    if not out:
+        return default_sync_jobs()
+    active = d.get("active")
+    if active not in seen:
+        active = out[0]["id"]
+    return {"version": SYNC_JOBS_VERSION, "active": active, "jobs": out}
+
+
+def save_sync_jobs(data):
+    """整份写回（原子写）。失败返回 False（口径同 save_config / save_schedules）。"""
+    jobs, seen = [], set()
+    raw = data.get("jobs") if isinstance(data, dict) else None
+    if isinstance(raw, list):
+        for item in raw:
+            j = _clean_sync_job(item)
+            if j is None or j["id"] in seen:
+                continue
+            seen.add(j["id"])
+            jobs.append(j)
+    if not jobs:
+        jobs = default_sync_jobs()["jobs"]
+        seen = {j["id"] for j in jobs}
+    active = data.get("active") if isinstance(data, dict) else None
+    if active not in seen:
+        active = jobs[0]["id"]
+    return _write_json_atomic(
+        SYNC_JOBS_FILE,
+        {"version": SYNC_JOBS_VERSION, "active": active, "jobs": jobs},
+        ensure_ascii=False)

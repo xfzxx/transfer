@@ -1,0 +1,645 @@
+# transfer 同步功能设计（FreeFileSync 式）
+
+- 状态：设计草案 v1，2026-12-25；**一期已按本文实现**（实现记录与偏差见 §13）
+- 基线：`main` @ `0474e9e`，APP_VERSION 2.6.1
+- 代码基线验证：2026-12-25 实跑 `pytest -q` → **151 passed**
+- 本文只出方案，不含代码改动
+
+---
+
+## 0. 已确认的决策
+
+| 项 | 决定 |
+|---|---|
+| 用途 | 备份/镜像 + 双向同步都要；不缩小验收范围，分三阶段交付、每阶段可独立验收使用 |
+| 两端 | 本地磁盘/UNC 共享 + FTP/FTPS（一期）；SFTP 二期（`paramiko`）；云盘不做；**FTP↔FTP 不支持**，至少一端是本地 |
+| 界面 | 新增独立「同步」页（传输 / 设置 / 定时任务之后的第四页），现有传输页行为不动 |
+| 删除 | 默认不删；显式开启，删前确认，被删/被覆盖的文件进**版本目录** |
+| 比较 | 默认时间+大小；内容哈希可选；时间容差可配。FTP 端内容比较要读远端文件（默认不选，手动选了接受慢） |
+| 备份型语义 | 源删 → 备份留；备份删 → 从源补回；备份端修改 → 被源覆盖（旧版入版本目录）；另提供显式「清理备份独有文件」 |
+| 双向 | 按 FreeFileSync 标准做：谁改传谁；一端删除且另一端未改 → 传播删除；两端都改 → 冲突必须人工选（左→右 / 右→左 / 保留两份 / 跳过）。删除传播同样受「默认关闭 + 版本目录」约束 |
+| 参考来源 | FreeFileSync（GPLv3，只借鉴行为不抄代码）、rclone（MIT，借鉴安全设计）、Unison（GPLv3，状态库思路）；运行期只加成熟组件：`watchdog`（APACHE-2.0，三期）、`paramiko`（LGPL-2.1，二期），测试用 `pyftpdlib`（MIT） |
+
+> 「按正常的做」按 FreeFileSync 标准双向语义理解，写进 §3。若不对请指出来，改的是这一节。
+
+---
+
+## 1. 目标与非目标
+
+### 1.1 做完之后用户看到什么
+
+- 多一个「同步」页：左边是目录对列表（可加多对），中间是同步模式与选项，点「对比」出计划预览，
+  点「开始同步」按计划执行；有进度、当前文件、速度、日志、失败统计。
+- 备份型同步、镜像同步、更新同步（一期）；双向、自定义规则（二期）；
+  实时同步、命名批处理任务、命令行、接入现有定时任务（三期）。
+- 删除永远要用户显式开启并确认，被删/被覆盖的文件能在版本目录里找回来。
+
+### 1.2 非目标
+
+- 不抄 FreeFileSync 代码（GPLv3 与项目 MIT 不兼容；它是 C++/wxWidgets）。
+- 不做云盘（Google Drive / OneDrive / Dropbox / S3…）、MTP 手机、macOS/Linux、商业版专属功能。
+- 一期不引入任何新的运行期第三方依赖；`pyftpdlib` 只进 `requirements-dev.txt`。
+- 不改现有传输页 / 设置页 / 定时任务页的既有行为。唯一共享改动是任务锁（见 §8.5）。
+- 不支持 FTP↔FTP 目录对（页面保存时就拒绝）。
+
+---
+
+## 2. 术语
+
+| 词 | 含义 |
+|---|---|
+| 目录对 pair | 左端（left）+ 右端（right）。备份/镜像/更新模式下左端是源，右端是备份/目标 |
+| 同步任务 job | 一套设置 = 多对目录 + 模式 + 比较口径 + 选项 + 过滤。持久化成一个 JSON 对象 |
+| 基线 baseline | 上次成功同步后两端文件的样子（大小/时间/精度，可选哈希），存 SQLite 的 `sync_state` 表 |
+| 计划 plan | 一次「对比」得到的逐条结果：分类 + 将执行的动作 + 原因 |
+| 运行 run | 执行计划 |
+| 版本目录 | 各端根目录下的 `.transfer_versions\`，被覆盖/被删文件先移到那里 |
+| `.part` / `.__transfer_tmp__` | 传输临时文件后缀/前缀，扫描时跳过（保留名） |
+
+---
+
+## 3. 同步语义
+
+### 3.1 五种模式
+
+| 模式（code） | 阶段 | 一句话 | 源端删除 | 目标端删除 | 目标端修改 |
+|---|---|---|---|---|---|
+| 备份 `backup` | 1 | 左→右；右端**永不因为左端删除而删** | 右端保留 | 从源端补回 | 被源端覆盖（旧版入版本） |
+| 镜像 `mirror` | 1 | 把右端做成左端的精确副本；多余文件删除受 `allow_delete` 管控 | 删右（需 allow_delete） | 从源端补回 | 被源端覆盖 |
+| 更新 `update` | 1 | 左→右只增改：不删右、不补回右端已删的、右端较新不覆盖 | 右端保留 | **不补回** | 保留 |
+| 双向 `two-way` | 2 | 对称同步；冲突必须人工解决；删除传播需 allow_delete | 传播删除 | 传播删除 | 谁改传谁 |
+| 自定义 `custom` | 2 | 按分类逐条指定动作（FreeFileSync 的 Custom 规则） | 按规则 | 按规则 | 按规则 |
+
+说明：
+- `backup` 是本项目预设（FreeFileSync 内置只有 Two way / Mirror / Update / Custom），
+  它 =「镜像的复制行为 + 永不删除目标端独有文件 + 目标端缺失自动补回」。
+- FreeFileSync 的 Update 语义按官方手册：源删备份留；备份删了也不再复制回去（我们按同一口径）。
+- 镜像关闭 `allow_delete` 时退化为备份型；备份型永远不删。
+
+### 3.2 分类
+
+对每个相对路径（两端并集）给出唯一分类：
+
+| 分类 | 含义 |
+|---|---|
+| 相同 | 两端都有，按所选比较口径判为相同 |
+| 仅左端（新） | 左有右无，基线里没有过（新文件） |
+| 仅左端（右端曾删除） | 基线里两端都有过，现在右端没有 |
+| 仅右端（新） | 右有左无，基线里没有过 |
+| 仅右端（左端曾删除） | 基线里两端都有过，现在左端没有 |
+| 左端较新 | 两端都有且不同；基线显示只有左端变过，或（无基线时）左端 mtime 更新 |
+| 右端较新 | 对称 |
+| 冲突 | 两端都有且不同但无法判断谁更新（mtime 相同/在容差内）；或基线显示两端都变过且内容不同；或双向下一端删除、另一端也改过 |
+| 时间不可用 | 缺 mtime（FTP 服务器不给时间）且比较口径需要时间 |
+| 错误 | 读不到 / 没权限 / 路径非法 |
+
+判断规则见 §4.2。**比较口径**：
+
+| 口径（code） | 判定 | 备注 |
+|---|---|---|
+| 时间+大小 `time_size`（默认） | 大小相等 且 mtime 差 ≤ 容差 | 精度兜底：任一端精度是 `min` → 有效容差至少 60s；`s` → 至少 1s |
+| 内容 `content` | 两端 SHA-256 相等 | 每次都比；FTP 端流式读取远端（不落盘） |
+| 仅大小 `size` | 大小相等 | 最快、最粗 |
+
+- 容差 `mtime_tolerance_s` 默认 **2**（可配 0..3600）。
+- 有基线时优先用基线判「谁变了」，不能只看 mtime（§4.2）。
+- 非内容模式遇到「两端都变过」时按需算一次哈希：相等就判相同（避免假冲突），不等才是冲突。
+
+### 3.3 动作表
+
+记：`L→R` = 从左复制到右；`R→L` = 从右复制到左；`删R` = 把右端文件移到右端版本目录；
+`删L` = 移到左端版本目录；「版本」= 覆盖前先把被覆盖的旧文件移到该端版本目录。
+
+| 分类 | 备份（一期） | 镜像（一期） | 更新（一期） | 双向（二期） |
+|---|---|---|---|---|
+| 相同 | 无 | 无 | 无 | 无（刷新基线） |
+| 仅左端（新） | L→R | L→R | L→R | L→R |
+| 仅左端（右端曾删除） | L→R（补回） | L→R（补回） | **跳过**（不补回） | 右端删 → 删L（需 allow_delete）；左端也改过 → 冲突 |
+| 仅右端（新） | 保留 | allow_delete ? 删R : 保留 | 保留 | R→L |
+| 仅右端（左端曾删除） | 保留 | allow_delete ? 删R : 保留 | 保留 | 左端删 → 删R（需 allow_delete）；右端也改过 → 冲突 |
+| 左端较新 | L→R | L→R | L→R | L→R |
+| 右端较新 | L→R（源为准） | L→R（源为准） | 跳过（不覆盖较新右端） | R→L |
+| 冲突 | L→R（源为准） | L→R（源为准） | 跳过并报 | 必须人工选（见下） |
+| 时间不可用 | L→R | L→R | 跳过并报 | 当冲突，人工 |
+| 错误 | 跳过并报 | 跳过并报 | 跳过并报 | 跳过并报 |
+
+- 所有「覆盖已有文件」的动作都带「版本」：先把目标端旧文件移到该端版本目录，再写新内容。
+- 所有「删L/删R」只有在 `job.allow_delete = true` 时才会出现在计划里；否则该行显示「保留（删除未开启）」，不动数据。
+
+**双向冲突的人工选项**（二期）：
+
+| 选择 | 结果 |
+|---|---|
+| 左→右 | 右端变成左端内容；右端旧版进右端版本目录 |
+| 右→左 | 左端变成右端内容；左端旧版进左端版本目录 |
+| 保留两份 | 左端内容保留原名 `P`，右端内容另存为 `P.conflict-<YYYYMMDD-HHMMSS>`（同名规则用 `名字.conflict-时间戳.扩展名`），并把两份同步到两侧；旧版进版本目录 |
+| 跳过 | 两边都不动，基线不动，下次对比仍是冲突 |
+
+未解决的冲突行，开始同步时默认**跳过并计数**；界面提示「还有 N 条冲突未处理」。
+
+### 3.4 删除保护（三条硬规则）
+
+1. `allow_delete` 默认 **false**；要删除必须用户勾选「允许删除（镜像/双向）」。
+2. 即使勾了，开始同步前还要一次明确确认：弹窗写清「本次将删除 X 项（左端 a / 右端 b），
+   删除的文件先移到版本目录」。取消就不开始。
+3. 任何删除/覆盖都是「先移进版本目录」。移版本失败 → 这一条失败、**原文件保留、不动数据**（fail-safe）。
+
+另外：「清理备份独有文件」是单独按钮、单独预览、单独确认，不随同步自动做。
+
+### 3.5 版本目录
+
+- 位置：**各端根目录下** `.transfer_versions\<运行时间戳>\<相对路径>`；
+  运行时间戳形如 `20261225-104500-<run_id>`，避免同秒撞名；重复路径追加 `-1`、`-2`。
+  例：`D:\backup\.transfer_versions\20261225-104500-17\IM_0001.dcm`。
+- 本地端：同卷 `os.replace` 移入（跨设备才退回复制+删除）。
+- FTP 端：用 `RNFR`/`RNTO` 远端改名移入。**服务器不支持改名或改名失败 → 该条失败，绝不做「直接覆盖/直接删除」**。
+- 覆盖流程：旧版移入版本目录 → 写新内容（本地用同目录临时文件 + `os.replace`；FTP 复用现有
+  `.part` 原子上传）。写新失败时旧版仍在版本目录，目标路径缺失 = 下次对比会补回，不丢数据。
+- 扫描时**跳过** `.transfer_versions` 目录、`*.part` 文件、`.__transfer_tmp__` 临时文件。
+- 版本目录**永不自动清理**；界面只显示路径，清理由人手工做（二期可加保留期）。
+- 占用空间：版本目录和正常文件一样占盘；一期不做自动空间预检（风险见 §11）。
+
+### 3.6 清理备份独有文件
+
+- 入口：「清理备份独有文件…」按钮（备份/镜像模式可用），必须在一次「对比」之后。
+- 预览：列出所有「仅右端」条目（新 + 左端曾删除），按大小/时间排序，可勾选。
+- 确认后只做一件事：把选中项移到**右端版本目录**；不写任何内容。
+- 不自动运行、不影响基线（基线原本也没有这些行）。
+
+### 3.7 过滤与空目录
+
+- 一期：沿用现有「文件类型过滤」语法（如 `.dcm,.txt`），两端一致应用；
+  自动排除 `.transfer_versions`、`*.part`、`.__transfer_tmp__*`（保留名，不提供关闭）。
+- 二期：FreeFileSync 式 include/exclude 通配符（`*.tmp`、`/cache/` 等）与按大小/时间过滤。
+- 空目录：`sync_empty_dirs`（默认 **开**）→ 源端空目录也在另一端创建。一期**不删除**空目录
+  （镜像也不删）；二期的删除传播再处理空目录。
+
+### 3.8 时间与 FTP 的特别说明
+
+- FTP 的 `MLSD`/`MDTM` 是 UTC，精度到秒；`LIST` 兜底按本地时间解释、精度到分钟（现有解析逻辑）。
+- FTP 上传**不保证**保留源 mtime（现有 `FTPHelper.upload_file` 不设远端时间）。因此：
+  - 上传成功后立即回读目标（SIZE + MDTM，取不到 mtime 就留空）写进基线；
+  - 下次对比先看基线：只要两端还是基线里的样子，就判「相同」，不会被服务器时间戳误导；
+  - 没有基线（首次）且第一次比的是已有的 FTP 目标，mtime 差异可能把文件显示成「右端较新」；
+    用户看预览决定即可。`update` 模式首次建议先选「内容」或「仅大小」。
+- 基线里的 mtime 比较同样走容差和精度兜底；mtime 为 `None` 时基线只按大小判「没变」。
+
+---
+
+## 4. 比较与基线
+
+### 4.1 扫描
+
+- 本地：`os.scandir` 递归；**不跟随符号链接/目录联接**（跳过并计数写日志）。
+  得到 `rel_path`（统一用 `/`）、`size`、`mtime`（epoch 秒）、`precision`（`ns`/`s`）。
+- FTP：复用 `ftp_client.FTPHelper.iter_files_recursive()` / `list_files_recursive()`（已有
+  MLSD→LIST 降级与精度标注），得到路径、大小、规范化 mtime、精度。
+- 两端分别扫描（2 条线程）；边扫边报进度（已发现 N 个 / X GB），日志阈值沿用现有做法。
+- **扫描必须完整**：任一端根目录不可达、或扫描中有目录读失败 → 本次对比直接失败，
+  不出计划、绝不因为「没扫到」去删任何东西。单个文件哈希失败 → 该行标「错误」，其余照常。
+- 计划是内存里的列表（每条 `__slots__`：分类、rel_path、两端大小/时间、动作、原因），
+  同时给界面分页查询用。规模上限先按实测再说（见 §11 内存风险）。
+
+### 4.2 分类判定
+
+单侧「有没有变」用 `同侧未变(当前, 基线) = 大小相等 且（mtime 在容差内；mtime 缺失时只比大小）`。
+
+**没有基线**（首次 / 新文件）：
+- 两端都有：按 §3.2 口径判 相同 / 左端较新 / 右端较新 / 冲突（mtime 相同或容差内但大小/哈希不同；
+  哈希用的 `content` 模式下哈希不等且 mtime 分不出先后）。
+- 只有一边：仅左端（新）/ 仅右端（新）。
+
+**有基线**（该 pair_id + rel_path 有记录）：
+- 两端都有：
+  - 都没变 → 相同（即使 FTP 时间戳与本地不一致，以基线为准）；
+  - 只有左变 → 左端较新；只有右变 → 右端较新；
+  - 两端都变 → 算哈希：相等 → 相同；不等 → 冲突。
+- 左有右无：
+  - 基线在 → 仅左端（右端曾删除）；若左端也变过，记「左端也改过」标志（双向 → 冲突）；
+  - 基线不在 → 仅左端（新）。
+- 右有左无：对称。
+- 两端都无：删掉该条基线（文件两边都没了）。
+
+- 无基线时的「较新」按 mtime；时间不可用 → 分类「时间不可用」（备份/镜像左胜，更新跳过，双向冲突）。
+- 双向、更新依赖基线；备份/镜像也会写基线（解决 FTP 时间戳问题，也给「谁改过」留证据）。
+
+### 4.3 基线表（`state_db`，业务库）
+
+新增表（`config._SCHEMA_DDL` 里 `CREATE TABLE IF NOT EXISTS`，`DB_SCHEMA_VERSION` 3 → **4**）：
+
+```sql
+CREATE TABLE IF NOT EXISTS sync_state (
+    pair_id     TEXT NOT NULL,
+    rel_path    TEXT NOT NULL,
+    l_size      INTEGER, l_mtime INTEGER, l_precision TEXT,
+    r_size      INTEGER, r_mtime INTEGER, r_precision TEXT,
+    l_hash      TEXT, r_hash TEXT,
+    last_action TEXT,
+    updated_at  TEXT NOT NULL,
+    PRIMARY KEY (pair_id, rel_path)
+);
+CREATE INDEX IF NOT EXISTS idx_sync_state_pair ON sync_state(pair_id);
+```
+
+- `pair_id`：目录对的稳定 id（JSON 里生成的随机 id，不随路径编辑而变；改端点/删目录对时清该对基线）。
+- `v3 → v4` 迁移：表由 `executescript` 的 `IF NOT EXISTS` 自动建好；迁移函数只把 `meta.schema_version`
+  盖成 4（与现有逐级迁移同一入口 `MIGRATIONS`）。不备份、不动旧数据。
+- `state_db.TransferStateDB` 增加方法：`load_sync_state(pair_id)`、`apply_sync_state_ops(pair_id, upserts, deletes)`、
+  `clear_sync_state(pair_ids)`。与现有读/写连接规矩一致（读走 `_read()`，写走短连接事务）。
+- 写基线由引擎的**批量写**（攒 200 条或 1 秒提交，收尾与停止时强制 flush），在运行结束前落盘。
+
+**基线何时写**：
+
+| 结果 | 基线动作 |
+|---|---|
+| 复制成功（L→R / R→L） | 回读两端，upsert 当前大小/时间（+ 已知哈希） |
+| 判相同 | upsert（刷新） |
+| 删除成功（移入版本目录） | 删该行 |
+| 跳过 / 冲突未解决 / 失败 | 不动（下次还按原基线判） |
+| 两端都没了 | 删该行 |
+
+- 「重置同步记录」按钮：清该任务的基线行（二次确认）。删目录对 / 改端点：保存时清该 pair 的基线。
+- 改模式/口径/容差/过滤：不清基线（基线是事实，不是设置）。
+
+---
+
+## 5. 配置持久化
+
+新增 `config.SYNC_JOBS_FILE = DATA_DIR/.ftp_transfer_sync_jobs.json`、`SYNC_JOBS_VERSION = 1`，
+读写复用现有原子写 `_write_json_atomic`。一期界面只用 active 任务；结构先按多任务存，三期加命名批处理不用改格式。
+
+```json
+{
+  "version": 1,
+  "active": "a1b2c3d4e5f6",
+  "jobs": [
+    {
+      "id": "a1b2c3d4e5f6",
+      "name": "默认同步",
+      "variant": "backup",
+      "compare": "time_size",
+      "mtime_tolerance_s": 2,
+      "allow_delete": false,
+      "sync_empty_dirs": true,
+      "threads": 2,
+      "file_filter": ".dcm,.txt",
+      "pairs": [
+        {"id": "p-0a1b2c3d4e5f6",
+         "left":  {"kind": "local", "path": "D:\\data\\src", "profile": ""},
+         "right": {"kind": "ftp",   "path": "/backup/data", "profile": "默认"}}
+      ]
+    }
+  ]
+}
+```
+
+- FTP 端点只引用**设置页里的配置名** `profile`，不复制口令（不制造第二份秘密）。
+  `path` 为空时用该配置的 `remote_dir`；否则用端点自己的远端绝对目录。
+- 校验（`_clean_sync_config`）：非法枚举回默认值；丢弃认不出的键（与 `_clean_schedule`/`_clean_profile` 同口径）；
+  目录对缺 id 时补一个；同一目录对两端完全相同、或两端都是 FTP → 拒绝保存并在界面报原因。
+- 默认值：`variant=backup`、`compare=time_size`、`mtime_tolerance_s=2`、`threads=2`（范围 1..8）、
+  `allow_delete=false`、`sync_empty_dirs=true`、`file_filter=""`。
+- 改动什么时候写盘：加/改/删目录对立即写盘；选项在点「对比」「开始同步」时校验并写盘。
+
+---
+
+## 6. 模块与改动清单
+
+### 6.1 新模块
+
+| 模块 | 层 | 职责 |
+|---|---|---|
+| `sync_rules.py` | 0 | **纯规则**：分类枚举、`classify(左属性, 右属性, 基线, 口径, 容差)`、各模式动作表、删除门控、版本路径生成、过滤匹配、时间/精度容差。不碰 IO，单测可全覆盖 |
+| `sync_core.py` | 2 | **引擎**：端点适配（本地/FTP）、扫描、构建计划、执行、版本移动、基线读写、任务锁与心跳、进度/日志回调。复用 `ftp_client` 的低层能力，**不 import `transfer_core`**（避免把两套编排焊死） |
+| `sync_tab.py` | 6 | Tk「同步」页：构建控件、读变量、按钮回调、定时从引擎取状态刷新；Web 档由 `web_kit` 自动换成替身 |
+| `tests/test_sync_*.py` | — | 规则、本地、FTP、配置、绑定（见 §10） |
+
+层号需登记进 `_checks/_verify_shared_instance.py` 的 `LAYERS`（该目录 `.gitignore`，不在仓库里；
+本地若没有这份脚本，就只更新 `PROJECT_STATE.md §0` 的层表并在交付说明里写明「外部判据未跑」）。
+新模块要加进 `tests/test_imports_and_bindings.py` 的 `MODULES` 与 `web_kit._TARGET_MODULES`。
+
+### 6.2 改现有文件
+
+| 文件 | 改什么 |
+|---|---|
+| `config.py` | 同步任务 JSON 常量 + load/save/clean；`DB_SCHEMA_VERSION=4`；`_SCHEMA_DDL` 加 `sync_state` |
+| `state_db.py` | `MIGRATIONS["3"]`；`sync_state` 三个方法 |
+| `ftp_client.py` | **修既有缺口**：`FTPPooledConn` / `FTPConnectionPool` 目前不接收 `tls_mode/allow_selfsigned`，池路径的 FTPS 会退化成明文；加这两个参数并透传（同步的 FTPS 必须走对）。另加一个流式哈希辅助（`retrbinary` 喂 hashlib，不落盘） |
+| `file_transfer.py` | `_build_ui` 加第四个 tab；暴露 `self._sync`（属性/委托按现有风格）；不再新增 70 个代理——Web 侧改为把 `_sync` 加进 `_collect` 的来源 |
+| `app_bootstrapper.py` | 构造 `_sync = sync_tab.SyncTab(...)`（在 `_build_ui` 之前，拿到 `root/_db/_ui`）；`_build_ui` 调 `attach`；关闭时先停同步再关库；以后 `--run-sync` 也挂这里 |
+| `web_app.py` | `_collect` 来源加 `_sync`；`_snapshot` 加 `sync` 摘要；新端点 `GET /api/sync/plan`（分页/分类）；`_semantic` 新分支（§7.3） |
+| `web_kit.py` | `_TARGET_MODULES` 加 `"sync_tab"` |
+| `web/index.html` / `app.js` / `app.css` | 新 tab 按钮 + pane；目录对列表/计划表/进度/日志；目录对模态框；按 §7.3 调语义动作与取计划页 |
+| `ui_dialogs.py` | Tk 目录对编辑对话框（左/右：本地|FTP、路径、FTP 配置名；本地可浏览） |
+| `tests/test_imports_and_bindings.py` | `MODULES` 加 `sync_rules/sync_core/sync_tab`（`sync_core` 需在 `web_kit.install` 前能被 import；它是纯 Python，不碰 Tk） |
+| `requirements-dev.txt` | 加 `pyftpdlib`（仅测试） |
+| `*.spec` | 新模块被 `app_bootstrapper` 正常 import，PyInstaller 会自动收集；二期 `paramiko`、三期 `watchdog` 若走懒加载要补 `hiddenimports` |
+| `README.md` / `README_FINAL.md` / `PROJECT_STATE.md` | 新页签、模式、版本目录、已知边界、层表/模块表、决策记录 |
+
+---
+
+## 7. 界面
+
+### 7.1 Tk 与 Web 同一套控件名（三处规则）
+
+新增变量（Tk `Var` + `web/index.html` 的 `data-var`，名字逐字一致）：
+
+| 变量 | 控件 |
+|---|---|
+| `sync_variant` | 下拉/单选：备份 / 镜像 / 更新（二期加 双向 / 自定义） |
+| `sync_compare` | 下拉：时间+大小 / 内容 / 仅大小 |
+| `sync_tolerance` | 数字：容差秒（0..3600） |
+| `sync_threads` | 数字：并发 1..8 |
+| `sync_allow_delete` | 复选框：允许删除（镜像/双向） |
+| `sync_empty_dirs` | 复选框：同步空目录 |
+| `sync_file_filter` | 输入框：扩展名过滤 |
+
+新增按钮/控件（Tk 控件名 = Web `data-click` 或 JS 按 id 绑定；语义动作走 `_semantic`）：
+
+| 名字 | 作用 |
+|---|---|
+| `sync_add_pair_btn` / `sync_edit_pair_btn` / `sync_remove_pair_btn` | 目录对：加 / 改 / 删（选中行） |
+| `sync_pairs_list` | 目录对列表（Treeview；Web 用表格） |
+| `sync_compare_btn` | 对比（后台线程） |
+| `sync_start_btn` | 开始同步 |
+| `sync_stop_btn` | 停止 |
+| `sync_cleanup_btn` | 清理备份独有文件… |
+| `sync_reset_btn` | 重置同步记录 |
+| `sync_prev_page_btn` / `sync_next_page_btn` | 计划表翻页 |
+| `sync_plan_tree` | 计划表（分类 / 相对路径 / 左大小时间 / 右大小时间 / 将执行） |
+| `sync_category_filter` | 分类筛选下拉 |
+| `sync_export_plan_btn` | 导出完整计划 CSV（可选，一期带上） |
+| `sync_progress` / `sync_status` / `sync_log` | 进度条 / 状态文字 / 同步页自己的日志框 |
+
+- 计划数据**不进**每 3 秒一次的 `/api/state` 快照（可能几十万行）：快照只带摘要
+  （状态、各分类计数、当前页号、是否可开始、是否过期）；表格每页用 `GET /api/sync/plan?offset=&limit=&category=` 取。
+- 日志：同步页自带日志框（不共用传输页 `ui_channel` 的日志区，避免串台）；复用 `ui_channel._fmt_size` 等
+  模块级格式化函数。引擎只把日志行放进队列，由页面定时取。
+- Tk 侧一个 `root.after(200ms)` 的 tick 轮询引擎状态并刷新按钮/进度/日志；Web 侧靠 SSE 快照 + 需要时取计划页。
+- 窗口尺寸：继续保持 `888x717`；新增页必须让 `tests/test_layout_budget.py` 仍通过
+  （`winfo_reqheight() <= 窗口高`）。装不下就把同步页做成滚动区或调整窗口并给证据。
+
+### 7.2 同步页布局（两档一致）
+
+```
+同步任务: [默认同步 ▾]                          （三期加 新建/保存/删除）
+目录对
+  [Treeview: 左端(类型 路径) | 右端(类型 路径/配置)]   [添加目录对…] [编辑…] [删除]
+同步设置
+  模式 [备份 ▾]   比较 [时间+大小 ▾]   容差(秒) [2]   并发 [2]
+  [ ] 允许删除（镜像/双向）   [x] 同步空目录   过滤 [.dcm,.txt]
+操作
+  [对比] [开始同步] [停止] [清理备份独有文件…] [重置同步记录]
+  [进度条]  已对比 N 项 · 将复制 X · 删除 Y · 相同 Z · 冲突 W · 错误 E
+计划（分类筛选 [全部 ▾]）
+  [表格：分类 | 相对路径 | 左端 | 右端 | 将执行]   [上一页] 1/25 [下一页] [导出 CSV]
+日志
+  [日志框]
+```
+
+- 目录对模态框字段：左端（类型 本地/FTP、路径、FTP 配置名、浏览…）；右端同。校验见 §5。
+- 按钮可用性：没有计划 → 「开始同步/清理」灰；对比中 →「对比/开始」灰；运行中 → 只有「停止」可点；
+  计划过期（设置改了/运行结束）→ 开始灰，提示「请重新对比」。
+
+### 7.3 Web 语义动作与端点
+
+| 动作名（`_semantic`） | 做什么 |
+|---|---|
+| `sync_compare` | 取当前表单 → 校验 → 后台开始对比 |
+| `sync_start` | 校验计划 → 需要时弹确认（删除数）→ 后台开始执行 |
+| `sync_stop` | 请求停止 |
+| `sync_cleanup_preview` | 返回「仅右端」条目摘要/列表（或复用计划页 + 分类=仅右端） |
+| `sync_cleanup_confirm` | 确认清理选中/全部 → 后台移版本目录 |
+| `sync_reset_baseline` | 清当前任务基线（确认框） |
+| `sync_pair_save` | 新增或编辑目录对（表单字段） |
+| `sync_pair_delete` | 删选中目录对（确认框） |
+| `sync_plan_page` | 返回计划一页（也可用 `GET /api/sync/plan`） |
+| `sync_export_plan` | 导出 CSV 到用户选的目录（复用现有导出落点/日志目录） |
+
+- 长操作（对比/执行/清理）一律后台线程，语义动作本身立刻返回；界面看快照状态。
+- 删除确认、清理确认走现有对话框通道（Tk `messagebox` / Web 模态），不得绕过。
+- `/api/sync/plan` 返回 `{ok, total, offset, limit, rows:[{category, rel, l_size, l_mtime, r_size, r_mtime, action, reason}]}`；
+  快照 `sync` 字段返回 `{status, counts:{...}, can_start, stale, progress:{done,total,bytes,...}, last_error}`。
+
+---
+
+## 8. 执行流程
+
+### 8.1 对比（compare）
+
+1. 用户点「对比」→ `SyncTab` 读变量组装 job dict（当前 active 任务）→ 校验 → 写盘。
+2. 引擎 `claim_task(src_type="sync", ...)` 抢任务锁；起心跳；扫描两端（2 线程）；构建计划；
+   记 `plan_token = sha1(canonical(job))`；释放锁；状态 `ready`。
+3. 失败（根目录不可达/扫描不完整/配置错）→ 状态 `error`，不出计划，界面显示原因。
+4. 对比是只读的；不改两端、不改基线。
+
+### 8.2 开始同步（start）
+
+1. 校验：有计划、`plan_token` 与当前 job 一致、无运行中任务；取任务锁（拿不到 → 提示「已有任务在运行」）。
+2. 若是同一个 job 的旧计划且 UI 变了 → 拒绝，提示重新对比。
+3. 计算删除项数；`allow_delete=false` 时计划的删除动作已不存在；有删除则弹确认（§3.4）。
+4. 状态 `running`；执行：
+   - **顺序**：按目录对顺序；对先做「写入类」动作（新增/更新），再做「删除类」动作（迁移删除），
+     减少「删了还没补」的窗口。每个文件开始前**重新 stat 两端**，与计划时的签名不一致就跳过并报
+     「对比后已变化，请重新对比」。
+   - **复制**：
+     - 本地→本地：目标同目录临时文件 → `shutil.copy2`（保留 mtime）→ 校验大小 → `os.replace`；
+       覆盖前先版本化旧目标。
+     - 本地→FTP：先以版本化移走旧远端文件（若有）；`FTPHelper.upload_file`（`.part` + SIZE 校验 + 改名）；
+       回读远端 SIZE/MDTM 写基线。
+     - FTP→本地：`download_file` 到临时 `.part`（现有续传）→ 对齐 mtime → `os.replace` → 回读写基线。
+   - **删除**：移 `.transfer_versions\<run stamp>\<rel>`；FTP 用远端改名；失败即该条失败、原文件保留。
+   - 单条失败按现有退避（1/3/9 秒）重试 `retry_count` 次；仍失败 → 记错误、基线不动、继续下一条。
+   - 并发：`threads` 个 worker；FTP 每种端点一个连接池（大小 = threads）。扫描连接独立一条。
+   - 进度：完成数、字节数、当前文件、速度；每 200 条或 1 秒刷基线，收尾/停止强制 flush。
+5. 收尾：flush 基线 → `finish_task` 写统计与结束原因 → 释放锁 → 状态 `done/partial/stopped/error`；
+   日志汇总。运行结束后计划标记「已过期」（不自动重扫，用户再点「对比」）。
+
+### 8.3 停止
+
+- 置 `stop_event`；worker 做完当前文件即退出；不再开始新条目；已完成的基线照常落盘；
+  状态 `stopped`；日志写明已完成/剩余。对比中停止 → 中止扫描，不出计划。
+
+### 8.4 失败与重试
+
+- 失败条目留在计划里（红色/ERROR 分类），日志给「相对路径 + 原因」；界面统计失败数。
+- 再次点「对比」会重新判断；用户可再点「开始同步」只补失败项（计划里已成功的变相同）。
+- 不自动无限重试；不把失败当「已同步」写基线。
+
+### 8.5 与现有传输任务的互斥
+
+- 复用 `TransferStateDB.claim_task` 的同一把任务锁：同步运行也插一行 `tasks`
+  （`src_type="sync"`、`mode=variant`、`src_root=<任务名>`），用同一个心跳与
+  `finish_task/abort_task`。效果：
+  - 传输在跑 → 同步「开始」拿不到锁 → 提示「已有任务在运行」；
+  - 同步在跑 → 传输页/计划任务的 `claim_task` 也会拿到 `TaskLockedError`，沿用现有提示；
+  - 对比也占锁（扫描期间不让传输去改目标），结束后释放。
+- 对比/执行都不与传输并发；关闭窗口时先 `stop_event` 再等线程收尾（同现有收尾顺序）。
+
+---
+
+## 9. 阶段计划与验收
+
+### 一期（本次设计要确认的范围）
+
+- 配置与基线：JSON 任务读写、`sync_state` 表 + v3→v4 迁移、`reset`。
+- 引擎：本地/FTP 端点、扫描、分类、计划、备份/镜像/更新、删除门控与确认、版本目录、清理备份独有、
+  重试/停止/进度/日志、任务锁。
+- 界面：新「同步」页（Tk + Web）、目录对编辑、计划表分页/筛选、CSV 导出、确认弹窗。
+- 测试与文档：见 §10。
+- **不做**：双向、自定义规则、重命名检测、通配符/大小/时间过滤、SFTP、实时同步、命名批处理、命令行、定时。
+
+验收（做完能演示）：
+1. 本地↔本地：备份模式五条语义各跑一遍（新增/改/源删/备份删/备份改），版本目录里能找到旧版；
+2. 本地→FTP（含 FTPS）：新建、更新、远端删除补回、远端改名版本化；
+3. 镜像开启删除：右端多余文件进版本目录；关闭删除：等于备份型；
+4. 更新模式：不删右端、备份端删了不补回、右端较新不覆盖；
+5. 清理备份独有：预览 + 确认 + 进版本目录；
+6. `对比` 后改设置 → 开始被拒；运行中 → 传输被锁；停止后状态与计数正确；
+7. Tk 与 Web 两档界面一致，`check_bindings` 无 ERROR，`test_layout_budget` 仍通过。
+
+### 二期
+
+- 对称双向：基线必用、删除传播（受 allow_delete）、冲突人工选择（四个选项、保留两份命名规则）、
+  冲突 UI（行内选择/弹窗）。
+- 自定义规则（分类 → 动作的表格）。
+- 重命名检测（需要稳定 file id；本地有、FTP 没有 → 自动退回 copy+delete）。
+- 过滤增强：include/exclude 通配符、大小/时间过滤。
+- SFTP（`paramiko`，LGPL-2.1；放进 `requirements.txt` 并做懒加载/打包 hiddenimports）。
+- 可选：远程目录浏览（复用 FTPBrowserDialog）。
+
+### 三期
+
+- 实时同步（`watchdog`，Apache-2.0；本地端监控 + 防抖；FTP 端只能轮询；需常驻）。
+- 命名批处理任务（新建/保存/加载/删除）+ 命令行 `--run-sync <name>`（退出码沿用现有约定）。
+- 接入现有定时任务页（写 Windows 计划任务、无头运行、结果通知）。
+- 通知/托盘气泡、日志导出等外围。
+
+粗估（只做参考，按现有「三处 UI + 测试 + 文档」纪律）：一期 8～12 人日，二期 10～15 人日，三期 5～8 人日。
+
+---
+
+## 10. 验证方案（prove-it）
+
+### 10.1 命令
+
+```powershell
+$py = "D:\AI\08-env\python312\python.exe"
+& $py -m pytest -q
+& $py -m ruff check .
+& $py -m compileall -q .
+& $py tools\check_bindings.py
+```
+
+### 10.2 新增测试
+
+| 文件 | 覆盖 |
+|---|---|
+| `tests/test_sync_rules.py` | 纯规则：无基线/有基线分类（含 mtime 缺失、精度 `min`、容差边界）；各模式动作表；删除门控；版本路径；过滤；冲突判定；哈希相等去冲突 |
+| `tests/test_sync_config.py` | JSON 往返、坏数据清理、默认值、pair id 稳定、FTP↔FTP / 两端相同被拒、改端点清基线 |
+| `tests/test_sync_local.py` | 临时目录端到端：备份五条语义、镜像删/不删、更新三条语义、版本目录内容与扫描排除、基线更新、计划过期/变更保护、停止、清理备份独有 |
+| `tests/test_sync_ftp.py` | `pyftpdlib` 起真 FTP 服务器（`127.0.0.1` 随机端口）：本地→FTP 上传、FTP→本地下载、远端删除补回、远端改名版本化、远端不支持改名时 fail-safe、`mtime` 不保留时基线防重复上传、内容比较走流式哈希；TLS 参数透传用伪 `FTPHelper` 断言（不连外网） |
+| `tests/test_state_db_schema.py`（扩） | `sync_state` 表存在、v3→v4 迁移、基线读写/清理 |
+| `tests/test_imports_and_bindings.py`（扩） | 新模块 import；`check_bindings` 无 ERROR |
+| `tests/test_layout_budget.py`（跑） | 新页装得下 |
+
+### 10.3 手工冒烟（每期交付前）
+
+- `python web_app.py --tk`：加目录对 → 对比 → 看计划 → 开始 → 看进度/日志 → 版本目录。
+- `python web_app.py --c4`（或默认壳）：同样流程点一遍；确认 Web 计划表分页、确认弹窗、刷新后配置还在。
+- FTP：对本地起的测试 FTP 或真实 FTP 跑一次；FTPS 用它配置的显式/隐式模式各跑一次（如无环境如实说明）。
+- 记录：命令、输出、失败/与预期不符的地方。没有跑过的不能写成「通过」。
+
+### 10.4 当前基线
+
+- `pytest -q` → 151 passed（2026-12-25，本机 `D:\AI\08-env\python312\python.exe`）
+- 本设计未改动任何代码，以上基线未受影响。
+
+---
+
+## 11. 风险与已知边界
+
+| 风险/边界 | 影响 | 应对 |
+|---|---|---|
+| **现有 FTP 连接池不传 TLS 参数**（`FTPConnectionPool`/`FTPPooledConn` 构造器没有 `tls_mode/allow_selfsigned`） | 池路径 FTPS 退化为明文；同步如果用池会踩中 | 一期先修 `ftp_client.py` 并加测试；同步扫描/执行只走带 TLS 参数的连接 |
+| FTP 上传不保存 mtime、LIST 时间受服务器时区/精度影响 | 「按时间+大小」会误判新/旧 | 基线优先；精度兜底；提供内容/仅大小口径；预览要人确认 |
+| 服务器不支持 RNFR/RNTO | 不能做版本移动 | 该条 fail-safe 失败，不覆盖/不删除；日志写原因 |
+| FTP 内容比较要读整个远端文件 | 慢，占用带宽/连接 | 默认不选；界面提示；进度可见 |
+| 计划/基线内存随文件数线性增长 | 百万文件可能吃内存 | 先实测（10 万/50 万）；必要时后续改流式/分片；一期写明上限 |
+| 扫描不完整（目录读失败、根不可达） | 误判「另一端独有」而删除 | 对比直接失败、不出计划；错误行不执行 |
+| 对比后文件又变了 | 按旧计划覆盖/删除新内容 | 执行前逐条重新 stat，签名不一致就跳过并提示重新对比 |
+| 磁盘空间：版本目录 + 传输临时文件 | 写满导致失败 | 传输失败保留旧版、报错；一期不做自动预检，二期可加 |
+| 符号链接/目录联接 | 递归环/重复 | 不跟随，跳过并计数 |
+| Windows 大小写不敏感、保留名、长路径 | 同名不同大小写冲突/路径过长 | 大小写冲突标错误不覆盖；沿用现有限制 |
+| `*.part` / `.transfer_versions` 是保留名 | 用户同名文件被跳过 | 文档写明；日志报跳过数 |
+| 双向删除传播被误开 | 误删 | 默认关；开启+确认；版本目录；`allow_delete` 不随模式自动开 |
+| 多进程/外部改动 | 不感知 | 任务锁只拦本工具；外部改动靠执行前 stat |
+| 一次性删除/覆盖很多文件 | 版本目录暴涨 | 清理由人确认；保留「跳过」选项 |
+
+---
+
+## 12. 默认取值（如无异议按此实施）
+
+1. 「按正常的做」= FreeFileSync 标准双向（传播删除、冲突人工），见 §3。
+2. 版本目录默认在各端根目录下 `.transfer_versions\<时间戳>\<相对路径>`，不额外让用户配路径。
+3. 默认：容差 2 秒、并发 2、同步空目录开、允许删除关。
+4. 一期不新增运行期依赖；测试加 `pyftpdlib`；二期加 `paramiko`、三期加 `watchdog`。
+5. 一期同步页只使用「当前同步任务」（自动持久化），命名任务/命令行/定时在三期。
+
+---
+
+## 13. 一期实施记录（2026-12-25）
+
+### 13.1 新增/改动
+
+| 文件 | 内容 |
+|---|---|
+| `sync_rules.py`（新） | 纯规则：分类、动作表、时间容差/精度、版本相对路径、保留名、扩展名过滤、冲突副本命名 |
+| `sync_core.py`（新） | 引擎：本地/FTP 端点、扫描、`build_plan`、`execute`（备份/镜像/更新）、版本目录、基线批量写、任务锁/心跳、`cleanup_backup_only`、本地↔本地按 `threads` 并发 |
+| `sync_tab.py`（新） | Tk「同步」页 + 后台线程调度 + 目录对对话框 + 清理勾选对话框 + CSV 导出 + `public_state()`（Web 快照用） |
+| `config.py` | 同步任务 JSON 读写/清洗（`SYNC_JOBS_FILE` 等）；`DB_SCHEMA_VERSION` 3→4；`sync_state` 表 |
+| `state_db.py` | `MIGRATIONS["3"]`（v3→v4）；`load_sync_state` / `apply_sync_state_ops` / `clear_sync_state`；`heartbeat_short` / `finish_task_short`（同步没有 db-writer 线程，心跳与收尾必须走短连接） |
+| `ftp_client.py` | 连接池/池连接接收并透传 `tls_mode` / `allow_selfsigned`；`hash_file` / `mtime` / `rename` / `list_dir_strict` |
+| `ftp_transfer.py` / `maintenance_worker.py` | 所有建池/建连接处补传 TLS 参数（修既有的「池路径 FTPS 退化成明文」） |
+| `file_transfer.py` | 第四个 Tab「同步」；`_on_close` 先确认并停止同步 |
+| `app_bootstrapper.py` | 构造 `SyncTab`；启动恢复：上次 `src_type='sync'` 的残留任务只标中止并提示，不套用传输回填 |
+| `web_app.py` | `_collect` 扫 `_sync`；快照加 `sync`；`GET /api/sync/plan`；语义动作 `sync_pair_save` / `sync_plan_page` / `sync_export_plan` / `sync_cleanup_preview` / `sync_cleanup_confirm` |
+| `web_kit.py` | `_TARGET_MODULES` 加 `sync_tab` |
+| `web/index.html` / `app.js` / `app.css` | 同步页、目录对模态框、清理勾选模态框、计划表（分页/筛选/CSV 下载）、日志/进度渲染 |
+| `tests/test_sync_*.py` 等 | 规则/配置/本地/ FTP 集成测试 + FTP TLS 透传测试；`MODULES` 加新模块 |
+| `requirements-dev.txt` | 测试依赖 `pyftpdlib==2.2.0`（运行时无新依赖） |
+
+### 13.2 与设计文的偏差 / 说明
+
+1. **Tk 的计划表与目录对列表用 `Listbox`**（一行一条、格式化的文本），Web 档是真正的 `<table>`；
+   数据与分页逻辑同源（引擎的 `plan.page()`）。`Treeview` 在 Web 替身层没有对应方法，用 Listbox 避免在 Web 档炸。
+2. **并发**：`threads` 只对「本地↔本地 的复制」生效（LocalEndpoint 无状态，可共享）；FTP 端点持有连接，
+   仍按顺序执行；删除永远在复制之后、串行。界面标签写「并发(仅本地)」。
+3. **清理备份独有文件**：勾选对话框（Tk `Listbox` 多选 / Web 复选框列表），一次最多列出/勾选 500 项；
+   更多时提示分批。确认后只把选中的移到版本目录。
+4. **扫描严格性**：FTP 扫描新增 `list_dir_strict`（原 `list_dir` 为流式传输设计，读不到就返回空目录）；
+   「读不到」绝不当成「空目录」而生成删除计划。
+5. **心跳/收尾走短连接**：`state_db.heartbeat_short` / `finish_task_short`（同步没有 db-writer 线程；
+   原 `heartbeat`/`finish_task` 要求先 `db.open()` 的写连接）。
+6. **版本目录固定**在各端根目录 `.transfer_versions/<stamp>/<rel>`；`.transfer_versions`、`*.part`、
+   `.__transfer_tmp__*` 为保留名，扫描跳过。
+7. **Web 快照**只带 `sync` 摘要（状态/计数/进度/最近日志/清理候选≤500）；计划行不进 3Hz 快照，
+   走 `GET /api/sync/plan`。同步页自己的日志/进度不共用传输页的 `ui_channel`。
+8. **`_clean_sync_job`** 允许 `two-way` / `custom` 存进配置，但引擎一期会明确拒绝运行
+   （「二期才实现」），不会静默当备份跑。
+9. 设计文提到的 `_checks/_verify_shared_instance.py`（层号表）不在仓库内（`_checks/` 被 `.gitignore`），
+   本次没有运行/修改它；本地架构判据由 `tests/test_imports_and_bindings.py`、`tools/check_bindings.py`、
+   `tests/test_layout_budget.py` 覆盖。
+
+### 13.3 本次验证结果（2026-12-25 实跑）
+
+- `python -m pytest -q` → **222 passed**
+- `python -m ruff check .` → All checks passed
+- `python -m compileall -q .` → 通过
+- `python tools/check_bindings.py` → **ERROR 0 / WARN 0**
+- `node --check web/app.js` → 通过
+- 真 WebBridge 冒烟（`web_app.build()` + 本地目录对）：保存目录对 → 对比（2 项 left_only）→ 执行（done，2 份复制）
+  → `GET /api/state` 的 `sync` 字段与 `GET /api/sync/plan` 正常返回 → 语义动作 `sync_pair_save` /
+  `sync_export_plan` 正常。脚本在 `D:\AI\99-temp\sync_web_smoke.py`（临时）。
+- 未跑真实 GUI 人工点击（Tk/Web 窗口）与真实 FTPS 服务器；FTPS 参数透传由单测断言，FTP 端到端用本机
+  `pyftpdlib` 明文服务器验证。真实 FTPS 建议上线前补一次现场验证。

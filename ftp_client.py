@@ -587,6 +587,25 @@ class FTPHelper:
             return self._parse_list_lines(lines)
         return self._parse_mlsd_lines(lines)
 
+    def list_dir_strict(self, path):
+        """同 list_dir，但**失败要抛** —— 同步扫描用它。
+
+        list_dir 为流式传输设计成"读不到就当空目录"；同步删文件时把"没读到"当成
+        "空目录"会变成误删，所以同步必须用这个严格版。
+        """
+        try:
+            self.ftp.cwd(path)
+        except ftplib.error_perm as e:
+            raise IOError("无法进入远程目录 %s：%s" % (path, e)) from e
+        try:
+            lines = []
+            self.ftp.retrlines('MLSD', lines.append)
+            return self._parse_mlsd_lines(lines)
+        except ftplib.error_perm:
+            lines = []
+            self.ftp.retrlines('LIST', lines.append)
+            return self._parse_list_lines(lines)
+
     def _parse_mlsd_lines(self, lines):
         """MLSD 输出 → (files, subdirs)。字段语义与 `_recursive_list` 的 MLSD 分支一致。"""
         files, subdirs = [], []
@@ -915,6 +934,30 @@ class FTPHelper:
         except Exception:
             return None
 
+    # ===================== 【同步-新增】同步引擎要用的三个小操作 =====================
+    # 都只包一层现有 ftplib 能力，不改既有上传/下载/续传路径。
+    def mtime(self, remote_path):
+        """远端文件 mtime（epoch 秒，UTC）；服务器不支持 MDTM / 取不到返回 None。"""
+        try:
+            raw = self.ftp.sendcmd("MDTM %s" % remote_path)
+        except Exception:
+            return None
+        parts = str(raw).split()
+        if len(parts) < 2:
+            return None
+        mtime, _prec = config._parse_mlsd_mtime(parts[-1])
+        return mtime
+
+    def rename(self, remote_src, remote_dst):
+        """远端改名（版本目录迁移用）。失败原样上抛，由调用方 fail-safe。"""
+        self.ftp.rename(remote_src, remote_dst)
+
+    def hash_file(self, remote_path, algorithm="sha256"):
+        """流式读取远端文件算哈希（不落盘）。用于内容比较 / 冲突判同。"""
+        h = hashlib.new(algorithm)
+        self.ftp.retrbinary("RETR " + remote_path, h.update)
+        return h.hexdigest()
+
     def ensure_remote_dir(self, remote_dir):
         """递归创建远程目录，忽略已存在的错误"""
         parts = remote_dir.strip('/').split('/')
@@ -943,13 +986,17 @@ class FTPPooledConn:
     """
 
     def __init__(self, host, user, password, port=21, timeout=10, log_callback=None,
-                 reconnect_attempts=None):
+                 reconnect_attempts=None, tls_mode="none", allow_selfsigned=False):
         self._args = (host, user, password, port, timeout)
         self._log_cb = log_callback
         self._helper = None
         self._known_dirs = set()
         self._last_ok_at = 0.0
         self.reconnect_count = 0        # 供测试断言"确实重连过"
+        # 【同步-修复】原来池里的连接固定用明文 FTPHelper：tls_mode/allow_selfsigned
+        # 一个都没传 ⇒ FTPS 一旦走连接池就退化成明文。这里存下来，connect() 时透传。
+        self._tls_mode = tls_mode or "none"
+        self._allow_selfsigned = bool(allow_selfsigned)
         # 【阶段二-新增】断线重连的**尝试**次数。`None` = 回退到常量
         # FTP_RECONNECT_ATTEMPTS —— 与 `timeout` 的既有默认参数是同一条规矩：
         # 常量仍是"没人传的时候用什么"，调用方传了才覆盖。
@@ -966,7 +1013,9 @@ class FTPPooledConn:
     def connect(self):
         """建一条**全新**的连接（旧的先关掉）。"""
         self.close()
-        helper = FTPHelper(*self._args, data_idle_timeout=config.FTP_DATA_IDLE_TIMEOUT_S)
+        helper = FTPHelper(*self._args, data_idle_timeout=config.FTP_DATA_IDLE_TIMEOUT_S,
+                           tls_mode=self._tls_mode,
+                           allow_selfsigned=self._allow_selfsigned)
         helper.set_log_callback(self._log_cb)
         helper.connect()
         self._helper = helper
@@ -1124,8 +1173,20 @@ class FTPPooledConn:
     def _op_list_dir(self, path):
         return self._helper.list_dir(path)
 
+    def _op_list_dir_strict(self, path):
+        return self._helper.list_dir_strict(path)
+
     def _op_delete(self, remote_path):
         self._helper.ftp.delete(remote_path)
+
+    def _op_hash(self, remote_path, algorithm):
+        return self._helper.hash_file(remote_path, algorithm)
+
+    def _op_rename(self, remote_src, remote_dst):
+        return self._helper.rename(remote_src, remote_dst)
+
+    def _op_mtime(self, remote_path):
+        return self._helper.mtime(remote_path)
 
     # ---------------------------------------------------------- 对外接口
     def download_file(self, remote_path, local_path, mtime=None):
@@ -1153,6 +1214,10 @@ class FTPPooledConn:
         """
         return self._with_reconnect(self._op_list_dir, path)
 
+    def list_dir_strict(self, path):
+        """失败就抛的单目录列举（同步扫描用；不能用"读不到=空目录"的 list_dir）。"""
+        return self._with_reconnect(self._op_list_dir_strict, path)
+
     def delete_file(self, remote_path):
         """【阶段5-3-新增】删一个远端文件 + 重连重放。目前只有 .part 回收用它。
 
@@ -1161,6 +1226,19 @@ class FTPPooledConn:
         （链路是好的，是文件没了），由调用方当作"这一个删不掉"记下来继续。
         """
         return self._with_reconnect(self._op_delete, remote_path)
+
+    # ---- 【同步-新增】同步引擎用的三个操作（都带断线重连重放）----
+    def hash_file(self, remote_path, algorithm="sha256"):
+        """流式哈希远端文件（不落盘）。"""
+        return self._with_reconnect(self._op_hash, remote_path, algorithm)
+
+    def rename(self, remote_src, remote_dst):
+        """远端改名。"""
+        return self._with_reconnect(self._op_rename, remote_src, remote_dst)
+
+    def mtime(self, remote_path):
+        """远端 mtime（epoch 秒）；取不到返回 None。"""
+        return self._with_reconnect(self._op_mtime, remote_path)
 
     def iter_files_recursive(self, remote_dir, dir_counter=None,
                              prune=None, on_visit=None):
@@ -1212,9 +1290,12 @@ class FTPConnectionPool:
     """
 
     def __init__(self, host, user, password, port=21, size=config.FTP_POOL_DEFAULT_SIZE,
-                 timeout=10, log_callback=None, reconnect_attempts=None):
+                 timeout=10, log_callback=None, reconnect_attempts=None,
+                 tls_mode="none", allow_selfsigned=False):
         self.size = max(1, int(size))
         self._log_cb = log_callback
+        self._tls_mode = tls_mode or "none"
+        self._allow_selfsigned = bool(allow_selfsigned)
         self._free = queue.LifoQueue()
         for _ in range(self.size):
             # 【阶段二】reconnect_attempts 是**关键字**传的：上面的位置参数顺序
@@ -1222,7 +1303,9 @@ class FTPConnectionPool:
             # 池里每一条连接都从这同一个入口出去，顺序一动就是全线错位。
             self._free.put(FTPPooledConn(host, user, password, port, timeout,
                                          log_callback,
-                                         reconnect_attempts=reconnect_attempts))
+                                         reconnect_attempts=reconnect_attempts,
+                                         tls_mode=self._tls_mode,
+                                         allow_selfsigned=self._allow_selfsigned))
         self._closed = False
 
     def acquire(self):

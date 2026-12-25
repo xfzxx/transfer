@@ -244,6 +244,21 @@ def _migrate_v2_to_v3(conn, db_path):
         raise
 
 
+# 【同步-新增】v3 → v4：只多一张 `sync_state` 表（DDL 在 config._SCHEMA_DDL，
+# ensure_schema 在版本检查前已用 CREATE TABLE IF NOT EXISTS 建好）。
+# 迁移函数只负责把版本号盖成 4；不动任何旧数据、不做备份。
+def _migrate_v3_to_v4(conn, db_path):
+    conn.execute("UPDATE meta SET value='4' WHERE key='schema_version'")
+    return 0
+
+
+# 同步基线的列清单：SELECT 与返回字典都从这一份派生，防止"两处手写清单对不上"。
+_SYNC_STATE_COLS = ("rel_path", "l_size", "l_mtime", "l_precision",
+                    "r_size", "r_mtime", "r_precision",
+                    "l_hash", "r_hash", "last_action", "updated_at")
+_SYNC_STATE_COLS_SQL = ", ".join(_SYNC_STATE_COLS)
+
+
 # 【阶段2a-修改原因】传输状态库。
 # 线程模型（这是本类最重要的一条约定，破坏了就会踩 sqlite3 的跨线程限制）：
 #   写连接 self._conn  —— 由 _db_writer_loop 线程独占，外部一律不准碰；
@@ -432,7 +447,8 @@ class TransferStateDB:
     # 见 _migrate_v1_to_v2 结尾那段）。循环里每级的迁移函数负责盖**自己那一级**的版本号，
     # 于是"再加一级"只需要往 MIGRATIONS 里加一条。
     # 返回值 = 被丢弃的重复行条数（见 _migrate_v2_to_v3 决策③），调用方记日志用。
-    MIGRATIONS = {"1": _migrate_v1_to_v2, "2": _migrate_v2_to_v3}
+    MIGRATIONS = {"1": _migrate_v1_to_v2, "2": _migrate_v2_to_v3,
+                  "3": _migrate_v3_to_v4}
 
     def ensure_schema(self):
         conn = self._short_conn()
@@ -621,6 +637,28 @@ class TransferStateDB:
         self._execute_write("UPDATE tasks SET heartbeat_at=? WHERE task_id=?",
                             (int(time.time()), task_id))
 
+    # 【同步-新增】同步引擎没有 db-writer 线程（`self._conn` 是 None），它抢到 locks 行后
+    # 的心跳与收尾必须走短连接。语义与 heartbeat / finish_task 完全一样，只换连接。
+    def heartbeat_short(self, task_id):
+        conn = self._short_conn()
+        try:
+            conn.execute("UPDATE tasks SET heartbeat_at=? WHERE task_id=?",
+                         (int(time.time()), task_id))
+        finally:
+            conn.close()
+
+    def finish_task_short(self, task_id, status, total_seen, done_count,
+                          skipped_count, failed_count, end_reason):
+        conn = self._short_conn()
+        try:
+            conn.execute(
+                "UPDATE tasks SET status=?, finished_at=?, total_seen=?, done_count=?, "
+                "skipped_count=?, failed_count=?, end_reason=? WHERE task_id=?",
+                (status, config._now_text(), total_seen, done_count,
+                 skipped_count, failed_count, end_reason, task_id))
+        finally:
+            conn.close()
+
     # 【阶段2a-修改原因】任务收尾。skipped_count 在此一并落库（Q5 补充），
     # 使 UI/排查时能区分"本次真的复制了 N 个"和"本次跳过了 N 个"。
     def finish_task(self, task_id, status, total_seen, done_count,
@@ -662,6 +700,96 @@ class TransferStateDB:
                 return None
             return {"task_id": row[0], "src_root": row[1], "dst_root": row[2],
                     "created_at": row[3], "done_count": row[4]}
+
+    # ---------- A4. 同步基线（sync_state）----------
+    # 读走 `_read()`；写走短连接（与 claim_task/purge 同一理由：写连接归 db-writer 独占，
+    # 同步引擎没有 db-writer，不能碰 self._conn）。
+    #
+    # 【为什么不吞 sqlite3.Error】基线读不出来时，`update`/双向会把"曾经同步过"误当成
+    # "新文件"（update 会把目标端删掉的文件又补回去，双向甚至可能误传播删除）。
+    # 这里宁可抛错让同步引擎中止本次对比，也不能静默按"没有基线"继续。
+    def load_sync_state(self, pair_id):
+        """读一个目录对的全部基线行 → {rel_path: dict}。表/库不存在会抛 sqlite3.Error。"""
+        out = {}
+        with self._read() as conn:
+            cur = conn.execute(
+                "SELECT " + _SYNC_STATE_COLS_SQL +
+                " FROM sync_state WHERE pair_id=?", (str(pair_id),))
+            for row in cur:
+                d = dict(zip(_SYNC_STATE_COLS, row, strict=True))
+                out[d["rel_path"]] = d
+        return out
+
+    def apply_sync_state_ops(self, pair_id, upserts=(), deletes=()):
+        """在一个事务里写/删一批基线行。返回处理的条数（upsert + delete）。
+
+        upserts: 每项是含 `_SYNC_STATE_COLS` 里那些键的 dict（updated_at 缺省取当前时间）；
+        deletes: 相对路径字符串的可迭代对象。
+        """
+        upserts = list(upserts or ())
+        deletes = list(deletes or ())
+        if not upserts and not deletes:
+            return 0
+        cols = ("pair_id",) + _SYNC_STATE_COLS
+        sql = (
+            "INSERT INTO sync_state (%s) VALUES (%s) "
+            "ON CONFLICT(pair_id, rel_path) DO UPDATE SET %s"
+            % (", ".join(cols), ", ".join("?" * len(cols)),
+               ", ".join("%s=excluded.%s" % (c, c)
+                         for c in _SYNC_STATE_COLS if c != "rel_path")))
+        conn = self._short_conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            for d in upserts:
+                if not d.get("rel_path"):
+                    continue
+                row = [str(pair_id)]
+                for c in _SYNC_STATE_COLS:
+                    if c == "updated_at":
+                        row.append(d.get(c) or config._now_text())
+                    else:
+                        row.append(d.get(c))
+                conn.execute(sql, row)
+            for rel in deletes:
+                conn.execute("DELETE FROM sync_state WHERE pair_id=? AND rel_path=?",
+                             (str(pair_id), rel))
+            conn.execute("COMMIT")
+            return len(upserts) + len(deletes)
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def clear_sync_state(self, pair_ids=None):
+        """清基线。pair_ids=None → 全清；否则只清指定目录对。返回删除行数。"""
+        conn = self._short_conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            if pair_ids is None:
+                cur = conn.execute("DELETE FROM sync_state")
+            else:
+                ids = [str(p) for p in pair_ids]
+                if not ids:
+                    conn.execute("COMMIT")
+                    return 0
+                cur = conn.execute(
+                    "DELETE FROM sync_state WHERE pair_id IN (%s)"
+                    % ",".join("?" * len(ids)), ids)
+            n = cur.rowcount
+            conn.execute("COMMIT")
+            return int(n if n is not None else 0)
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+        finally:
+            conn.close()
 
     # 【阶段2a-修改原因】查未完成任务，**不论心跳新旧**——启动时的恢复弹窗要的正是
     # "上次异常退出留下的 running 行"。与 find_active_task 的区别就在这里，不能合并。

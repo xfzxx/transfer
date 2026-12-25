@@ -157,6 +157,7 @@ function render() {
   renderProgress();
   renderLog();
   renderSchedule();
+  renderSync();
   renderDialogs();
 }
 
@@ -1497,10 +1498,422 @@ function clientBye() {
   } catch (e) { /* ignore */ }
 }
 
+/* ---------------- 同步页（FreeFileSync 式） ---------------- */
+
+const SYNC_CAT_LABELS = {
+  equal: "相同",
+  left_only: "仅左端（新）",
+  right_only: "仅右端（新）",
+  left_after_right_delete: "仅左端（右端曾删除）",
+  right_after_left_delete: "仅右端（左端曾删除）",
+  left_newer: "左端较新",
+  right_newer: "右端较新",
+  conflict: "冲突",
+  time_unknown: "时间不可用",
+  error: "错误",
+};
+
+const syncPlan = {
+  key: "", status: "", offset: 0, limit: 200, category: "", total: 0,
+  rows: [], loading: false, reqSeq: 0,
+};
+let syncPairEditId = "";
+
+function fmtBytes(n) {
+  if (n === null || n === undefined || n === "") return "";
+  const v = Number(n);
+  if (!isFinite(v)) return String(n);
+  if (v < 1024) return v + " B";
+  if (v < 1024 * 1024) return (v / 1024).toFixed(1) + " KB";
+  if (v < 1024 * 1024 * 1024) return (v / (1024 * 1024)).toFixed(1) + " MB";
+  return (v / (1024 * 1024 * 1024)).toFixed(2) + " GB";
+}
+
+function fmtEpoch(n) {
+  if (!n) return "";
+  const d = new Date(Number(n) * 1000);
+  return isNaN(d.getTime()) ? String(n) : d.toLocaleString();
+}
+
+async function loadSyncPlan() {
+  const seq = ++syncPlan.reqSeq;
+  syncPlan.loading = true;
+  try {
+    const q = new URLSearchParams({
+      offset: String(syncPlan.offset), limit: String(syncPlan.limit),
+      category: syncPlan.category || "",
+    });
+    const r = await fetch("/api/sync/plan?" + q.toString(), { cache: "no-store" });
+    const j = await r.json();
+    if (seq !== syncPlan.reqSeq) return;
+    if (!j || j.ok !== true) {
+      syncPlan.rows = []; syncPlan.total = 0;
+      if (j && j.error) toast(j.error);
+    } else {
+      syncPlan.rows = j.rows || [];
+      syncPlan.total = j.total || 0;
+      syncPlan.offset = j.offset || 0;
+    }
+  } catch (e) {
+    if (seq === syncPlan.reqSeq) { syncPlan.rows = []; syncPlan.total = 0; }
+  } finally {
+    if (seq === syncPlan.reqSeq) {
+      syncPlan.loading = false;
+      renderSyncPlan();
+    }
+  }
+}
+
+function renderSyncPlan() {
+  const body = $("#sync-plan-body");
+  if (!body) return;
+  body.innerHTML = "";
+  (syncPlan.rows || []).forEach((d) => {
+    const tr = document.createElement("tr");
+    tr.className = "sync-row-" + (d.category || "");
+    const left = d.l_size === null || d.l_size === undefined
+      ? "" : (fmtBytes(d.l_size) + "  " + fmtEpoch(d.l_mtime));
+    const right = d.r_size === null || d.r_size === undefined
+      ? "" : (fmtBytes(d.r_size) + "  " + fmtEpoch(d.r_mtime));
+    const cells = [
+      [d.category_label || SYNC_CAT_LABELS[d.category] || d.category || "", ""],
+      [d.rel || "", "rel"],
+      [left, "sz"],
+      [right, "sz"],
+      [d.action_label || d.action || "", ""],
+    ];
+    cells.forEach(([text, cls]) => {
+      const td = document.createElement("td");
+      td.textContent = text;
+      if (cls) td.className = cls;
+      tr.appendChild(td);
+    });
+    const note = d.error || d.reason;
+    if (note) tr.title = String(note);
+    body.appendChild(tr);
+  });
+  const pages = Math.max(1, Math.ceil((syncPlan.total || 0) / syncPlan.limit));
+  const cur = syncPlan.total ? Math.floor(syncPlan.offset / syncPlan.limit) + 1 : 0;
+  $("#sync-page-label").textContent =
+    "第 " + cur + "/" + pages + " 页（共 " + (syncPlan.total || 0) + " 条）";
+  $("#sync_prev_page_btn").disabled = syncPlan.offset <= 0;
+  $("#sync_next_page_btn").disabled =
+    syncPlan.offset + syncPlan.limit >= (syncPlan.total || 0);
+  const cf = $("#sync-cat-filter");
+  if (cf) cf.value = syncPlan.category || "";
+}
+
+function renderSync() {
+  const s = (state && state.sync) || {};
+  const st = $("#sync-status-text");
+  if (st) st.textContent = s.text || "";
+
+  const prog = s.progress || {};
+  let pct = 0;
+  if ((s.status === "running" || s.status === "stopping") && prog.total) {
+    pct = 100 * Number(prog.done || 0) / Math.max(1, Number(prog.total));
+  } else if (prog.phase === "cleanup" && prog.total) {
+    pct = 100 * Number(prog.done || 0) / Math.max(1, Number(prog.total));
+  }
+  const fill = $("#sync-prog-fill");
+  if (fill) fill.style.width = Math.max(0, Math.min(100, pct)).toFixed(1) + "%";
+
+  const setDis = (sel, disabled) => {
+    const el = $(sel);
+    if (el) el.disabled = !!disabled;
+  };
+  setDis('[data-click="sync_compare_btn"]', !s.can_compare);
+  setDis('[data-click="sync_start_btn"]', !s.can_start);
+  setDis('[data-click="sync_stop_btn"]', !s.can_stop);
+  setDis("#sync_cleanup_btn", !s.can_cleanup);
+  setDis('[data-click="sync_reset_btn"]', !s.can_edit);
+  setDis('[data-click="sync_remove_pair_btn"]', !s.can_edit);
+  setDis("#sync_add_pair_btn", !s.can_edit);
+  setDis("#sync_edit_pair_btn", !s.can_edit);
+
+  /* 目录对列表（字符串来自后端 Listbox 模型；选中态也由后端 select_list 维护） */
+  const m = wmodel("sync_pairs_list");
+  const items = (m && m.items) || [];
+  const sel = new Set(selIndices(m));
+  const ul = $("#sync-pair-list");
+  if (ul) {
+    const sig = items.join("\n") + "|" + Array.from(sel).sort().join(",");
+    if (ul.dataset.sig !== sig) {
+      ul.dataset.sig = sig;
+      ul.innerHTML = "";
+      if (!items.length) {
+        const li = document.createElement("li");
+        li.textContent = "还没有目录对：点右上角「添加目录对…」。";
+        li.className = "muted";
+        ul.appendChild(li);
+      }
+      items.forEach((it, i) => {
+        const li = document.createElement("li");
+        li.textContent = it;
+        if (sel.has(i)) li.classList.add("is-sel");
+        li.onclick = () => invoke({
+          action: "select_list", target: "sync_pairs_list", index: i,
+        });
+        ul.appendChild(li);
+      });
+    }
+  }
+
+  const logEl = $("#sync-log");
+  if (logEl) {
+    const t = (s.log || []).join("\n");
+    if (logEl.textContent !== t) {
+      logEl.textContent = t;
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+  }
+
+  const sum = $("#sync-plan-summary");
+  if (sum) {
+    const p = s.plan;
+    if (!p) {
+      sum.textContent = "";
+    } else {
+      const parts = Object.entries(p.counts || {})
+        .filter(([k]) => k !== "equal")
+        .map(([k, v]) => (SYNC_CAT_LABELS[k] || k) + " " + v);
+      sum.textContent = "共 " + p.total + " 项（相同 " + ((p.counts || {}).equal || 0) + "）"
+        + (parts.length ? " ｜ " + parts.join("，") : "");
+    }
+  }
+
+  const key = s.plan ? (s.plan.job_token + "|" + s.plan.created_at) : "";
+  if (key !== syncPlan.key) {
+    syncPlan.key = key;
+    syncPlan.offset = 0;
+    syncPlan.category = "";
+    syncPlan.rows = [];
+    syncPlan.total = 0;
+    syncPlan.status = s.status || "";
+    renderSyncPlan();
+    if (key) loadSyncPlan();
+  } else if ((s.status || "") !== syncPlan.status) {
+    syncPlan.status = s.status || "";
+    if (key && !["comparing", "running", "stopping"].includes(syncPlan.status)) {
+      loadSyncPlan();
+    }
+  }
+}
+
+function syncProfileNames() {
+  const ps = (state && state.ftp_profiles) || [];
+  return ps.map((p) => p.name).filter(Boolean);
+}
+
+function fillSyncProfiles(sel, value) {
+  const el = $(sel);
+  if (!el) return;
+  const names = syncProfileNames();
+  el.innerHTML = "";
+  const o0 = document.createElement("option");
+  o0.value = "";
+  o0.textContent = names.length ? "（不使用配置）" : "（设置页还没有 FTP 配置）";
+  el.appendChild(o0);
+  names.forEach((n) => {
+    const o = document.createElement("option");
+    o.value = n; o.textContent = n;
+    el.appendChild(o);
+  });
+  el.value = names.includes(value) ? value : (names[0] || "");
+}
+
+function openSyncPairForm(row) {
+  syncPairEditId = row ? row.id : "";
+  $("#sp-title").textContent = row ? "编辑目录对" : "添加目录对";
+  const left = row ? row.left : { kind: "local", path: "", profile: "" };
+  const right = row ? row.right
+    : { kind: (syncProfileNames().length ? "ftp" : "local"), path: "", profile: "" };
+  $("#sp-left-kind").value = left.kind || "local";
+  $("#sp-left-path").value = left.path || "";
+  $("#sp-left-kind").value = left.kind || "local";
+  $("#sp-right-kind").value = right.kind || "local";
+  $("#sp-right-path").value = right.path || "";
+  fillSyncProfiles("#sp-left-profile", left.profile || "");
+  fillSyncProfiles("#sp-right-profile", right.profile || "");
+  $("#sp-hint").textContent = "";
+  $("#sync-pair-form").hidden = false;
+}
+
+function closeSyncPairForm() {
+  $("#sync-pair-form").hidden = true;
+  syncPairEditId = "";
+}
+
+async function saveSyncPairForm() {
+  const payload = {
+    id: syncPairEditId || "",
+    left: {
+      kind: $("#sp-left-kind").value,
+      path: $("#sp-left-path").value.trim(),
+      profile: $("#sp-left-kind").value === "ftp" ? $("#sp-left-profile").value : "",
+    },
+    right: {
+      kind: $("#sp-right-kind").value,
+      path: $("#sp-right-path").value.trim(),
+      profile: $("#sp-right-kind").value === "ftp" ? $("#sp-right-profile").value : "",
+    },
+  };
+  const res = await semantic("sync_pair_save", payload, true);
+  if (!res || res.ok !== true) {
+    $("#sp-hint").textContent = (res && res.error) || "保存失败";
+    return;
+  }
+  closeSyncPairForm();
+  toast("目录对已保存");
+}
+
+async function pickSyncDir(inputId) {
+  const inp = $(inputId);
+  const kind = inputId === "#sp-left-path"
+    ? $("#sp-left-kind").value : $("#sp-right-kind").value;
+  if (kind !== "local") {
+    toast("FTP 端请直接填远程路径（如 /backup/data）");
+    return;
+  }
+  try {
+    const r = await fetch("/api/pick", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ kind: "source-dir", initial: inp.value || "" }),
+    });
+    const j = await r.json();
+    if (j && j.ok === true && j.path) inp.value = j.path;
+  } catch (e) {
+    toast("选择目录失败：" + e.message);
+  }
+}
+
+async function exportSyncPlan() {
+  const res = await semantic("sync_export_plan", {}, true);
+  if (!res || res.ok !== true) {
+    toast((res && res.error) || "还没有对比结果");
+    return;
+  }
+  const blob = new Blob([res.text || ""], { type: "text/csv;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = res.filename || "sync-plan.csv";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+
+let syncCleanupItems = [];
+
+function openSyncCleanupForm() {
+  const s = (state && state.sync) || {};
+  const items = s.cleanup_items || [];
+  if (!items.length) {
+    toast("对比结果里没有「仅右端」的文件");
+    return;
+  }
+  syncCleanupItems = items;
+  const ul = $("#sc-list");
+  ul.innerHTML = "";
+  items.forEach((c, i) => {
+    const li = document.createElement("li");
+    const lab = document.createElement("label");
+    lab.className = "check";
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.checked = true;
+    cb.dataset.scIdx = String(i);
+    const sp = document.createElement("span");
+    sp.textContent = c.rel + (c.size !== null && c.size !== undefined
+      ? "  (" + fmtBytes(c.size) + ")" : "");
+    lab.appendChild(cb);
+    lab.appendChild(sp);
+    li.appendChild(lab);
+    ul.appendChild(li);
+  });
+  const total = Number(s.cleanup_total || items.length);
+  $("#sc-note").textContent = "备份端独有文件共 " + total + " 项" +
+    (total > items.length
+      ? "（这里只列出前 " + items.length + " 项，可分批清理）" : "");
+  $("#sync-cleanup-form").hidden = false;
+}
+
+function closeSyncCleanup() {
+  $("#sync-cleanup-form").hidden = true;
+  syncCleanupItems = [];
+}
+
+async function confirmSyncCleanup() {
+  const targets = [];
+  $$("#sc-list input[data-sc-idx]").forEach((cb) => {
+    if (!cb.checked) return;
+    const it = syncCleanupItems[Number(cb.dataset.scIdx)];
+    if (it) targets.push({ pair_id: it.pair_id, rel: it.rel });
+  });
+  if (!targets.length) { toast("没有选中任何项"); return; }
+  const res = await semantic("sync_cleanup_confirm", { targets }, true);
+  if (!res || res.ok !== true) {
+    toast((res && res.error) || "清理没有开始");
+    return;
+  }
+  closeSyncCleanup();
+  toast("已开始清理 " + targets.length + " 项…");
+}
+
+function bindSync() {
+  /* 这 5 个 id 与后端控件名同名（check_bindings 认 id + JS 绑定）；其余的同步按钮走 data-click。 */
+  $("#sync_add_pair_btn").addEventListener("click", () => {
+    const s = (state && state.sync) || {};
+    if (s.can_edit === false) return;
+    openSyncPairForm(null);
+  });
+  $("#sync_edit_pair_btn").addEventListener("click", () => {
+    const s = (state && state.sync) || {};
+    if (s.can_edit === false) return;
+    const m = wmodel("sync_pairs_list");
+    const sel = selIndices(m);
+    const pairs = s.pairs || [];
+    if (!sel.length) { toast("先在列表里选中一条目录对"); return; }
+    openSyncPairForm(pairs[sel[0]]);
+  });
+  $("#sync_prev_page_btn").addEventListener("click", () => {
+    if (syncPlan.offset <= 0) return;
+    syncPlan.offset = Math.max(0, syncPlan.offset - syncPlan.limit);
+    loadSyncPlan();
+  });
+  $("#sync_next_page_btn").addEventListener("click", () => {
+    if (syncPlan.offset + syncPlan.limit >= syncPlan.total) return;
+    syncPlan.offset += syncPlan.limit;
+    loadSyncPlan();
+  });
+  $("#sync_export_plan_btn").addEventListener("click", exportSyncPlan);
+  $("#sync_cleanup_btn").addEventListener("click", openSyncCleanupForm);
+  $("#sync-cat-filter").addEventListener("change", () => {
+    syncPlan.category = $("#sync-cat-filter").value || "";
+    syncPlan.offset = 0;
+    loadSyncPlan();
+  });
+  $("#sp-save").addEventListener("click", saveSyncPairForm);
+  $("#sp-cancel").addEventListener("click", closeSyncPairForm);
+  $("#sp-close").addEventListener("click", closeSyncPairForm);
+  $("#sp-left-browse").addEventListener("click", () => pickSyncDir("#sp-left-path"));
+  $("#sp-right-browse").addEventListener("click", () => pickSyncDir("#sp-right-path"));
+  $("#sc-confirm").addEventListener("click", confirmSyncCleanup);
+  $("#sc-cancel").addEventListener("click", closeSyncCleanup);
+  $("#sc-close").addEventListener("click", closeSyncCleanup);
+  $("#sc-all").addEventListener("click", () => {
+    const cbs = $$("#sc-list input[data-sc-idx]");
+    const anyUnchecked = cbs.some((c) => !c.checked);
+    cbs.forEach((c) => { c.checked = anyUnchecked; });
+  });
+}
+
 function main() {
   bindTabs();
   bindVars();
   bindButtons();
+  bindSync();
   bindRecentPaths();
   const fb = $("#failed-btn");
   if (fb) fb.addEventListener("click", openFailedPanel);

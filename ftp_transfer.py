@@ -129,7 +129,9 @@ class FtpTransfer(object):
                                      ftp_cfg['password'], ftp_cfg['port'],
                                      size=workers, log_callback=self._ui._threadsafe_log,
                                      timeout=self._core._task_ftp_timeout,
-                                     reconnect_attempts=self._core._task_reconnect_attempts)
+                                     reconnect_attempts=self._core._task_reconnect_attempts,
+                                     tls_mode=ftp_cfg.get('tls_mode', 'none'),
+                                     allow_selfsigned=ftp_cfg.get('allow_selfsigned', False))
             remote_dir = self._ftp_remote_dir_from_url(remote_url, ftp_cfg)
             self._ui._threadsafe_log(f"使用的远程目录: {remote_dir}")
 
@@ -145,7 +147,9 @@ class FtpTransfer(object):
                                       ftp_cfg['password'], ftp_cfg['port'],
                                       log_callback=self._ui._threadsafe_log,
                                       timeout=self._core._task_ftp_timeout,
-                                      reconnect_attempts=self._core._task_reconnect_attempts)
+                                      reconnect_attempts=self._core._task_reconnect_attempts,
+                                      tls_mode=ftp_cfg.get('tls_mode', 'none'),
+                                      allow_selfsigned=ftp_cfg.get('allow_selfsigned', False))
             # 总数此刻还不知道（要扫完才知道），所以先转跑马灯；
             # 扫描一结束由 _ftp_run_workers 里的生产者投 progress_range 切回精确。
             # 同时把 _total 清零：它是"上一条命令"的残留值，而 _post_progress 用它当
@@ -251,7 +255,9 @@ class FtpTransfer(object):
                                      ftp_cfg['password'], ftp_cfg['port'],
                                      size=workers, log_callback=self._ui._threadsafe_log,
                                      timeout=self._core._task_ftp_timeout,
-                                     reconnect_attempts=self._core._task_reconnect_attempts)
+                                     reconnect_attempts=self._core._task_reconnect_attempts,
+                                     tls_mode=ftp_cfg.get('tls_mode', 'none'),
+                                     allow_selfsigned=ftp_cfg.get('allow_selfsigned', False))
             remote_base = self._ftp_remote_base_from_url(remote_url)
             self._ui._threadsafe_log(f"确保远程目录存在: {remote_base}")
             conn = pool.acquire()

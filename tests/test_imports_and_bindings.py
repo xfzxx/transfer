@@ -17,7 +17,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MODULES = ["config", "state_db", "ftp_client", "ftp_transfer", "transfer_core",
            "host_probe", "ui_channel", "ui_dialogs", "sched_tab",
            "maintenance_worker", "file_transfer", "transfer_form",
-           "web_kit", "web_host", "web_app", "app_bootstrapper"]
+           "web_kit", "web_host", "web_app", "app_bootstrapper",
+           "sync_rules", "sync_core", "sync_tab"]
 
 
 @pytest.mark.parametrize("name", MODULES)
