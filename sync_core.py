@@ -15,11 +15,13 @@ r"""同步引擎（FreeFileSync 式）—— 不碰 Tk/Web，只做 IO + 编排�
 
 import contextlib
 import datetime
+import errno
 import hashlib
 import json
 import os
 import shutil
 import stat
+import tempfile
 import threading
 import time
 import uuid
@@ -28,6 +30,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import config
 import ftp_client
 import sync_rules as R
+
+try:
+    import paramiko
+except ImportError:                 # 不用 SFTP 的人不需要这个依赖
+    paramiko = None
 
 _MAX_HASH_READ = 1024 * 1024
 _SCAN_PROGRESS_EVERY = 200
@@ -78,7 +85,7 @@ class PlanItem(object):
     __slots__ = ("pair_id", "rel", "category", "action", "reason",
                  "l_size", "l_mtime", "l_precision",
                  "r_size", "r_mtime", "r_precision",
-                 "l_hash", "r_hash", "baseline_dirty", "status", "error")
+                 "l_hash", "r_hash", "baseline_dirty", "choice", "status", "error")
 
     def __init__(self, pair_id, rel, category, action, reason="",
                  l_size=None, l_mtime=None, l_precision=None,
@@ -98,6 +105,7 @@ class PlanItem(object):
         self.l_hash = l_hash
         self.r_hash = r_hash
         self.baseline_dirty = bool(baseline_dirty)
+        self.choice = None                # 双向冲突的人工选择（l2r / r2l / both / skip）
         self.status = "pending"          # pending / done / failed / skipped
         self.error = None
 
@@ -119,6 +127,12 @@ class PlanItem(object):
             "l_size": self.l_size, "l_mtime": self.l_mtime, "l_precision": self.l_precision,
             "r_size": self.r_size, "r_mtime": self.r_mtime, "r_precision": self.r_precision,
             "status": self.status, "error": self.error,
+            "choice": self.choice, "manual": self.action == R.ACT_MANUAL,
+            "l_exists": self.l_size is not None,
+            "r_exists": self.r_size is not None,
+            "can_resolve": (variant == "two-way"
+                            and self.category in (R.CAT_CONFLICT,
+                                                  R.CAT_TIME_UNKNOWN)),
         }
         return d
 
@@ -126,7 +140,7 @@ class PlanItem(object):
 class SyncPlan(object):
     __slots__ = ("job_token", "job", "items", "pair_infos", "dirs_to_create",
                  "baseline_gone", "counts", "action_counts", "created_at",
-                 "elapsed_s")
+                 "elapsed_s", "rev")
 
     def __init__(self, job_token, job, items, pair_infos, dirs_to_create,
                  baseline_gone, created_at, elapsed_s=0.0):
@@ -138,12 +152,36 @@ class SyncPlan(object):
         self.baseline_gone = baseline_gone
         self.created_at = created_at
         self.elapsed_s = elapsed_s
+        self.rev = 0
+        self.recount()
+
+    def recount(self):
         counts, actions = {}, {}
-        for it in items:
+        for it in self.items:
             counts[it.category] = counts.get(it.category, 0) + 1
             actions[it.action] = actions.get(it.action, 0) + 1
         self.counts = counts
         self.action_counts = actions
+
+    def set_choice(self, pair_id, rel, choice):
+        """给一条双向冲突项记下人工选择并换算成动作。返回被改的 PlanItem。"""
+        if choice not in R.TWO_WAY_CHOICES:
+            raise SyncError("未知的冲突处理方式：%r" % (choice,))
+        for it in self.items:
+            if it.pair_id != pair_id or it.rel != rel:
+                continue
+            if it.category not in (R.CAT_CONFLICT, R.CAT_TIME_UNKNOWN):
+                raise SyncError("只有冲突项可以人工选择处理方式")
+            if choice == R.CHOICE_BOTH and (it.l_size is None or it.r_size is None):
+                raise SyncError("只有两端都存在时才能「保留两份」")
+            it.choice = choice
+            it.action = R.action_for_choice(
+                choice, it.l_size is not None, it.r_size is not None,
+                bool(self.job.get("allow_delete")))
+            self.recount()
+            self.rev += 1
+            return it
+        raise SyncError("计划里找不到这一项：%s" % rel)
 
     def summary(self):
         return {
@@ -152,6 +190,7 @@ class SyncPlan(object):
             "pairs": list(self.pair_infos), "created_at": self.created_at,
             "elapsed_s": self.elapsed_s,
             "dirs_to_create": sum(len(v) for v in self.dirs_to_create.values()),
+            "rev": self.rev,
         }
 
     def page(self, offset=0, limit=200, category=None):
@@ -273,7 +312,7 @@ class LocalEndpoint(object):
             return None
         return Entry(rel, st.st_size, int(st.st_mtime), "s")
 
-    def scan(self, extensions=None, stop_event=None, progress=None):
+    def scan(self, flt=None, stop_event=None, progress=None):
         """递归扫描本地目录。不跟随符号链接/目录联接；保留名跳过。"""
         res = ScanResult()
         root = self.root
@@ -308,7 +347,7 @@ class LocalEndpoint(object):
                 except OSError as e:
                     res.errors.append((rel, str(e)))
                     continue
-                if not R.matches_filter(rel, extensions):
+                if not R.passes_filter(rel, st.st_size, int(st.st_mtime), flt):
                     continue
                 res.files[rel] = Entry(rel, st.st_size, int(st.st_mtime), "s")
                 count += 1
@@ -444,7 +483,7 @@ class FtpEndpoint(object):
         mtime = conn.mtime(abs_path)
         return Entry(rel, size, mtime, "s")
 
-    def scan(self, extensions=None, stop_event=None, progress=None):
+    def scan(self, flt=None, stop_event=None, progress=None):
         res = ScanResult()
         conn = self._get_conn()
         stack = [("", self.root)]
@@ -463,7 +502,7 @@ class FtpEndpoint(object):
                 if R.is_reserved_rel(rel):
                     res.reserved += 1
                     continue
-                if not R.matches_filter(rel, extensions):
+                if not R.passes_filter(rel, size, mnorm, flt):
                     continue
                 res.files[rel] = Entry(rel, size, mnorm, mprec or "s")
                 res.total_bytes += int(size)
@@ -527,12 +566,251 @@ class FtpEndpoint(object):
             raise SyncError("下载字节数不符：%s（期望 %s，实际 %s）" % (rel, expected_size, got))
 
 
+class SftpEndpoint(object):
+    """SFTP 端点（paramiko，密码认证；主机密钥首次自动信任 —— 内网自建服务器常见）。"""
+    kind = "sftp"
+
+    def __init__(self, ep, profiles=None, log=None, timeout=10):
+        self.profile_name = ep.get("profile") or ""
+        self.profile = _profile_map(profiles).get(self.profile_name) or {}
+        raw = (ep.get("path") or "").strip() or \
+            (self.profile.get("remote_dir") or "").strip()
+        if raw and not raw.startswith("/"):
+            raw = "/" + raw.replace("\\", "/")
+        self.root = (raw.rstrip("/") or "/") if raw else "/"
+        self._log = log or (lambda m: None)
+        self._timeout = timeout
+        self._client = None
+        self._sftp = None
+
+    def describe(self):
+        return "SFTP %s%s" % (self.profile.get("host", "?"), self.root)
+
+    def _get_conn(self):
+        if self._sftp is not None:
+            return self._sftp
+        if paramiko is None:
+            raise SyncError("使用 SFTP 需要安装 paramiko：pip install -r requirements.txt")
+        if not self.profile:
+            raise SyncError("SFTP 配置不存在：%r（请先在设置页新建/选择配置）" % self.profile_name)
+        host = self.profile.get("host") or ""
+        if not host:
+            raise SyncError("SFTP 配置 %r 缺少服务器地址" % self.profile_name)
+        try:
+            client = paramiko.SSHClient()
+            client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+            client.connect(
+                hostname=host,
+                port=int(self.profile.get("port") or 22),
+                username=self.profile.get("user") or "",
+                password=self.profile.get("password") or "",
+                timeout=self._timeout, banner_timeout=self._timeout,
+                auth_timeout=self._timeout,
+                allow_agent=False, look_for_keys=False)
+            sftp = client.open_sftp()
+        except Exception as e:              # noqa: BLE001
+            raise SyncError("连接 SFTP 失败（%s:%s）：%s" % (
+                host, self.profile.get("port") or 22, e)) from e
+        self._client = client
+        self._sftp = sftp
+        return sftp
+
+    def close(self):
+        sftp, self._sftp = self._sftp, None
+        client, self._client = self._client, None
+        if sftp is not None:
+            try:
+                sftp.close()
+            except Exception:
+                pass
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+    def validate(self):
+        sftp = self._get_conn()
+        try:
+            st = sftp.stat(self.root)
+        except Exception as e:              # noqa: BLE001
+            raise SyncError("无法进入远程目录 %s：%s" % (self.root, e)) from e
+        if st.st_mode is not None and not stat.S_ISDIR(st.st_mode):
+            raise SyncError("远程路径不是目录：%s" % self.root)
+
+    def _abs(self, rel):
+        rel = R.normalize_rel(rel)
+        if self.root == "/":
+            return "/" + rel if rel else "/"
+        return self.root + "/" + rel if rel else self.root
+
+    def child_path(self, rel):
+        return self._abs(rel)
+
+    def stat(self, rel):
+        sftp = self._get_conn()
+        try:
+            st = sftp.stat(self._abs(rel))
+        except FileNotFoundError:
+            return None
+        except IOError as e:
+            if getattr(e, "errno", None) == errno.ENOENT:
+                return None
+            raise SyncError("读取远端属性失败：%s（%s）" % (self._abs(rel), e)) from e
+        except Exception as e:              # noqa: BLE001
+            raise SyncError("读取远端属性失败：%s（%s）" % (self._abs(rel), e)) from e
+        if st.st_mode is not None and not stat.S_ISREG(st.st_mode):
+            return None
+        return Entry(rel, st.st_size, int(st.st_mtime) if st.st_mtime is not None else None, "s")
+
+    def scan(self, flt=None, stop_event=None, progress=None):
+        res = ScanResult()
+        sftp = self._get_conn()
+        stack = [("", self.root)]
+        count = 0
+        while stack:
+            if stop_event is not None and stop_event.is_set():
+                raise SyncCancelled("已停止")
+            rel_dir, abs_dir = stack.pop()
+            try:
+                attrs = sftp.listdir_attr(abs_dir)
+            except Exception as e:          # noqa: BLE001 —— 交给 build_plan 判扫描不完整
+                res.errors.append((rel_dir or ".", str(e)))
+                continue
+            for a in attrs:
+                name = a.filename
+                rel = name if not rel_dir else rel_dir + "/" + name
+                if R.is_reserved_rel(rel):
+                    res.reserved += 1
+                    continue
+                mode = a.st_mode or 0
+                if mode == 0:
+                    try:
+                        mode = sftp.stat(self._abs(rel)).st_mode or 0
+                    except Exception:
+                        mode = 0
+                if stat.S_ISDIR(mode):
+                    res.dirs.add(rel)
+                    stack.append((rel, self._abs(rel)))
+                elif stat.S_ISLNK(mode):
+                    res.links += 1
+                elif stat.S_ISREG(mode):
+                    if not R.passes_filter(rel, a.st_size, a.st_mtime, flt):
+                        continue
+                    res.files[rel] = Entry(rel, a.st_size, a.st_mtime, "s")
+                    res.total_bytes += int(a.st_size or 0)
+                    count += 1
+                    if progress is not None and count % _SCAN_PROGRESS_EVERY == 0:
+                        progress({"files": count, "bytes": res.total_bytes,
+                                  "dirs": len(res.dirs)})
+        if progress is not None:
+            progress({"files": count, "bytes": res.total_bytes, "dirs": len(res.dirs)})
+        return res
+
+    def hash_file(self, entry):
+        sftp = self._get_conn()
+        h = hashlib.sha256()
+        f = sftp.open(self._abs(entry.rel), "rb")
+        try:
+            while True:
+                chunk = f.read(_MAX_HASH_READ)
+                if not chunk:
+                    break
+                h.update(chunk)
+        finally:
+            try:
+                f.close()
+            except Exception:
+                pass
+        return h.hexdigest()
+
+    def _mkdirs(self, abs_dir):
+        sftp = self._get_conn()
+        if not abs_dir or abs_dir == "/":
+            return
+        parts = [p for p in abs_dir.strip("/").split("/") if p]
+        cur = ""
+        for p in parts:
+            cur = cur + "/" + p
+            try:
+                sftp.stat(cur)
+            except Exception:
+                try:
+                    sftp.mkdir(cur)
+                except Exception:
+                    # 可能是并发/别的进程刚建好；再 stat 一次确认
+                    try:
+                        sftp.stat(cur)
+                    except Exception as e:
+                        raise SyncError("创建远程目录失败：%s（%s）" % (cur, e)) from e
+
+    def ensure_dir(self, rel_dir):
+        if rel_dir:
+            self._mkdirs(self._abs(rel_dir))
+
+    def move_to_version(self, rel, stamp):
+        sftp = self._get_conn()
+        for n in range(0, 1000):
+            vrel = config.SYNC_VERSION_DIR + "/" + R.version_rel_path(stamp, rel, n)
+            vabs = self._abs(vrel)
+            try:
+                sftp.stat(vabs)
+                continue
+            except Exception:
+                pass
+            self._mkdirs(vabs.rpartition("/")[0])
+            sftp.rename(self._abs(rel), vabs)
+            return vrel
+        raise SyncError("版本目录里同名文件太多，无法版本化：%s" % rel)
+
+    def put_local(self, local_path, rel, expected_size):
+        sftp = self._get_conn()
+        abs_path = self._abs(rel)
+        self._mkdirs(abs_path.rpartition("/")[0])
+        tmp = abs_path + config.SYNC_PART_SUFFIX
+        sftp.put(local_path, tmp)
+        try:
+            st = sftp.stat(tmp)
+            if st.st_size != expected_size:
+                raise SyncError("上传后校验失败：%s（远端 %s，期望 %s）" % (
+                    rel, st.st_size, expected_size))
+            try:
+                sftp.stat(abs_path)
+                sftp.remove(abs_path)       # SFTP 的 rename 不一定允许覆盖
+            except Exception:
+                pass
+            sftp.rename(tmp, abs_path)
+        except Exception:
+            try:
+                sftp.remove(tmp)
+            except Exception:
+                pass
+            raise
+        new = self.stat(rel)
+        if new is None or new.size != expected_size:
+            raise SyncError("上传后校验失败：%s" % rel)
+        return new
+
+    def get_to_local(self, rel, local_path, expected_size):
+        sftp = self._get_conn()
+        sftp.get(self._abs(rel), local_path)
+        try:
+            got = os.path.getsize(local_path)
+        except OSError as e:
+            raise SyncError("下载后读不到文件：%s（%s）" % (rel, e)) from e
+        if got != expected_size:
+            raise SyncError("下载字节数不符：%s（期望 %s，实际 %s）" % (
+                rel, expected_size, got))
+
+
 def _make_endpoint(ep, profiles, log=None, timeout=10):
     kind = ep.get("kind")
     if kind == "local":
         return LocalEndpoint(ep)
     if kind == "ftp":
         return FtpEndpoint(ep, profiles, log=log, timeout=timeout)
+    if kind == "sftp":
+        return SftpEndpoint(ep, profiles, log=log, timeout=timeout)
     raise SyncError("不支持的端点类型：%r" % (kind,))
 
 
@@ -679,7 +957,7 @@ class SyncEngine(object):
                 baseline = self._db.load_sync_state(pair["id"]) if self._db else {}
             except Exception as e:
                 raise SyncError("读取同步基线失败：%s" % e) from e
-            exts = R.parse_extensions(job["file_filter"])
+            flt = R.build_filter(job)
 
             def _lprog(d, _idx=idx):
                 if progress is not None:
@@ -689,8 +967,8 @@ class SyncEngine(object):
                 if progress is not None:
                     progress({"phase": "scan", "pair": _idx, "side": "right", **d})
 
-            lres = left.scan(exts, stop_event, _lprog)
-            rres = right.scan(exts, stop_event, _rprog)
+            lres = left.scan(flt, stop_event, _lprog)
+            rres = right.scan(flt, stop_event, _rprog)
             if lres.errors or rres.errors:
                 msg = _format_scan_errors(lres.errors, "左端") + \
                     _format_scan_errors(rres.errors, "右端")
@@ -716,8 +994,8 @@ class SyncEngine(object):
 
     def _check_variant(self, job):
         variant = job.get("variant")
-        if variant not in R.PHASE1_VARIANTS:
-            raise SyncError("同步模式「%s」在二期才实现；一期只支持 备份/镜像/更新" % (
+        if variant not in R.SUPPORTED_VARIANTS:
+            raise SyncError("同步模式「%s」尚未实现；当前支持 备份/镜像/更新/双向" % (
                 config.SYNC_VARIANT_LABELS.get(variant, variant)))
 
     def _build_pair_items(self, job, pair, left, right, baseline, lres, rres,
@@ -788,7 +1066,8 @@ class SyncEngine(object):
                     except Exception as e:      # noqa: BLE001
                         cat = R.CAT_ERROR
                         reason = "计算哈希失败：%s" % e
-                action = R.action_for(variant, cat, allow_delete=allow_delete)
+                action = R.action_for(variant, cat, allow_delete=allow_delete,
+                                      custom_rules=job.get("custom_rules"))
                 dirty = _baseline_dirty(base_row, left_side, right_side, tol)
             item = PlanItem(
                 pair["id"], rel, cat, action, reason,
@@ -836,6 +1115,9 @@ class SyncEngine(object):
             (it.l_size or 0) for it in plan.items if it.action == R.ACT_COPY_L2R)
         result.bytes_total += sum(
             (it.r_size or 0) for it in plan.items if it.action == R.ACT_COPY_R2L)
+        result.bytes_total += sum(
+            (it.l_size or 0) + (it.r_size or 0)
+            for it in plan.items if it.action == R.ACT_KEEP_BOTH)
 
         with self._task_lock(job) as (task_id, fin):
             fin["total_seen"] = len(plan.items)
@@ -860,7 +1142,8 @@ class SyncEngine(object):
                 work = []
                 for it in plan.items:
                     if it.action in (R.ACT_COPY_L2R, R.ACT_COPY_R2L,
-                                     R.ACT_DELETE_L, R.ACT_DELETE_R):
+                                     R.ACT_DELETE_L, R.ACT_DELETE_R,
+                                     R.ACT_KEEP_BOTH):
                         work.append(it)
                         continue
                     it.status = "skipped"
@@ -870,8 +1153,12 @@ class SyncEngine(object):
 
                 # 先写入类（复制），后删除类 —— 少一个「删了还没补」的窗口
                 ordered = [it for it in work if it.action in (R.ACT_COPY_L2R, R.ACT_COPY_R2L)]
+                ordered += [it for it in work if it.action == R.ACT_KEEP_BOTH]
                 ordered += [it for it in work if it.action in (R.ACT_DELETE_L, R.ACT_DELETE_R)]
                 done_n = 0
+                manual_n = sum(1 for it in plan.items if it.action == R.ACT_MANUAL)
+                if manual_n:
+                    self._log("有 %d 条冲突还没有处理，本次会跳过它们" % manual_n)
 
                 def _report(it):
                     if progress is not None:
@@ -1064,10 +1351,14 @@ class SyncEngine(object):
             out["deleted"] = 1
             out["versioned"] = 1
             return out
+        if action == R.ACT_KEEP_BOTH:
+            return self._keep_both(job, item, left, right, stamp, stop_event)
         raise SyncError("一期不执行这个动作：%r" % (action,))
 
     @staticmethod
     def _apply_outcome(item, out, writer, result):
+        for row in (out.get("upserts") or ()):
+            writer.upsert(item.pair_id, row)
         if out.get("upsert"):
             writer.upsert(item.pair_id, out["upsert"])
         if out.get("delete"):
@@ -1091,9 +1382,9 @@ class SyncEngine(object):
         """把 src.rel 的内容复制到 dst.rel（原子），返回目标端的新 Entry。"""
         if src.kind == "local" and dst.kind == "local":
             return self._copy_local_to_local(job, src, dst, item, src_now, tol)
-        if src.kind == "local" and dst.kind == "ftp":
+        if src.kind == "local" and dst.kind in ("ftp", "sftp"):
             return self._copy_local_to_ftp(job, src, dst, item, src_now, tol)
-        if src.kind == "ftp" and dst.kind == "local":
+        if src.kind in ("ftp", "sftp") and dst.kind == "local":
             return self._copy_ftp_to_local(job, src, dst, item, src_now, tol)
         raise SyncError("不支持的复制方向：%s → %s" % (src.kind, dst.kind))
 
@@ -1158,6 +1449,93 @@ class SyncEngine(object):
         if new is None or new.size != src_now.size:
             raise SyncError("写入后校验失败：%s" % rel)
         return new
+
+    def _copy_within_endpoint(self, ep, src_rel, dst_rel, expected_size):
+        """同一端点内复制（为「保留两份」把右端原内容另存一份）。返回目标 Entry。"""
+        if ep.kind == "local":
+            src = ep.child_path(src_rel)
+            dst = ep.child_path(dst_rel)
+            parent = os.path.dirname(dst)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            tmp = os.path.join(parent or ".", config.SYNC_TMP_TAG +
+                               uuid.uuid4().hex + "." + os.path.basename(dst))
+            try:
+                shutil.copy2(src, tmp, follow_symlinks=False)
+                if os.path.getsize(tmp) != expected_size:
+                    raise SyncError("复制字节数不符：%s" % dst_rel)
+                os.replace(tmp, dst)
+                tmp = None
+            finally:
+                if tmp and os.path.exists(tmp):
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
+            new = ep.stat(dst_rel)
+            if new is None or new.size != expected_size:
+                raise SyncError("写入后校验失败：%s" % dst_rel)
+            return new
+        if ep.kind in ("ftp", "sftp"):
+            # 远端没有服务端 copy：下载到本机临时区再传回。
+            fd, tmp_path = tempfile.mkstemp(prefix="sync-copy-", suffix=".bin",
+                                            dir=config.DATA_DIR)
+            os.close(fd)
+            try:
+                ep.get_to_local(src_rel, tmp_path, expected_size)
+                return ep.put_local(tmp_path, dst_rel, expected_size)
+            finally:
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+        raise SyncError("不支持的端点类型：%s" % ep.kind)
+
+    def _keep_both(self, job, item, left, right, stamp, stop_event):
+        """双向冲突「保留两份」：
+
+        结果：两端都有 原名=左端内容，以及 `<原文件名>.conflict-<时间戳>`=右端内容；
+        右端原来的同名文件仍然先移到右端版本目录（与覆盖同一条纪律）。
+        """
+        tol = job["mtime_tolerance_s"]
+        if item.l_size is None or item.r_size is None:
+            raise SyncError("只有两端都存在时才能保留两份")
+        l_now = left.stat(item.rel)
+        r_now = right.stat(item.rel)
+        self._assert_planned(item, l_now, r_now, tol)
+        if l_now is None or r_now is None:
+            raise SyncError("两端不都存在，不能保留两份")
+        base_stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        c_rel = None
+        for n in range(0, 1000):
+            cand = R.conflict_copy_rel(item.rel, base_stamp, n)
+            if left.stat(cand) is None and right.stat(cand) is None:
+                c_rel = cand
+                break
+        if c_rel is None:
+            raise SyncError("冲突副本重名太多，无法保留两份：%s" % item.rel)
+        # 1) 右端原内容 → 右端副本
+        r_copy = self._copy_within_endpoint(right, item.rel, c_rel, r_now.size)
+        if stop_event is not None and stop_event.is_set():
+            raise SyncCancelled("已停止")
+        # 2) 右端原名版本化 → 左端原名复制过去
+        right.move_to_version(item.rel, stamp)
+        new_r = self._copy_payload(job, left, right, item, l_now, tol)
+        if stop_event is not None and stop_event.is_set():
+            raise SyncCancelled("已停止")
+        # 3) 右端副本 → 左端，让两端都保留两份
+        fake = PlanItem(item.pair_id, c_rel, R.CAT_LEFT_ONLY, R.ACT_COPY_L2R)
+        new_l_c = self._copy_payload(job, right, left, fake, r_copy, tol)
+        return {
+            "copied": 1, "deleted": 0, "versioned": 1,
+            "bytes": l_now.size + r_now.size, "upsert": None, "delete": None,
+            "upserts": [
+                _row_from_entries(item.rel, l_now, new_r, item.action,
+                                  item.l_hash, item.r_hash),
+                _row_from_entries(c_rel, new_l_c, r_copy, "conflict_copy",
+                                  None, None),
+            ],
+        }
 
     def _retry(self, fn, stop_event=None):
         attempts = 1 + self._retry_count

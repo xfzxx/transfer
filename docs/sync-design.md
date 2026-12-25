@@ -643,3 +643,42 @@ $py = "D:\AI\08-env\python312\python.exe"
   `sync_export_plan` 正常。脚本在 `D:\AI\99-temp\sync_web_smoke.py`（临时）。
 - 未跑真实 GUI 人工点击（Tk/Web 窗口）与真实 FTPS 服务器；FTPS 参数透传由单测断言，FTP 端到端用本机
   `pyftpdlib` 明文服务器验证。真实 FTPS 建议上线前补一次现场验证。
+
+---
+
+## 14. 二期实施记录（2026-12-25）
+
+### 14.1 已实现（按本次交付）
+
+| 项 | 实现 | 验证 |
+|---|---|---|
+| 双向同步 | `two-way` 变体放行；基线判「谁变了」；一端删除且另一端未改 → 传播删除（受 `allow_delete` 门控）；两端都改/删了又改 → 冲突必须人工选 | `tests/test_sync_local.py` 新增 9 例；Tk 冒烟（真实窗口装配）跑通冲突「保留两份」 |
+| 冲突人工选择 | `PlanItem.choice` / `SyncPlan.set_choice()`；左→右=让右端变成左端的样子、右→左=让左端变成右端的样子（所选端缺失时=把缺失传播到另一端，仍受 `allow_delete`）；「保留两份」=.conflict-时间戳 副本到两侧；未解决的冲突开始前确认提示、执行时跳过 | 本地 9 例 + SFTP keep-both 1 例；Web 快照带 `choice/manual/can_resolve` |
+| 保留两份 | 右端原名先版本化；右端原内容另存 `P.conflict-<时间戳>` 再同步到左端；本地、FTP、SFTP 端点均支持（远端副本经本机临时文件中转，下载/上传完即删临时文件） | `test_two_way_conflict_keep_both`、`test_sftp_two_way_keep_both` |
+| 自定义规则 | `custom_rules` 五桶（仅左/仅右/左新/右新/冲突），六动作（无/左→右/右→左/删左/删右/跳过）；`config._clean_sync_job` 补默认并清洗；删动作仍受 `allow_delete` 门控；Tk「自定义规则…」对话框，Web 模态框 | `test_custom_rules_execute`、`test_custom_rules_buckets_and_delete_gate`、`test_clean_sync_job_custom_rules` |
+| 过滤增强 | 新增 include/exclude 通配符（逗号/分号/换行分隔，按相对路径、不区分大小写）、大小上下限（KB）、年龄上下限（天）；年龄过滤遇 mtime 未知保守排除；Tk「高级过滤…」/Web 模态框；原扩展名过滤保留 | `test_advanced_filter_rules`、`test_plan_advanced_filters` |
+| SFTP 端点 | 新 `SftpEndpoint`（paramiko，密码认证，主机密钥首次自动信任）；上传 `.part` → 校验 → 改名；下载校验；严格目录列举；哈希；版本改名；双向保留两份；Tk/Web 端点类型加 `sftp` | `tests/test_sync_sftp.py` 7 例（用本地目录假装的 SFTP 客户端，**未连真实 SSH/SFTP 服务器**） |
+| UI | 模式下拉新增 双向/自定义；双向冲突行内选择（Tk 计划列表框双击冲突项出对话框；Web 表内 `<select>`）；`sync_conflict_choice` / `sync_custom_rules_save` 语义动作；`plan_rev` 让选择后刷新计划 | `check_bindings` ERROR 0/WARN 0、`node --check`、Tk 双向冒烟 |
+
+### 14.2 还没做的（明确记录，不假装已做）
+
+- **重命名检测**：未做。本地端没存 file id，`sync_state` 也没这两列；双向里改名目前仍是「删旧名 + 拷新名」，
+  会造成一次额外复制（备份/镜像同理）。设计上的思路（基线存 `st_dev:st_ino`、稳定 file id 的文件系统才启用、
+  FTP/SFTP 无 file id 自动退回 copy+delete）留待后续。
+- **真实 SFTP 服务器端到端**：未跑。`SftpEndpoint` 用 paramiko 的真实 API，但测试用假 SSHClient/SFTP；
+  paramiko 的 SFTP 个别服务器差异（rename 覆盖、listdir_attr 的 st_mode 是否给全）需要现场验证。
+  `SftpEndpoint.scan` 对 `st_mode==0` 有 stat 兜底。
+- **FTP/SFTP 并发**：`threads` 仍只对本地↔本地复制有效；FTP/SFTP 端点一次只用一个连接、按顺序传。
+- **真实 FTPS/SFTP 服务器上的保留两份**：逻辑与本地/FTP 同源，但未在真实服务器验过「远端副本经本机临时文件中转」。
+- **重命名检测 / 真实服务器验证** 之外，设计里的二期项（自定义/过滤/SFTP/双向）均已落码。
+
+### 14.3 本次验证结果（2026-12-25 实跑）
+
+- `python -m pytest -q` → **244 passed**（一期 222 + 二期新增 22）
+- `python -m ruff check .` → All checks passed
+- `python -m compileall -q .` → 通过
+- `python tools/check_bindings.py` → ERROR 0 / WARN 0
+- `node --check web/app.js` → 通过
+- Tk 真实窗口装配冒烟：双向首轮同步 → 两端都改 → 冲突 → `set_conflict_choice(...,"both")` → 执行 →
+  两侧都出现原名（左端内容）与 `.conflict-<时间戳>` 副本（右端内容），状态 done
+- `requirements.txt` 新增 `paramiko==5.1.0`（运行期，懒导入）；`requirements-dev.txt` 仍只有 `pyftpdlib` 等测试依赖

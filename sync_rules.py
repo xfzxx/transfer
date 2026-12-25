@@ -13,6 +13,8 @@ IO（扫描/哈希/传输/写基线）全部在 sync_core.py。
 """
 
 import os
+import fnmatch
+import time
 
 import config
 
@@ -88,8 +90,8 @@ CHOICE_ACTIONS = {
     CHOICE_SKIP: ACT_SKIP,
 }
 
-# 一期只实现这三种；two-way / custom 允许存进配置，但引擎会拒绝运行。
-PHASE1_VARIANTS = ("backup", "mirror", "update")
+# 已实现的模式。
+SUPPORTED_VARIANTS = ("backup", "mirror", "update", "two-way", "custom")
 
 # ---------------- 时间容差 ----------------
 
@@ -243,7 +245,7 @@ _COPY_L2R_CATS = (CAT_LEFT_ONLY, CAT_LEFT_AFTER_RIGHT_DELETE, CAT_LEFT_NEWER,
 _RIGHT_ONLY_CATS = (CAT_RIGHT_ONLY, CAT_RIGHT_AFTER_LEFT_DELETE)
 
 
-def action_for(variant, category, allow_delete=False):
+def action_for(variant, category, allow_delete=False, custom_rules=None):
     """模式 + 分类 + 删除门控 → 动作常量。纯函数，不判断"是否已实现"。"""
     if category == CAT_EQUAL:
         return ACT_NONE
@@ -287,9 +289,31 @@ def action_for(variant, category, allow_delete=False):
         return ACT_SKIP
 
     if variant == "custom":
-        return ACT_SKIP                     # 自定义规则：二期
+        bucket = _CUSTOM_BUCKET.get(category)
+        if bucket is None:
+            return ACT_SKIP
+        rules = custom_rules if isinstance(custom_rules, dict) \
+            else config.SYNC_DEFAULT_CUSTOM_RULES
+        act = rules.get(bucket, ACT_SKIP)
+        if act not in config.SYNC_CUSTOM_ACTIONS:
+            act = ACT_SKIP
+        if act in (ACT_DELETE_L, ACT_DELETE_R) and not allow_delete:
+            return ACT_SKIP
+        return act
 
     raise ValueError("未知同步模式：%r" % (variant,))
+
+
+_CUSTOM_BUCKET = {
+    CAT_LEFT_ONLY: "left_only",
+    CAT_LEFT_AFTER_RIGHT_DELETE: "left_only",
+    CAT_RIGHT_ONLY: "right_only",
+    CAT_RIGHT_AFTER_LEFT_DELETE: "right_only",
+    CAT_LEFT_NEWER: "left_newer",
+    CAT_RIGHT_NEWER: "right_newer",
+    CAT_CONFLICT: "conflict",
+    CAT_TIME_UNKNOWN: "conflict",
+}
 
 
 def describe_action(variant, category, action):
@@ -311,6 +335,28 @@ def describe_action(variant, category, action):
     if action == ACT_MANUAL:
         return "待人工处理"
     return ACTION_LABELS.get(action, action)
+
+
+def action_for_choice(choice, l_exists, r_exists, allow_delete=False):
+    """双向冲突的人工选择 → 动作（纯函数）。
+
+    左→右 / 右→左 的语义是"让另一端变成所选这一端的样子"：
+    所选端缺失时，就是把缺失传播到另一端（删除；受 allow_delete 门控）。
+    保留两份只对两端都存在的情况有效。
+    """
+    if choice == CHOICE_SKIP:
+        return ACT_SKIP
+    if choice == CHOICE_L2R:
+        if l_exists:
+            return ACT_COPY_L2R
+        return ACT_DELETE_R if allow_delete else ACT_SKIP
+    if choice == CHOICE_R2L:
+        if r_exists:
+            return ACT_COPY_R2L
+        return ACT_DELETE_L if allow_delete else ACT_SKIP
+    if choice == CHOICE_BOTH:
+        return ACT_KEEP_BOTH if (l_exists and r_exists) else ACT_SKIP
+    raise ValueError("未知冲突选择：%r" % (choice,))
 
 
 # ---------------- 路径 / 保留名 / 过滤 ----------------
@@ -374,13 +420,79 @@ def matches_filter(rel, extensions):
     return ext.lower() in extensions
 
 
-def conflict_copy_rel(rel, stamp):
+def parse_patterns(text):
+    """'*.tmp, *cache*; /sub/*' → 小写通配符列表（空格与换行也当分隔）。"""
+    if not text:
+        return []
+    out = []
+    for part in str(text).replace(";", ",").replace("\n", ",").split(","):
+        p = part.strip().lower().replace("\\", "/")
+        if p:
+            out.append(p)
+    return out
+
+
+def build_filter(job):
+    """从同步任务配置造出一次扫描用的过滤条件（now 在扫描开始时取一次）。"""
+    return {
+        "exts": parse_extensions(job.get("file_filter")),
+        "include": parse_patterns(job.get("include_patterns")),
+        "exclude": parse_patterns(job.get("exclude_patterns")),
+        "min_size": int(job.get("min_size_kb") or 0) * 1024,
+        "max_size": int(job.get("max_size_kb") or 0) * 1024,
+        "min_age": int(job.get("min_age_days") or 0) * 86400,
+        "max_age": int(job.get("max_age_days") or 0) * 86400,
+        "now": time.time(),
+    }
+
+
+def passes_filter(rel, size, mtime, flt):
+    """扫描时的统一过滤入口。
+
+    flt 可以是 None / 扩展名集合（老接口）/ build_filter() 的 dict。
+    顺序：扩展名 → include → exclude → 大小 → 时间年龄。年龄过滤遇到 mtime 缺失时
+    保守排除（不能判断年龄的文件不参与，避免误传/误删）。
+    """
+    if not flt:
+        return True
+    if not isinstance(flt, dict):
+        return matches_filter(rel, flt)
+    if not matches_filter(rel, flt.get("exts")):
+        return False
+    low = str(rel).lower()
+    inc = flt.get("include") or []
+    if inc and not any(fnmatch.fnmatchcase(low, p) for p in inc):
+        return False
+    exc = flt.get("exclude") or []
+    if exc and any(fnmatch.fnmatchcase(low, p) for p in exc):
+        return False
+    try:
+        size = int(size or 0)
+    except (TypeError, ValueError):
+        size = 0
+    if flt.get("min_size") and size < flt["min_size"]:
+        return False
+    if flt.get("max_size") and size > flt["max_size"]:
+        return False
+    if flt.get("min_age") or flt.get("max_age"):
+        if mtime is None:
+            return False
+        age = flt.get("now", time.time()) - mtime
+        if flt.get("min_age") and age < flt["min_age"]:
+            return False
+        if flt.get("max_age") and age > flt["max_age"]:
+            return False
+    return True
+
+
+def conflict_copy_rel(rel, stamp, n=0):
     """「保留两份」时右端内容另存的名字：`<stem>.conflict-<stamp><ext>`。"""
     rel = normalize_rel(rel)
     head, sep, base = rel.rpartition("/")
+    idx = ("-%d" % n) if n else ""
     if "." in base and not base.startswith("."):
         stem, _, ext = base.rpartition(".")
-        name = "%s.conflict-%s.%s" % (stem, stamp, ext)
+        name = "%s.conflict-%s%s.%s" % (stem, stamp, idx, ext)
     else:
-        name = "%s.conflict-%s" % (base, stamp)
+        name = "%s.conflict-%s%s" % (base, stamp, idx)
     return (head + sep if sep else "") + name

@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """同步引擎本地端到端判据：计划、备份/镜像/更新、版本目录、基线、清理、锁。"""
 import threading
+import time
 
 import pytest
 
@@ -46,9 +47,16 @@ class Env(object):
         res = self.engine.execute(job, plan, [], stop_event=stop_event)
         return plan, res
 
+    def execute(self, job, plan):
+        return self.engine.execute(job, plan, [])
+
     def versions(self):
         d = self.right / config.SYNC_VERSION_DIR
-        return list(d.rglob("*")) if d.exists() else []
+        return [p for p in d.rglob("*") if p.is_file()] if d.exists() else []
+
+    def left_versions(self):
+        d = self.left / config.SYNC_VERSION_DIR
+        return [p for p in d.rglob("*") if p.is_file()] if d.exists() else []
 
 
 # ===================== 计划 =====================
@@ -164,8 +172,6 @@ def test_plan_baseline_gone(tmp_path):
 
 def test_plan_validation(tmp_path):
     env = Env(tmp_path)
-    with pytest.raises(sync_core.SyncError):
-        env.plan(env.job(variant="two-way"))
     j = env.job()
     j["pairs"] = []
     with pytest.raises(sync_core.SyncError):
@@ -404,3 +410,244 @@ def test_local_copy_with_multiple_threads(tmp_path):
         "f%02d.dcm" % i for i in range(8)]
     assert (env.right / "sub" / "g.dcm").read_bytes() == b"data-sub"
     assert len(env.db.load_sync_state("p-1")) == 9
+
+
+# ===================== 双向（二期） =====================
+
+def test_two_way_first_sync_and_both_directions(tmp_path):
+    env = Env(tmp_path)
+    write(env.left / "a.dcm", b"L1", 1000)
+    write(env.right / "b.dcm", b"R1", 1000)
+    job = env.job(variant="two-way")
+    plan, res = env.run(job)
+    acts = {i.rel: i.action for i in plan.items}
+    assert acts == {"a.dcm": R.ACT_COPY_L2R, "b.dcm": R.ACT_COPY_R2L}
+    assert res.copied == 2 and res.failed == 0
+    assert (env.right / "a.dcm").read_bytes() == b"L1"
+    assert (env.left / "b.dcm").read_bytes() == b"R1"
+    plan, res = env.run(job)
+    assert plan.counts == {R.CAT_EQUAL: 2} and res.copied == 0
+
+    # 左端改 a → 传到右；右端改 b → 传到左
+    write(env.left / "a.dcm", b"L2", 2000)
+    write(env.right / "b.dcm", b"R2", 2000)
+    plan, res = env.run(job)
+    acts = {i.rel: i.action for i in plan.items}
+    assert acts["a.dcm"] == R.ACT_COPY_L2R and acts["b.dcm"] == R.ACT_COPY_R2L
+    assert (env.right / "a.dcm").read_bytes() == b"L2"
+    assert (env.left / "b.dcm").read_bytes() == b"R2"
+
+
+def test_two_way_delete_propagation_is_gated(tmp_path):
+    env = Env(tmp_path)
+    write(env.left / "a.dcm", b"A", 1000)
+    write(env.left / "b.dcm", b"B", 1000)
+    env.run(env.job(variant="two-way"))
+    (env.left / "a.dcm").unlink()
+    (env.right / "b.dcm").unlink()
+
+    job_off = env.job(variant="two-way", allow_delete=False)
+    plan, res = env.run(job_off)
+    acts = {i.rel: i.action for i in plan.items}
+    assert acts["a.dcm"] == R.ACT_SKIP and acts["b.dcm"] == R.ACT_SKIP
+    assert (env.right / "a.dcm").exists() and (env.left / "b.dcm").exists()
+
+    job_on = env.job(variant="two-way", allow_delete=True)
+    plan, res = env.run(job_on)
+    acts = {i.rel: i.action for i in plan.items}
+    assert acts["a.dcm"] == R.ACT_DELETE_R
+    assert acts["b.dcm"] == R.ACT_DELETE_L
+    assert res.deleted == 2
+    assert not (env.right / "a.dcm").exists()
+    assert not (env.left / "b.dcm").exists()
+    assert len([p for p in env.versions() if p.name == "a.dcm"]) == 1
+    assert len([p for p in env.left_versions() if p.name == "b.dcm"]) == 1
+    assert "a.dcm" not in env.db.load_sync_state("p-1")
+
+
+def test_two_way_both_changed_is_conflict_and_unresolved_is_skipped(tmp_path):
+    env = Env(tmp_path)
+    write(env.left / "a.dcm", b"base", 1000)
+    env.run(env.job(variant="two-way"))
+    write(env.left / "a.dcm", b"LEFT2", 2000)
+    write(env.right / "a.dcm", b"RIGHT2", 3000)
+    job = env.job(variant="two-way")
+    plan = env.plan(job)
+    it = plan.items[0]
+    assert it.category == R.CAT_CONFLICT and it.action == R.ACT_MANUAL
+    res = env.execute(job, plan)
+    assert res.copied == 0 and res.skipped == 1
+    assert (env.left / "a.dcm").read_bytes() == b"LEFT2"
+    assert (env.right / "a.dcm").read_bytes() == b"RIGHT2"
+
+
+def test_two_way_conflict_choose_left_wins(tmp_path):
+    env = Env(tmp_path)
+    write(env.left / "a.dcm", b"base", 1000)
+    env.run(env.job(variant="two-way"))
+    write(env.left / "a.dcm", b"LEFT2", 2000)
+    write(env.right / "a.dcm", b"RIGHT2", 3000)
+    job = env.job(variant="two-way")
+    plan = env.plan(job)
+    plan.set_choice("p-1", "a.dcm", R.CHOICE_L2R)
+    assert plan.items[0].action == R.ACT_COPY_L2R
+    res = env.execute(job, plan)
+    assert res.copied == 1 and (env.right / "a.dcm").read_bytes() == b"LEFT2"
+    assert any(p.read_bytes() == b"RIGHT2" for p in env.versions())
+
+
+def test_two_way_conflict_choose_right_wins(tmp_path):
+    env = Env(tmp_path)
+    write(env.left / "a.dcm", b"base", 1000)
+    env.run(env.job(variant="two-way"))
+    write(env.left / "a.dcm", b"LEFT2", 2000)
+    write(env.right / "a.dcm", b"RIGHT2", 3000)
+    job = env.job(variant="two-way")
+    plan = env.plan(job)
+    plan.set_choice("p-1", "a.dcm", R.CHOICE_R2L)
+    res = env.execute(job, plan)
+    assert res.copied == 1 and (env.left / "a.dcm").read_bytes() == b"RIGHT2"
+    assert any(p.read_bytes() == b"LEFT2" for p in env.left_versions())
+
+
+def test_two_way_conflict_keep_both(tmp_path):
+    env = Env(tmp_path)
+    write(env.left / "a.dcm", b"base", 1000)
+    env.run(env.job(variant="two-way"))
+    write(env.left / "a.dcm", b"LEFT2", 2000)
+    write(env.right / "a.dcm", b"RIGHT2", 3000)
+    job = env.job(variant="two-way")
+    plan = env.plan(job)
+    plan.set_choice("p-1", "a.dcm", R.CHOICE_BOTH)
+    assert plan.items[0].action == R.ACT_KEEP_BOTH
+    res = env.execute(job, plan)
+    assert res.failed == 0 and res.copied == 1
+    assert (env.left / "a.dcm").read_bytes() == b"LEFT2"
+    assert (env.right / "a.dcm").read_bytes() == b"LEFT2"
+    l_conf = list(env.left.glob("a.conflict-*.dcm"))
+    r_conf = list(env.right.glob("a.conflict-*.dcm"))
+    assert len(l_conf) == 1 and len(r_conf) == 1
+    assert l_conf[0].read_bytes() == b"RIGHT2"
+    assert r_conf[0].read_bytes() == b"RIGHT2"
+    assert any(p.read_bytes() == b"RIGHT2" for p in env.versions())
+    st = env.db.load_sync_state("p-1")
+    assert "a.dcm" in st and l_conf[0].name in st
+    # 下一次对比：两端相同、无动作
+    plan2 = env.plan(job)
+    assert plan2.counts == {R.CAT_EQUAL: 2}
+
+
+def test_two_way_conflict_skip_keeps_both(tmp_path):
+    env = Env(tmp_path)
+    write(env.left / "a.dcm", b"base", 1000)
+    env.run(env.job(variant="two-way"))
+    write(env.left / "a.dcm", b"LEFT2", 2000)
+    write(env.right / "a.dcm", b"RIGHT2", 3000)
+    job = env.job(variant="two-way")
+    plan = env.plan(job)
+    plan.set_choice("p-1", "a.dcm", R.CHOICE_SKIP)
+    assert plan.items[0].action == R.ACT_SKIP
+    res = env.execute(job, plan)
+    assert res.copied == 0 and res.deleted == 0
+    assert (env.left / "a.dcm").read_bytes() == b"LEFT2"
+    assert (env.right / "a.dcm").read_bytes() == b"RIGHT2"
+
+
+def test_two_way_deleted_vs_changed_conflict_choices(tmp_path):
+    env = Env(tmp_path)
+    write(env.left / "a.dcm", b"base", 1000)
+    env.run(env.job(variant="two-way"))
+    (env.right / "a.dcm").unlink()
+    write(env.left / "a.dcm", b"CHANGED", 2000)
+    job = env.job(variant="two-way", allow_delete=False)
+    plan = env.plan(job)
+    it = plan.items[0]
+    assert it.category == R.CAT_CONFLICT and it.action == R.ACT_MANUAL
+    # 右端→左端：右端缺失代表"删除"胜出；但 allow_delete=False → 只能跳过
+    plan.set_choice("p-1", "a.dcm", R.CHOICE_R2L)
+    assert plan.items[0].action == R.ACT_SKIP
+    # 左端→右端：把左端内容复制过去（恢复右端）
+    plan.set_choice("p-1", "a.dcm", R.CHOICE_L2R)
+    assert plan.items[0].action == R.ACT_COPY_L2R
+    res = env.execute(job, plan)
+    assert res.copied == 1 and (env.right / "a.dcm").read_bytes() == b"CHANGED"
+
+    # 再来一次：右端删掉、左端改；允许删除时选右端→左端 = 删左端（进版本目录）
+    (env.right / "a.dcm").unlink()
+    write(env.left / "a.dcm", b"CHANGED2", 3000)
+    job_on = env.job(variant="two-way", allow_delete=True)
+    plan = env.plan(job_on)
+    plan.set_choice("p-1", "a.dcm", R.CHOICE_R2L)
+    assert plan.items[0].action == R.ACT_DELETE_L
+    res = env.execute(job_on, plan)
+    assert res.deleted == 1 and not (env.left / "a.dcm").exists()
+    assert len([p for p in env.left_versions() if p.name == "a.dcm"]) >= 1
+
+
+def test_set_choice_validation(tmp_path):
+    env = Env(tmp_path)
+    write(env.left / "a.dcm", b"A", 1000)
+    write(env.right / "a.dcm", b"A", 1000)
+    job = env.job(variant="two-way")
+    plan = env.plan(job)
+    with pytest.raises(sync_core.SyncError):
+        plan.set_choice("p-1", "a.dcm", R.CHOICE_L2R)     # 相同项不是冲突
+    with pytest.raises(sync_core.SyncError):
+        plan.set_choice("p-1", "nope", R.CHOICE_L2R)
+    with pytest.raises(sync_core.SyncError):
+        plan.set_choice("p-1", "a.dcm", "bogus")
+
+
+# ===================== 自定义规则（二期） =====================
+
+def test_custom_rules_execute(tmp_path):
+    env = Env(tmp_path)
+    write(env.left / "a.dcm", b"L1", 1000)
+    write(env.left / "c.dcm", b"C1", 1000)
+    write(env.right / "c.dcm", b"C2xx", 2000)       # 右端较新 → 规则 none
+    write(env.right / "d.dcm", b"D1", 1000)         # 右端独有 → 规则 delete_r
+    rules = {"left_only": "copy_l2r", "right_only": "delete_r",
+             "left_newer": "copy_l2r", "right_newer": "none",
+             "conflict": "skip"}
+    job = env.job(variant="custom", allow_delete=True, custom_rules=rules)
+    plan, res = env.run(job)
+    acts = {i.rel: i.action for i in plan.items}
+    assert acts["a.dcm"] == R.ACT_COPY_L2R
+    assert acts["c.dcm"] == R.ACT_NONE
+    assert acts["d.dcm"] == R.ACT_DELETE_R
+    assert res.copied == 1 and res.deleted == 1
+    assert (env.right / "a.dcm").read_bytes() == b"L1"
+    assert (env.right / "c.dcm").read_bytes() == b"C2xx"
+    assert not (env.right / "d.dcm").exists()
+    assert len([p for p in env.versions() if p.name == "d.dcm"]) == 1
+
+    # 不允许删除时，规则里的删除动作被降级为跳过
+    write(env.right / "e.dcm", b"E1", 1000)
+    job2 = env.job(variant="custom", allow_delete=False, custom_rules=rules)
+    plan = env.plan(job2)
+    it = {i.rel: i for i in plan.items}["e.dcm"]
+    assert it.action == R.ACT_SKIP
+    assert (env.right / "e.dcm").exists()
+
+
+# ===================== 高级过滤（二期） =====================
+
+def test_plan_advanced_filters(tmp_path):
+    env = Env(tmp_path)
+    write(env.left / "keep.dcm", b"k" * 2048, 1000)
+    write(env.left / "cache" / "x.dcm", b"c" * 2048, 1000)
+    write(env.left / "big.dcm", b"b" * 4096, 1000)
+    write(env.left / "small.dcm", b"s" * 100, 1000)
+    job = env.job(file_filter=".dcm", exclude_patterns="cache/*",
+                  min_size_kb=1, max_size_kb=2)
+    plan = env.plan(job)
+    assert {i.rel for i in plan.items} == {"keep.dcm"}
+
+    # 年龄过滤：只留 5 天以前的
+    now = time.time()
+    write(env.left / "old.dcm", b"o" * 2048, now - 10 * 86400)
+    write(env.left / "new.dcm", b"n" * 2048, now - 3600)
+    job2 = env.job(file_filter=".dcm", include_patterns="old.dcm, new.dcm",
+                   min_age_days=5)
+    plan = env.plan(job2)
+    assert {i.rel for i in plan.items} == {"old.dcm"}

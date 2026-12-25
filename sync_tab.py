@@ -26,7 +26,7 @@ import state_db
 import sync_core
 import sync_rules as R
 
-_VARIANT_LABELS = [config.SYNC_VARIANT_LABELS[v] for v in R.PHASE1_VARIANTS]
+_VARIANT_LABELS = [config.SYNC_VARIANT_LABELS[v] for v in R.SUPPORTED_VARIANTS]
 _COMPARE_LABELS = [config.SYNC_COMPARE_LABELS[c] for c in config.SYNC_COMPARE_MODES]
 _LABEL_TO_VARIANT = {v: k for k, v in config.SYNC_VARIANT_LABELS.items()}
 _LABEL_TO_COMPARE = {v: k for k, v in config.SYNC_COMPARE_LABELS.items()}
@@ -57,6 +57,8 @@ class SyncTab(object):
         self._stop_event = None
         self._shown_plan = None
         self._shown_status = None
+        self._shown_plan_rev = -1
+        self._page_rows = []
         self._page_offset = 0
         self._page_size = 200
         self._page_category = ""
@@ -74,6 +76,14 @@ class SyncTab(object):
         self.sync_allow_delete = tk.BooleanVar(value=bool(job.get("allow_delete")))
         self.sync_empty_dirs = tk.BooleanVar(value=bool(job.get("sync_empty_dirs", True)))
         self.sync_file_filter = tk.StringVar(value=job.get("file_filter", ""))
+        self.sync_include_patterns = tk.StringVar(
+            value=job.get("include_patterns", ""))
+        self.sync_exclude_patterns = tk.StringVar(
+            value=job.get("exclude_patterns", ""))
+        self.sync_min_size_kb = tk.IntVar(value=int(job.get("min_size_kb", 0) or 0))
+        self.sync_max_size_kb = tk.IntVar(value=int(job.get("max_size_kb", 0) or 0))
+        self.sync_min_age_days = tk.IntVar(value=int(job.get("min_age_days", 0) or 0))
+        self.sync_max_age_days = tk.IntVar(value=int(job.get("max_age_days", 0) or 0))
         # 只在 Tk 用的展示辅助
         self._page_var = tk.StringVar(value="第 0/0 页（共 0 条）")
         self._summary_var = tk.StringVar(value="还没有对比结果")
@@ -115,6 +125,12 @@ class SyncTab(object):
         job["allow_delete"] = bool(self.sync_allow_delete.get())
         job["sync_empty_dirs"] = bool(self.sync_empty_dirs.get())
         job["file_filter"] = str(self.sync_file_filter.get() or "").strip()
+        job["include_patterns"] = str(self.sync_include_patterns.get() or "").strip()
+        job["exclude_patterns"] = str(self.sync_exclude_patterns.get() or "").strip()
+        job["min_size_kb"] = self._int_of(self.sync_min_size_kb, 0)
+        job["max_size_kb"] = self._int_of(self.sync_max_size_kb, 0)
+        job["min_age_days"] = self._int_of(self.sync_min_age_days, 0)
+        job["max_age_days"] = self._int_of(self.sync_max_age_days, 0)
         return config._clean_sync_job(job)
 
     def _preview_job(self):
@@ -201,6 +217,31 @@ class SyncTab(object):
             self._plan_valid = False
         self._log_line("已清空同步记录 %d 条；下次对比按首次处理" % n)
         self._message = "已清空同步记录，请重新对比。"
+
+    # ---------- 自定义同步规则 ----------
+
+    def custom_rules(self):
+        return dict(self._active_job().get("custom_rules")
+                    or config.SYNC_DEFAULT_CUSTOM_RULES)
+
+    def save_custom_rules(self, rules):
+        if not isinstance(rules, dict):
+            return False, "规则格式不对"
+        clean = {}
+        for k in config.SYNC_CUSTOM_CATEGORIES:
+            v = rules.get(k)
+            if v not in config.SYNC_CUSTOM_ACTIONS:
+                return False, "未知动作：%r（%s）" % (
+                    v, config.SYNC_CUSTOM_CATEGORY_LABELS.get(k, k))
+            clean[k] = v
+        job = self._active_job()
+        job["custom_rules"] = clean
+        if not config.save_sync_jobs(self._doc):
+            return False, "保存失败"
+        with self._lock:
+            self._plan_valid = False
+        self._log_line("已保存自定义规则")
+        return True, ""
 
     # ==================== 日志 ====================
 
@@ -447,6 +488,8 @@ class SyncTab(object):
             will.append("删除 %d" % (a.get(R.ACT_DELETE_R, 0) + a.get(R.ACT_DELETE_L, 0)))
         if a.get(R.ACT_SKIP):
             will.append("跳过 %d" % a[R.ACT_SKIP])
+        if a.get(R.ACT_MANUAL):
+            will.append("待人工处理 %d" % a[R.ACT_MANUAL])
         if plan.dirs_to_create and sum(len(v) for v in plan.dirs_to_create.values()):
             will.append("建空目录 %d" % sum(len(v) for v in plan.dirs_to_create.values()))
         txt = head + ("；将" + "，".join(will) if will else "；没有要执行的动作")
@@ -503,6 +546,7 @@ class SyncTab(object):
             "status": status, "message": message, "text": text,
             "stale": stale, "plan_valid": valid,
             "plan": plan.summary() if plan is not None else None,
+            "plan_rev": plan.rev if plan is not None else 0,
             "result": result.to_dict() if result is not None else None,
             "progress": progress,
             "pairs": self.pairs(),
@@ -513,6 +557,7 @@ class SyncTab(object):
                                "size": c["size"]} for c in cleanup[:500]],
             "cleanup_total": len(cleanup),
             "variant": _LABEL_TO_VARIANT.get(self.sync_variant.get(), "backup"),
+            "custom_rules": self.custom_rules(),
             "page": {"offset": self._page_offset, "limit": self._page_size,
                      "category": self._page_category},
             "log": self._public_log(120),
@@ -641,6 +686,14 @@ class SyncTab(object):
             r3, textvariable=self.sync_file_filter, width=30)
         self.sync_filter_entry.pack(side="left", padx=(4, 0), fill="x", expand=True)
         ttkbootstrap.Label(r3, text="如 .dcm,.txt").pack(side="left", padx=(6, 0))
+        self.sync_custom_rules_btn = ttkbootstrap.Button(
+            r3, text="自定义规则…", command=self._on_custom_rules,
+            bootstyle="secondary-outline")
+        self.sync_custom_rules_btn.pack(side="left", padx=(8, 0))
+        self.sync_filter_btn = ttkbootstrap.Button(
+            r3, text="高级过滤…", command=self._on_advanced_filter,
+            bootstyle="secondary-outline")
+        self.sync_filter_btn.pack(side="left", padx=(4, 0))
 
         # ---- ③ 操作 + 进度 + 状态 ----
         ag = ttkbootstrap.Frame(main)
@@ -708,6 +761,7 @@ class SyncTab(object):
                                                command=self.sync_plan_list.yview)
         self._plan_sb.grid(row=1, column=1, sticky="ns", padx=(0, 6), pady=4)
         self.sync_plan_list.configure(yscrollcommand=self._plan_sb.set)
+        self.sync_plan_list.bind("<Double-Button-1>", self._on_plan_double_click)
         self.sync_summary_label = ttkbootstrap.Label(
             sg, textvariable=self._summary_var, anchor="w")
         self.sync_summary_label.grid(row=2, column=0, columnspan=2, sticky="ew",
@@ -796,7 +850,8 @@ class SyncTab(object):
 
         def add_side(row, title, kind, path, prof):
             ttkbootstrap.Label(frm, text=title, width=6).grid(row=row, column=0, sticky="w", pady=3)
-            ttk.OptionMenu(frm, kind, kind.get(), "local", "ftp").grid(row=row, column=1, sticky="w")
+            ttk.OptionMenu(frm, kind, kind.get(), "local", "ftp", "sftp").grid(
+                row=row, column=1, sticky="w")
             ttkbootstrap.Entry(frm, textvariable=path, width=46).grid(
                 row=row, column=2, sticky="ew", padx=4)
             ttkbootstrap.Button(frm, text="浏览…", bootstyle="secondary-outline",
@@ -809,7 +864,7 @@ class SyncTab(object):
         add_side(1, "右端", rk, rp, rpr)
         frm.columnconfigure(2, weight=1)
         ttkbootstrap.Label(
-            frm, text="FTP 端点选一个「设置」页里的配置名；本地端该选项无效。",
+            frm, text="FTP / SFTP 端点选一个「设置」页里的配置名（SFTP 的端口按该配置的端口，通常 22）；本地端该选项无效。",
             justify="left").grid(row=2, column=0, columnspan=5, sticky="w", pady=(6, 0))
         btns = ttkbootstrap.Frame(frm)
         btns.grid(row=3, column=0, columnspan=5, sticky="e", pady=(10, 0))
@@ -818,9 +873,9 @@ class SyncTab(object):
             payload = {
                 "id": pair["id"] if pair else "",
                 "left": {"kind": lk.get(), "path": lp.get().strip(),
-                         "profile": lpr.get() if lk.get() == "ftp" else ""},
+                         "profile": lpr.get() if lk.get() != "local" else ""},
                 "right": {"kind": rk.get(), "path": rp.get().strip(),
-                          "profile": rpr.get() if rk.get() == "ftp" else ""},
+                          "profile": rpr.get() if rk.get() != "local" else ""},
             }
             ok, msg = self.save_pair(payload)
             if not ok:
@@ -836,7 +891,7 @@ class SyncTab(object):
 
     def _browse_into(self, kind, var):
         if kind.get() != "local":
-            messagebox.showinfo("浏览", "FTP 端请直接填远程路径（如 /backup/data）")
+            messagebox.showinfo("浏览", "FTP / SFTP 端请直接填远程路径（如 /backup/data）")
             return
         d = filedialog.askdirectory(initialdir=var.get() or None)
         if d:
@@ -858,6 +913,13 @@ class SyncTab(object):
             messagebox.showinfo("开始同步", "设置或目录对已变化，请重新对比")
             return
         a = plan.action_counts
+        nmanual = a.get(R.ACT_MANUAL, 0)
+        if nmanual:
+            if not messagebox.askyesno(
+                    "有冲突未处理",
+                    "还有 %d 条冲突没有选择处理方式。\n"
+                    "本次会跳过它们（两端都不动），其余按计划执行。\n\n继续吗？" % nmanual):
+                return
         ndel = a.get(R.ACT_DELETE_R, 0) + a.get(R.ACT_DELETE_L, 0)
         if ndel:
             msg = ("本次计划会删除 %d 项（左端 %d / 右端 %d）。\n"
@@ -933,6 +995,101 @@ class SyncTab(object):
             return
         self.reset_baseline()
 
+    def _on_custom_rules(self):
+        if self._is_busy():
+            return
+        rules = self.custom_rules()
+        label_to_code = {v: k for k, v in config.SYNC_CUSTOM_ACTION_LABELS.items()}
+        labels = [config.SYNC_CUSTOM_ACTION_LABELS[a] for a in config.SYNC_CUSTOM_ACTIONS]
+        top = tk.Toplevel(self.root)
+        top.title("自定义同步规则")
+        top.transient(self.root)
+        top.grab_set()
+        frm = ttkbootstrap.Frame(top, padding=12)
+        frm.pack(fill="both", expand=True)
+        ttkbootstrap.Label(
+            frm, justify="left",
+            text="选「自定义」模式时按这张表执行。删除类动作仍受「允许删除」开关约束，"
+                 "被删/被覆盖的文件进版本目录。").grid(row=0, column=0, columnspan=2,
+                                                        sticky="w", pady=(0, 8))
+        vars_ = {}
+        for i, key in enumerate(config.SYNC_CUSTOM_CATEGORIES, start=1):
+            ttkbootstrap.Label(frm, text=config.SYNC_CUSTOM_CATEGORY_LABELS[key],
+                               width=24, anchor="w").grid(row=i, column=0, sticky="w", pady=2)
+            var = tk.StringVar(value=config.SYNC_CUSTOM_ACTION_LABELS.get(
+                rules.get(key, "skip"), labels[-1]))
+            vars_[key] = var
+            ttk.OptionMenu(frm, var, var.get(), *labels).grid(row=i, column=1, sticky="w")
+        btns = ttkbootstrap.Frame(frm)
+        btns.grid(row=len(config.SYNC_CUSTOM_CATEGORIES) + 1, column=0, columnspan=2,
+                  sticky="e", pady=(10, 0))
+
+        def do_save():
+            chosen = {k: label_to_code.get(v.get(), "skip") for k, v in vars_.items()}
+            ok, msg = self.save_custom_rules(chosen)
+            if not ok:
+                messagebox.showerror("自定义规则", msg, parent=top)
+                return
+            top.destroy()
+
+        ttkbootstrap.Button(btns, text="保存", command=do_save,
+                            bootstyle="primary").pack(side="left", padx=(0, 4))
+        ttkbootstrap.Button(btns, text="取消", command=top.destroy,
+                            bootstyle="secondary-outline").pack(side="left")
+        top.wait_window(top)
+
+    def _on_advanced_filter(self):
+        if self._is_busy():
+            return
+        top = tk.Toplevel(self.root)
+        top.title("高级过滤")
+        top.transient(self.root)
+        top.grab_set()
+        frm = ttkbootstrap.Frame(top, padding=12)
+        frm.pack(fill="both", expand=True)
+        ttkbootstrap.Label(
+            frm, justify="left", wraplength=560,
+            text="通配符用逗号/分号分隔（如 *.tmp, cache/*），匹配相对路径、不区分大小写。\n"
+                 "大小单位 KB、年龄单位天；0 = 不限。年龄过滤遇到读不到修改时间的文件会跳过。\n"
+                 "扩展名过滤在上面那一行；这里的条件对两端同时生效。").grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        fields = [
+            ("包含通配符", self.sync_include_patterns, 44),
+            ("排除通配符", self.sync_exclude_patterns, 44),
+            ("最小大小(KB)", self.sync_min_size_kb, 8),
+            ("最大大小(KB)", self.sync_max_size_kb, 8),
+            ("最小年龄(天)", self.sync_min_age_days, 8),
+            ("最大年龄(天)", self.sync_max_age_days, 8),
+        ]
+        old_vals = [(var, var.get()) for _label, var, _w in fields]
+        for i, (label, var, width) in enumerate(fields, start=1):
+            ttkbootstrap.Label(frm, text=label, width=14, anchor="w").grid(
+                row=i, column=0, sticky="w", pady=2)
+            ttkbootstrap.Entry(frm, textvariable=var, width=width).grid(
+                row=i, column=1, sticky="w", pady=2)
+        btns = ttkbootstrap.Frame(frm)
+        btns.grid(row=len(fields) + 1, column=0, columnspan=2, sticky="e",
+                  pady=(10, 0))
+
+        def do_ok():
+            self._persist_options()
+            self._log_line("已保存高级过滤设置（下次对比生效）")
+            top.destroy()
+
+        def do_cancel():
+            for var, val in old_vals:
+                try:
+                    var.set(val)
+                except Exception:
+                    pass
+            top.destroy()
+
+        ttkbootstrap.Button(btns, text="确定", command=do_ok,
+                            bootstyle="primary").pack(side="left", padx=(0, 4))
+        ttkbootstrap.Button(btns, text="取消", command=do_cancel,
+                            bootstyle="secondary-outline").pack(side="left")
+        top.wait_window(top)
+
     def _on_export_plan(self):
         with self._lock:
             plan = self._plan
@@ -979,11 +1136,14 @@ class SyncTab(object):
         page = self.plan_page(self._page_offset, self._page_size,
                               self._page_category)
         rows = page.get("rows") or []
+        self._page_rows = rows
         self.sync_plan_list.delete(0, "end")
         for d in rows:
             line = "[%s] %s  →  %s" % (
                 d.get("category_label", ""), d.get("rel", ""),
                 d.get("action_label", ""))
+            if d.get("can_resolve") and d.get("action") == R.ACT_MANUAL:
+                line += "（双击选择处理方式）"
             if d.get("error"):
                 line += "  ✖ " + str(d.get("error"))[:120]
             self.sync_plan_list.insert("end", line)
@@ -993,6 +1153,80 @@ class SyncTab(object):
         self._page_var.set("第 %d/%d 页（共 %d 条）" % (cur, pages, total))
 
     # ---------- 轮询 ----------
+
+    # ---------- 双向冲突：人工选择 ----------
+
+    def set_conflict_choice(self, pair_id, rel, choice):
+        """给一条冲突项记下人工选择并刷新计划。返回 (ok, error)。"""
+        with self._lock:
+            plan = self._plan
+            valid = self._plan_valid
+        if plan is None or not valid:
+            return False, "请先对比"
+        if plan.job.get("variant") != "two-way":
+            return False, "只有双向同步需要人工处理冲突"
+        try:
+            if plan.job_token != sync_core.job_token(self._preview_job()):
+                return False, "设置或目录对已变化，请重新对比"
+            it = plan.set_choice(pair_id, rel, choice)
+        except sync_core.SyncError as e:
+            return False, str(e)
+        with self._lock:
+            self._message = self._plan_summary(plan)
+        self._log_line("冲突 [%s] 选择：%s" % (
+            it.rel, R.CHOICE_LABELS.get(choice, choice)))
+        self._refresh_plan_view()
+        return True, ""
+
+    def _on_plan_double_click(self, event):
+        try:
+            idx = int(self.sync_plan_list.nearest(event.y))
+        except Exception:
+            return
+        if idx < 0 or idx >= len(self._page_rows):
+            return
+        row = self._page_rows[idx]
+        if not row.get("can_resolve"):
+            return
+        self._conflict_dialog(row)
+
+    def _conflict_dialog(self, row):
+        top = tk.Toplevel(self.root)
+        top.title("解决冲突")
+        top.transient(self.root)
+        top.grab_set()
+        frm = ttkbootstrap.Frame(top, padding=12)
+        frm.pack(fill="both", expand=True)
+        ttkbootstrap.Label(
+            frm, justify="left", wraplength=560,
+            text="给这条冲突选处理方式：\n\n%s\n\n"
+                 "左→右：把右端变成左端的样子（右端旧版进右端版本目录）\n"
+                 "右→左：把左端变成右端的样子（左端旧版进左端版本目录）\n"
+                 "保留两份：左端内容保留原名，右端内容另存为 "
+                 "*.conflict-时间戳 的副本并同步到两侧\n"
+                 "跳过：这次不动，下次对比仍是冲突" % row.get("rel", "")
+        ).pack(anchor="w")
+        btns = ttkbootstrap.Frame(frm)
+        btns.pack(anchor="e", pady=(10, 0))
+
+        def pick(choice):
+            ok, msg = self.set_conflict_choice(row["pair_id"], row["rel"], choice)
+            if not ok:
+                messagebox.showerror("解决冲突", msg, parent=top)
+                return
+            top.destroy()
+
+        choices = [R.CHOICE_L2R, R.CHOICE_R2L, R.CHOICE_BOTH, R.CHOICE_SKIP]
+        for c in choices:
+            if c == R.CHOICE_BOTH and not (row.get("l_exists") and row.get("r_exists")):
+                continue
+            ttkbootstrap.Button(btns, text=R.CHOICE_LABELS[c],
+                                command=lambda _c=c: pick(_c),
+                                bootstyle="primary" if c == R.CHOICE_L2R
+                                else "secondary-outline").pack(side="left", padx=(0, 4))
+        ttkbootstrap.Button(btns, text="取消", command=top.destroy,
+                            bootstyle="secondary-outline").pack(side="left")
+        top.wait_window(top)
 
     def _apply_log(self):
         if not self._built:
@@ -1022,10 +1256,13 @@ class SyncTab(object):
             # 计划表：计划换了或一次运行结束 → 重画
             with self._lock:
                 plan = self._plan
-            if plan is not self._shown_plan or (
-                    status != self._shown_status
-                    and status not in ("comparing", "running", "stopping")):
+            rev = getattr(plan, "rev", 0)
+            if (plan is not self._shown_plan
+                    or rev != self._shown_plan_rev
+                    or (status != self._shown_status
+                        and status not in ("comparing", "running", "stopping"))):
                 self._shown_plan = plan
+                self._shown_plan_rev = rev
                 self._refresh_plan_view()
             self._shown_status = status
             # 按钮状态
@@ -1034,6 +1271,8 @@ class SyncTab(object):
             self._set_enabled(self.sync_stop_btn, st.get("can_stop"))
             self._set_enabled(self.sync_cleanup_btn, st.get("can_cleanup"))
             self._set_enabled(self.sync_reset_btn, st.get("can_edit"))
+            self._set_enabled(self.sync_custom_rules_btn, st.get("can_edit"))
+            self._set_enabled(self.sync_filter_btn, st.get("can_edit"))
             for b in (self.sync_add_pair_btn, self.sync_edit_pair_btn,
                       self.sync_remove_pair_btn):
                 self._set_enabled(b, st.get("can_edit"))

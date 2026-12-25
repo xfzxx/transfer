@@ -170,10 +170,33 @@ def test_actions_two_way():
 
 
 def test_actions_custom_and_unknown():
-    assert R.action_for("custom", R.CAT_LEFT_ONLY) == R.ACT_SKIP
+    assert R.action_for("custom", R.CAT_LEFT_ONLY) == R.ACT_COPY_L2R
+    assert R.action_for("custom", R.CAT_RIGHT_ONLY) == R.ACT_NONE
     with pytest.raises(ValueError):
         R.action_for("nope", R.CAT_LEFT_ONLY)
-    assert R.PHASE1_VARIANTS == ("backup", "mirror", "update")
+    assert R.SUPPORTED_VARIANTS == ("backup", "mirror", "update", "two-way", "custom")
+
+
+def test_custom_rules_buckets_and_delete_gate():
+    rules = {"left_only": "copy_r2l", "right_only": "delete_r",
+             "left_newer": "none", "right_newer": "copy_l2r",
+             "conflict": "skip"}
+    # 「曾删除」两种并回左/右独有桶
+    assert R.action_for("custom", R.CAT_LEFT_ONLY, custom_rules=rules) == R.ACT_COPY_R2L
+    assert R.action_for("custom", R.CAT_LEFT_AFTER_RIGHT_DELETE,
+                        custom_rules=rules) == R.ACT_COPY_R2L
+    assert R.action_for("custom", R.CAT_RIGHT_ONLY, custom_rules=rules) == R.ACT_SKIP
+    assert R.action_for("custom", R.CAT_RIGHT_ONLY, allow_delete=True,
+                        custom_rules=rules) == R.ACT_DELETE_R
+    assert R.action_for("custom", R.CAT_RIGHT_AFTER_LEFT_DELETE, allow_delete=True,
+                        custom_rules=rules) == R.ACT_DELETE_R
+    assert R.action_for("custom", R.CAT_LEFT_NEWER, custom_rules=rules) == R.ACT_NONE
+    assert R.action_for("custom", R.CAT_RIGHT_NEWER, custom_rules=rules) == R.ACT_COPY_L2R
+    assert R.action_for("custom", R.CAT_TIME_UNKNOWN,
+                        custom_rules={"conflict": "copy_l2r"}) == R.ACT_COPY_L2R
+    # 规则里给了不认识的动作用 → 保守跳过
+    assert R.action_for("custom", R.CAT_LEFT_ONLY,
+                        custom_rules={"left_only": "bogus"}) == R.ACT_SKIP
 
 
 def test_describe_action():
@@ -221,3 +244,33 @@ def test_conflict_copy_rel():
         == "a/b.conflict-20261225-104500.dcm"
     assert R.conflict_copy_rel("README", "stamp") == "README.conflict-stamp"
     assert R.conflict_copy_rel(".gitignore", "stamp") == ".gitignore.conflict-stamp"
+
+
+def test_advanced_filter_rules():
+    job = {"file_filter": ".dcm", "include_patterns": "*.dcm, sub/*",
+           "exclude_patterns": "*cache*", "min_size_kb": 1, "max_size_kb": 10,
+           "min_age_days": 1, "max_age_days": 10}
+    flt = R.build_filter(job)
+    now = 1_000_000_000
+    flt["now"] = now
+    five_days_ago = now - 5 * 86400
+    assert R.passes_filter("sub/a.dcm", 2048, five_days_ago, flt) is True
+    assert R.passes_filter("a.dcm", 2048, five_days_ago, flt) is True
+    assert R.passes_filter("a.txt", 2048, five_days_ago, flt) is False
+    assert R.passes_filter("cache/a.dcm", 2048, five_days_ago, flt) is False
+    assert R.passes_filter("a.dcm", 100, five_days_ago, flt) is False
+    assert R.passes_filter("a.dcm", 20000, five_days_ago, flt) is False
+    assert R.passes_filter("a.dcm", 2048, now - 3600, flt) is False       # 太新
+    assert R.passes_filter("a.dcm", 2048, now - 20 * 86400, flt) is False  # 太旧
+    assert R.passes_filter("a.dcm", 2048, None, flt) is False             # 时间缺失 → 排除
+    # 无过滤条件 → 全放
+    assert R.passes_filter("any.bin", 1, None, R.build_filter({})) is True
+    # 老接口（扩展名集合）仍可用
+    assert R.passes_filter("a.dcm", 1, None, frozenset({".dcm"})) is True
+    assert R.passes_filter("a.txt", 1, None, frozenset({".dcm"})) is False
+
+
+def test_parse_patterns():
+    assert R.parse_patterns("*.tmp, Cache\\*; sub/*\n*.bak") == [
+        "*.tmp", "cache/*", "sub/*", "*.bak"]
+    assert R.parse_patterns("") == []

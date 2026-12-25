@@ -72,6 +72,19 @@ def test_clean_sync_job_dedupes_pairs():
     assert len(j["pairs"]) == 1 and j["pairs"][0]["id"] == "p-1"
 
 
+def test_clean_sync_job_custom_rules():
+    j = config._clean_sync_job({})
+    assert j["custom_rules"] == config.SYNC_DEFAULT_CUSTOM_RULES
+    j = config._clean_sync_job({"custom_rules": {
+        "left_only": "copy_r2l", "right_only": "delete_r",
+        "left_newer": "bogus", "conflict": 3, "unknown": "copy_l2r"}})
+    assert j["custom_rules"]["left_only"] == "copy_r2l"
+    assert j["custom_rules"]["right_only"] == "delete_r"
+    assert j["custom_rules"]["left_newer"] == "copy_l2r"     # 非法 → 默认
+    assert j["custom_rules"]["conflict"] == "skip"
+    assert "unknown" not in j["custom_rules"]
+
+
 # ---------------- 读写 ----------------
 
 def test_load_missing_returns_default(tmp_path, monkeypatch):

@@ -1987,7 +1987,34 @@ SYNC_VARIANT_LABELS = {
 }
 SYNC_COMPARE_MODES = ("time_size", "content", "size")
 SYNC_COMPARE_LABELS = {"time_size": "时间+大小", "content": "内容", "size": "仅大小"}
-SYNC_ENDPOINT_KINDS = ("local", "ftp")
+SYNC_ENDPOINT_KINDS = ("local", "ftp", "sftp")
+
+# 自定义同步规则：每个"分类桶"选一个动作。分类桶把「曾删除」的两种并回左/右独有。
+SYNC_CUSTOM_CATEGORIES = ("left_only", "right_only", "left_newer",
+                          "right_newer", "conflict")
+SYNC_CUSTOM_CATEGORY_LABELS = {
+    "left_only": "仅左端（含右端曾删除）",
+    "right_only": "仅右端（含左端曾删除）",
+    "left_newer": "左端较新",
+    "right_newer": "右端较新",
+    "conflict": "冲突 / 时间不可用",
+}
+SYNC_CUSTOM_ACTION_LABELS = {
+    "none": "无动作",
+    "copy_l2r": "复制 左→右",
+    "copy_r2l": "复制 右→左",
+    "delete_l": "删除左端（进版本目录）",
+    "delete_r": "删除右端（进版本目录）",
+    "skip": "跳过",
+}
+SYNC_CUSTOM_ACTIONS = tuple(SYNC_CUSTOM_ACTION_LABELS)
+SYNC_DEFAULT_CUSTOM_RULES = {
+    "left_only": "copy_l2r",
+    "right_only": "none",
+    "left_newer": "copy_l2r",
+    "right_newer": "skip",
+    "conflict": "skip",
+}
 
 SYNC_DEFAULT_VARIANT = "backup"
 SYNC_DEFAULT_COMPARE = "time_size"
@@ -2046,8 +2073,8 @@ def _clean_sync_pair(d):
         return None
     if not left["path"] or not right["path"]:
         return None
-    if left["kind"] == "ftp" and right["kind"] == "ftp":
-        return None             # 一期不支持 FTP↔FTP（至少一端本地）
+    if left["kind"] != "local" and right["kind"] != "local":
+        return None             # 两端都是远端（FTP/SFTP）不支持：至少一端本地
     if left == right:
         return None
     if (left["kind"] == "local" and right["kind"] == "local"
@@ -2097,6 +2124,19 @@ def _clean_sync_job(d):
     f = d.get("file_filter")
     if not isinstance(f, str):
         f = ""
+    inc = d.get("include_patterns")
+    if not isinstance(inc, str):
+        inc = ""
+    exc = d.get("exclude_patterns")
+    if not isinstance(exc, str):
+        exc = ""
+    raw_rules = d.get("custom_rules")
+    if not isinstance(raw_rules, dict):
+        raw_rules = {}
+    custom_rules = {}
+    for k in SYNC_CUSTOM_CATEGORIES:
+        v = raw_rules.get(k)
+        custom_rules[k] = v if v in SYNC_CUSTOM_ACTIONS else SYNC_DEFAULT_CUSTOM_RULES[k]
     return {
         "id": jid.strip(),
         "name": name,
@@ -2112,6 +2152,13 @@ def _clean_sync_job(d):
                              SYNC_THREADS_RANGE[0], SYNC_THREADS_RANGE[1],
                              SYNC_DEFAULT_THREADS),
         "file_filter": f.strip(),
+        "include_patterns": inc.strip(),
+        "exclude_patterns": exc.strip(),
+        "min_size_kb": _sync_int(d.get("min_size_kb"), 0, 1000000000, 0),
+        "max_size_kb": _sync_int(d.get("max_size_kb"), 0, 1000000000, 0),
+        "min_age_days": _sync_int(d.get("min_age_days"), 0, 36500, 0),
+        "max_age_days": _sync_int(d.get("max_age_days"), 0, 36500, 0),
+        "custom_rules": custom_rules,
         "pairs": pairs,
     }
 

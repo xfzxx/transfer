@@ -1515,7 +1515,7 @@ const SYNC_CAT_LABELS = {
 
 const syncPlan = {
   key: "", status: "", offset: 0, limit: 200, category: "", total: 0,
-  rows: [], loading: false, reqSeq: 0,
+  rows: [], loading: false, reqSeq: 0, rev: 0,
 };
 let syncPairEditId = "";
 
@@ -1580,7 +1580,6 @@ function renderSyncPlan() {
       [d.rel || "", "rel"],
       [left, "sz"],
       [right, "sz"],
-      [d.action_label || d.action || "", ""],
     ];
     cells.forEach(([text, cls]) => {
       const td = document.createElement("td");
@@ -1588,6 +1587,42 @@ function renderSyncPlan() {
       if (cls) td.className = cls;
       tr.appendChild(td);
     });
+    if (d.can_resolve) {
+      /* 双向冲突：在行内直接选处理方式 */
+      const td = document.createElement("td");
+      const sel = document.createElement("select");
+      sel.className = "input sync-choice";
+      const opts = [["", "选择处理…"], ["l2r", "左→右"], ["r2l", "右→左"]];
+      if (d.l_exists && d.r_exists) opts.push(["both", "保留两份"]);
+      opts.push(["skip", "跳过"]);
+      opts.forEach(([v, t]) => {
+        const o = document.createElement("option");
+        o.value = v;
+        o.textContent = t;
+        sel.appendChild(o);
+      });
+      sel.value = d.choice || "";
+      sel.disabled = !!(state && state.sync && state.sync.can_edit === false);
+      sel.addEventListener("change", async () => {
+        const val = sel.value;
+        if (!val) return;
+        const res = await semantic("sync_conflict_choice", {
+          pair_id: d.pair_id, rel: d.rel, choice: val,
+        }, true);
+        if (!res || res.ok !== true) {
+          toast((res && res.error) || "选择失败");
+          sel.value = d.choice || "";
+          return;
+        }
+        loadSyncPlan();
+      });
+      td.appendChild(sel);
+      tr.appendChild(td);
+    } else {
+      const td = document.createElement("td");
+      td.textContent = d.action_label || d.action || "";
+      tr.appendChild(td);
+    }
     const note = d.error || d.reason;
     if (note) tr.title = String(note);
     body.appendChild(tr);
@@ -1630,6 +1665,8 @@ function renderSync() {
   setDis('[data-click="sync_remove_pair_btn"]', !s.can_edit);
   setDis("#sync_add_pair_btn", !s.can_edit);
   setDis("#sync_edit_pair_btn", !s.can_edit);
+  setDis("#sync_custom_rules_btn", !s.can_edit);
+  setDis("#sync_filter_btn", !s.can_edit);
 
   /* 目录对列表（字符串来自后端 Listbox 模型；选中态也由后端 select_list 维护） */
   const m = wmodel("sync_pairs_list");
@@ -1690,6 +1727,7 @@ function renderSync() {
     syncPlan.rows = [];
     syncPlan.total = 0;
     syncPlan.status = s.status || "";
+    syncPlan.rev = Number(s.plan_rev || 0);
     renderSyncPlan();
     if (key) loadSyncPlan();
   } else if ((s.status || "") !== syncPlan.status) {
@@ -1697,6 +1735,9 @@ function renderSync() {
     if (key && !["comparing", "running", "stopping"].includes(syncPlan.status)) {
       loadSyncPlan();
     }
+  } else if (Number(s.plan_rev || 0) !== syncPlan.rev) {
+    syncPlan.rev = Number(s.plan_rev || 0);
+    if (key) loadSyncPlan();
   }
 }
 
@@ -1750,12 +1791,12 @@ async function saveSyncPairForm() {
     left: {
       kind: $("#sp-left-kind").value,
       path: $("#sp-left-path").value.trim(),
-      profile: $("#sp-left-kind").value === "ftp" ? $("#sp-left-profile").value : "",
+      profile: $("#sp-left-kind").value !== "local" ? $("#sp-left-profile").value : "",
     },
     right: {
       kind: $("#sp-right-kind").value,
       path: $("#sp-right-path").value.trim(),
-      profile: $("#sp-right-kind").value === "ftp" ? $("#sp-right-profile").value : "",
+      profile: $("#sp-right-kind").value !== "local" ? $("#sp-right-profile").value : "",
     },
   };
   const res = await semantic("sync_pair_save", payload, true);
@@ -1772,7 +1813,7 @@ async function pickSyncDir(inputId) {
   const kind = inputId === "#sp-left-path"
     ? $("#sp-left-kind").value : $("#sp-right-kind").value;
   if (kind !== "local") {
-    toast("FTP 端请直接填远程路径（如 /backup/data）");
+    toast("FTP / SFTP 端请直接填远程路径（如 /backup/data）");
     return;
   }
   try {
@@ -1805,6 +1846,70 @@ async function exportSyncPlan() {
 }
 
 let syncCleanupItems = [];
+
+const SYNC_CUSTOM_CATEGORIES = ["left_only", "right_only", "left_newer", "right_newer", "conflict"];
+const SYNC_CUSTOM_CATEGORY_LABELS = {
+  left_only: "仅左端（含右端曾删除）",
+  right_only: "仅右端（含左端曾删除）",
+  left_newer: "左端较新",
+  right_newer: "右端较新",
+  conflict: "冲突 / 时间不可用",
+};
+const SYNC_CUSTOM_ACTION_LABELS = {
+  none: "无动作",
+  copy_l2r: "复制 左→右",
+  copy_r2l: "复制 右→左",
+  delete_l: "删除左端（进版本目录）",
+  delete_r: "删除右端（进版本目录）",
+  skip: "跳过",
+};
+
+function openSyncRulesForm() {
+  const s = (state && state.sync) || {};
+  if (s.can_edit === false) return;
+  const rules = s.custom_rules || {};
+  const box = $("#sr-list");
+  box.innerHTML = "";
+  SYNC_CUSTOM_CATEGORIES.forEach((key) => {
+    const row = document.createElement("div");
+    row.className = "row";
+    const lbl = document.createElement("span");
+    lbl.className = "lbl";
+    lbl.style.minWidth = "220px";
+    lbl.textContent = SYNC_CUSTOM_CATEGORY_LABELS[key] || key;
+    const sel = document.createElement("select");
+    sel.className = "input grow";
+    sel.dataset.srKey = key;
+    Object.entries(SYNC_CUSTOM_ACTION_LABELS).forEach(([code, text]) => {
+      const o = document.createElement("option");
+      o.value = code; o.textContent = text;
+      sel.appendChild(o);
+    });
+    sel.value = rules[key] || "skip";
+    row.appendChild(lbl);
+    row.appendChild(sel);
+    box.appendChild(row);
+  });
+  $("#sync-rules-form").hidden = false;
+}
+
+function closeSyncRulesForm() {
+  $("#sync-rules-form").hidden = true;
+}
+
+async function saveSyncRulesForm() {
+  const rules = {};
+  $$("#sr-list select[data-sr-key]").forEach((sel) => {
+    rules[sel.dataset.srKey] = sel.value;
+  });
+  const res = await semantic("sync_custom_rules_save", { rules }, true);
+  if (!res || res.ok !== true) {
+    toast((res && res.error) || "保存失败");
+    return;
+  }
+  closeSyncRulesForm();
+  toast("自定义规则已保存");
+}
 
 function openSyncCleanupForm() {
   const s = (state && state.sync) || {};
@@ -1889,6 +1994,12 @@ function bindSync() {
   });
   $("#sync_export_plan_btn").addEventListener("click", exportSyncPlan);
   $("#sync_cleanup_btn").addEventListener("click", openSyncCleanupForm);
+  $("#sync_custom_rules_btn").addEventListener("click", openSyncRulesForm);
+  $("#sync_filter_btn").addEventListener("click", () => {
+    const s = (state && state.sync) || {};
+    if (s.can_edit === false) return;
+    $("#sync-filter-form").hidden = false;
+  });
   $("#sync-cat-filter").addEventListener("change", () => {
     syncPlan.category = $("#sync-cat-filter").value || "";
     syncPlan.offset = 0;
@@ -1907,6 +2018,11 @@ function bindSync() {
     const anyUnchecked = cbs.some((c) => !c.checked);
     cbs.forEach((c) => { c.checked = anyUnchecked; });
   });
+  $("#sr-save").addEventListener("click", saveSyncRulesForm);
+  $("#sr-cancel").addEventListener("click", closeSyncRulesForm);
+  $("#sr-close").addEventListener("click", closeSyncRulesForm);
+  $("#sf-close").addEventListener("click", () => { $("#sync-filter-form").hidden = true; });
+  $("#sf-ok").addEventListener("click", () => { $("#sync-filter-form").hidden = true; });
 }
 
 function main() {

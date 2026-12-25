@@ -338,3 +338,9 @@ main { padding: 16px 18px 40px; max-width: 960px; margin: 0 auto; }
 .sync-table tr.sync-row-error td { color: #b02a37; }
 .sync-table tr.sync-row-conflict td { color: #b45309; }
 .sync-table tr.sync-row-left_only td, .sync-table tr.sync-row-right_only td { color: #0a58ca; }
+.sync-choice {
+  padding: 2px 4px;
+  font-size: 12px;
+  height: 26px;
+  min-width: 96px;
+}

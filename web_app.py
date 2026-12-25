@@ -910,6 +910,14 @@ class WebBridge(object):
             if not isinstance(targets, list) or not targets:
                 return {"ok": False, "error": "没有选中任何项"}
             return {"ok": bool(app._sync.cleanup(targets))}
+        if action == "sync_conflict_choice":
+            ok, msg = app._sync.set_conflict_choice(
+                payload.get("pair_id"), payload.get("rel"),
+                payload.get("choice"))
+            return {"ok": bool(ok), "error": msg}
+        if action == "sync_custom_rules_save":
+            ok, msg = app._sync.save_custom_rules(payload.get("rules") or {})
+            return {"ok": bool(ok), "error": msg}
         raise ValueError("未知语义动作：%r" % (action,))
 
     def _invoke(self, req):

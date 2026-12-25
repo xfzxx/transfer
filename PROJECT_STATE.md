@@ -204,6 +204,11 @@
 > `ftp_client.py` 的连接池开始透传 `tls_mode/allow_selfsigned`（修既有池路径 FTPS 退化明文）；
 > `web_app.py` 加 `sync` 快照、`/api/sync/plan`、5 个同步语义动作；`web/` 加同步页与两个模态框。
 > 设计与实施记录：`docs/sync-design.md`（§13 是偏差与验证结果）。
+>
+> **【同步二期 · 2026-12-25】已落码**：双向同步（冲突人工选择：左→右/右→左/保留两份/跳过；
+> 删除传播受 `allow_delete` 门控）、自定义规则（五桶六动作）、高级过滤（include/exclude 通配符、
+> 大小 KB/年龄天上下限）、SFTP 端点（`paramiko==5.1.0`，密码认证，懒导入）。记录见 `docs/sync-design.md §14`。
+> **未做**：重命名检测、真实 SFTP/FTPS 服务器现场验证、FTP/SFTP 并发（`threads` 仍只对本地↔本地复制生效）。
 
 ### 0.2 铁规（**判据真在守它，不是口号**）
 
