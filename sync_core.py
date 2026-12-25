@@ -1713,6 +1713,82 @@ class SyncEngine(object):
                         parallel.append(it)
                     else:
                         serial.append(it)
+                # 原生批量复制：只处理「本地↔本地、计划时目标不存在」的新文件（覆盖/版本/删除仍走通用路径）
+                if (sync_native is not None
+                        and hasattr(sync_native, "copy_new_files")
+                        and parallel and not stopped):
+                    eligible = []
+                    for it in parallel:
+                        eps = endpoints.get(it.pair_id)
+                        if not eps:
+                            continue
+                        lep, rep = eps
+                        if lep.kind != "local" or rep.kind != "local":
+                            continue
+                        if (it.action == R.ACT_COPY_L2R and it.r_size is None
+                                and it.l_size is not None and it.l_mtime is not None):
+                            src = lep.child_path(it.rel)
+                            dst = rep.child_path(it.rel)
+                            eligible.append((it, src, dst, it.l_size, it.l_mtime, "l"))
+                        elif (it.action == R.ACT_COPY_R2L and it.l_size is None
+                                and it.r_size is not None and it.r_mtime is not None):
+                            src = rep.child_path(it.rel)
+                            dst = lep.child_path(it.rel)
+                            eligible.append((it, src, dst, it.r_size, it.r_mtime, "r"))
+                    devs = {}
+                    for start in range(0, len(eligible), 200):
+                        if stop_event is not None and stop_event.is_set():
+                            break
+                        chunk = eligible[start:start + 200]
+                        for d in {os.path.dirname(c[2]) for c in chunk}:
+                            try:
+                                os.makedirs(d, exist_ok=True)
+                            except Exception:
+                                pass
+                        try:
+                            nres = sync_native.copy_new_files(
+                                [(c[1], c[2], int(c[3]), int(c[4])) for c in chunk],
+                                workers, config.SYNC_TMP_TAG)
+                        except Exception:
+                            break
+                        for c, r in zip(chunk, nres, strict=False):
+                            it, _src, _dst, _sz, _mt, side = c
+                            code, size, mtime, fid = r
+                            if code != 0:
+                                continue        # 目标已出现/源变了/失败 → 留给通用路径重验
+                            if fid:
+                                k = (it.pair_id, side)
+                                if k not in devs:
+                                    troot = (endpoints[it.pair_id][1].root
+                                             if side == "l"
+                                             else endpoints[it.pair_id][0].root)
+                                    try:
+                                        devs[k] = os.stat(troot).st_dev
+                                    except Exception:
+                                        devs[k] = None
+                                if devs[k] is None:
+                                    fid = None
+                                else:
+                                    fid = "%d:%s" % (devs[k],
+                                                     str(fid).rsplit(":", 1)[-1])
+                            new_entry = Entry(it.rel, size, mtime, "s", fid or None)
+                            if side == "l":
+                                src_entry = Entry(it.rel, it.l_size, it.l_mtime,
+                                                  it.l_precision or "s", it.l_file_id)
+                                row = _row_from_entries(it.rel, src_entry, new_entry,
+                                                        it.action, it.l_hash, it.r_hash)
+                            else:
+                                src_entry = Entry(it.rel, it.r_size, it.r_mtime,
+                                                  it.r_precision or "s", it.r_file_id)
+                                row = _row_from_entries(it.rel, new_entry, src_entry,
+                                                        it.action, it.l_hash, it.r_hash)
+                            out = {"copied": 1, "bytes": size, "versioned": 0,
+                                   "deleted": 0, "upsert": row}
+                            self._apply_outcome(it, out, writer, result)
+                            done_n += 1
+                            _report(it)
+                    parallel = [it for it in parallel if it.status == "pending"]
+                ordered = parallel + serial
                 if workers > 1 and len(parallel) > 1:
                     with ThreadPoolExecutor(max_workers=workers,
                                             thread_name_prefix="sync-copy") as ex:

@@ -11,7 +11,7 @@ from setuptools import Extension, setup
 import pybind11
 
 if sys.platform == "win32":
-    extra = ["/std:c++17", "/O2", "/EHsc"]
+    extra = ["/std:c++17", "/O2", "/EHsc", "/utf-8"]
 else:
     extra = ["-O3", "-std=c++17"]
 

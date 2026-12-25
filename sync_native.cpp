@@ -2,12 +2,20 @@
 // 只处理 time_size / size 比较、backup/mirror/update/two-way；content 与 custom 仍走 Python。
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
+#include <algorithm>
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <atomic>
+#include <filesystem>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <vector>
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#endif
 
 namespace py = pybind11;
 
@@ -181,9 +189,141 @@ static std::vector<std::tuple<int, int, bool, bool>> classify_batch(
     return out;
 }
 
+#ifdef _WIN32
+static std::wstring to_wide(const std::string& s) {
+    if (s.empty()) return std::wstring();
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+    std::wstring w(n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), &w[0], n);
+    return w;
+}
+
+static bool file_meta(const std::wstring& p, long long& size, long long& mtime) {
+    WIN32_FILE_ATTRIBUTE_DATA d;
+    if (!GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &d)) return false;
+    if (d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return false;
+    size = ((long long)d.nFileSizeHigh << 32) | (unsigned long long)d.nFileSizeLow;
+    ULARGE_INTEGER t;
+    t.LowPart = d.ftLastWriteTime.dwLowDateTime;
+    t.HighPart = d.ftLastWriteTime.dwHighDateTime;
+    mtime = (long long)((t.QuadPart - 116444736000000000ULL) / 10000000ULL);
+    return true;
+}
+
+static std::string file_id_str(const std::wstring& p) {
+    HANDLE h = CreateFileW(p.c_str(), 0,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return "";
+    BY_HANDLE_FILE_INFORMATION info;
+    std::string out;
+    if (GetFileInformationByHandle(h, &info)) {
+        unsigned long long idx = ((unsigned long long)info.nFileIndexHigh << 32) |
+                                 (unsigned long long)info.nFileIndexLow;
+        out = std::to_string((unsigned long long)info.dwVolumeSerialNumber) + ":" +
+              std::to_string(idx);
+    }
+    CloseHandle(h);
+    return out;
+}
+
+// 仅处理「目标原本不存在」的本地新文件复制；覆盖/删除/版本目录仍走 Python 通用路径。
+// 返回 (status, size, mtime, file_id)：
+//   0 成功；1 源文件不符合计划（或复制中变了）；2 目标已存在/刚出现；
+//   3 复制失败；4 临时文件大小校验失败。
+static std::vector<std::tuple<int, long long, long long, std::string>> copy_new_files(
+        const std::vector<std::tuple<std::string, std::string, long long, long long>>& tasks,
+        int workers, const std::string& tmp_tag) {
+    size_t n = tasks.size();
+    std::vector<std::tuple<int, long long, long long, std::string>> out(
+        n, std::make_tuple((int)3, (long long)0, (long long)0, std::string()));
+    if (n == 0) return out;
+    std::atomic<size_t> next{0};
+    std::atomic<unsigned long long> seq{1};
+    int nth = std::max(1, std::min((int)workers, (int)n));
+    auto run = [&]() {
+        for (;;) {
+            size_t i = next.fetch_add(1);
+            if (i >= n) break;
+            const std::string& ss = std::get<0>(tasks[i]);
+            const std::string& ds = std::get<1>(tasks[i]);
+            long long exp_size = std::get<2>(tasks[i]);
+            long long exp_mtime = std::get<3>(tasks[i]);
+            std::wstring src = to_wide(ss), dst = to_wide(ds);
+            long long s_size = 0, s_mtime = 0;
+            if (!file_meta(src, s_size, s_mtime) || s_size != exp_size ||
+                s_mtime != exp_mtime) {
+                out[i] = std::make_tuple(1, (long long)0, (long long)0, std::string());
+                continue;
+            }
+            long long d_size = 0, d_mtime = 0;
+            if (file_meta(dst, d_size, d_mtime)) {
+                out[i] = std::make_tuple(2, (long long)0, (long long)0, std::string());
+                continue;
+            }
+            bool done = false;
+            for (int attempt = 0; attempt < 20 && !done; ++attempt) {
+                unsigned long long id = seq.fetch_add(1);
+                std::wstring tmp = dst + L"." + to_wide(tmp_tag) + L"-" +
+                                   std::to_wstring(GetCurrentProcessId()) + L"-" +
+                                   std::to_wstring(id);
+                if (GetFileAttributesW(tmp.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    continue;
+                }
+                if (!CopyFileExW(src.c_str(), tmp.c_str(), nullptr, nullptr, nullptr,
+                                 COPY_FILE_FAIL_IF_EXISTS)) {
+                    DeleteFileW(tmp.c_str());
+                    out[i] = std::make_tuple(3, (long long)0, (long long)0, std::string());
+                    done = true;
+                    break;
+                }
+                long long t_size = 0, t_mtime = 0;
+                if (!file_meta(tmp, t_size, t_mtime) || t_size != exp_size) {
+                    DeleteFileW(tmp.c_str());
+                    out[i] = std::make_tuple(4, (long long)0, (long long)0, std::string());
+                    done = true;
+                    break;
+                }
+                if (!MoveFileExW(tmp.c_str(), dst.c_str(), 0)) {
+                    DWORD e = GetLastError();
+                    DeleteFileW(tmp.c_str());
+                    long long z1 = 0, z2 = 0;
+                    int code = file_meta(dst, z1, z2) ? 2 : 3;
+                    (void)e;
+                    out[i] = std::make_tuple(code, (long long)0, (long long)0, std::string());
+                    done = true;
+                    break;
+                }
+                long long s2_size = 0, s2_mtime = 0;
+                if (!file_meta(src, s2_size, s2_mtime) || s2_size != exp_size ||
+                    s2_mtime != exp_mtime) {
+                    DeleteFileW(dst.c_str());
+                    out[i] = std::make_tuple(1, (long long)0, (long long)0, std::string());
+                    done = true;
+                    break;
+                }
+                out[i] = std::make_tuple(0, t_size, t_mtime, file_id_str(dst));
+                done = true;
+            }
+            if (!done) {
+                out[i] = std::make_tuple(3, (long long)0, (long long)0, std::string());
+            }
+        }
+    };
+    std::vector<std::thread> ths;
+    for (int t = 0; t < nth; ++t) ths.emplace_back(run);
+    for (auto& t : ths) t.join();
+    return out;
+}
+#endif
+
 PYBIND11_MODULE(sync_native, m) {
     m.doc() = "transfer sync native hot path (classification only)";
     m.def("classify_batch", &classify_batch, "classify + action for scanned files");
     m.attr("NO_SIZE") = NO_SIZE;
     m.attr("NO_TIME") = NO_TIME;
+#ifdef _WIN32
+    m.def("copy_new_files", &copy_new_files,
+          "batch copy new local files (no overwrite, no versioning)");
+#endif
 }
