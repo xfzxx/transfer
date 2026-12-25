@@ -1,4 +1,4 @@
-﻿# -*- mode: python ; coding: utf-8 -*-
+# -*- mode: python ; coding: utf-8 -*-
 #
 # ============================ 功能C1：ttkbootstrap 的打包资源 ============================
 # 【这个 spec 原来是什么样】`datas=[]` / `hiddenimports=[]` —— 因为在那之前
@@ -141,7 +141,7 @@ a = Analysis(
     # —— 保持 spec 少一处需要跟着代码改的地方。
     # ⚠️ 查它有没有进包，别用 `pyi-archive_viewer -l`（默认不递归，纯 py 模块在 PYZ 里，
     #   永远 grep 不到）；用 `-l -r`，或者直接 grep Analysis-00.toc。
-    hiddenimports=_tb_hidden + ['PIL._tkinter_finder'] + ['web_kit', 'web_app', 'web_host'] + _pv_hidden,
+    hiddenimports=_tb_hidden + ['PIL._tkinter_finder'] + ['web_kit', 'web_app', 'web_host', 'sync_native'] + _pv_hidden,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

@@ -1030,13 +1030,13 @@ class SyncTab(object):
         with self._log_lock:
             return list(self._log_lines)[-n:]
 
-    def plan_page(self, offset=0, limit=200, category=None):
+    def plan_page(self, offset=0, limit=200, category=None, hide_equal=False):
         with self._lock:
             plan = self._plan
         if plan is None:
             return {"ok": False, "error": "还没有对比结果", "total": 0,
                     "offset": 0, "limit": 0, "rows": []}
-        page = plan.page(offset, limit, category)
+        page = plan.page(offset, limit, category, hide_equal=hide_equal)
         page["ok"] = True
         return page
 
@@ -2008,7 +2008,8 @@ class SyncTab(object):
         total = 0
         off = 0
         while len(rows) < cap:
-            page = self.plan_page(off, 1000, self._page_category)
+            page = self.plan_page(off, 1000, self._page_category,
+                                  hide_equal=bool(self._tk_only_diff.get()))
             if not page or page.get("ok") is False:
                 break
             chunk = page.get("rows") or []

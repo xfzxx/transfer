@@ -8,6 +8,9 @@ pytest>=8,<10
 # 同步功能的 FTP 端到端测试（在 127.0.0.1 随机端口起一个真 FTP 服务器；只用于测试）
 pyftpdlib==2.2.0
 
+# 编译同步引擎的原生分类扩展（sync_native.cpp → sync_native.cp312-win_amd64.pyd；仅打包/开发用）
+pybind11==3.1.0
+
 # 静态检查（精确到版本：ruff 的规则集会随版本变，钉死才不会某天突然一片红）
 ruff==0.17.3
 

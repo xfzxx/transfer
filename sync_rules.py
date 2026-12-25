@@ -401,6 +401,13 @@ def is_reserved_rel(rel):
     return False
 
 
+def is_reserved_name(name):
+    """扫描里已经保证父目录不是保留名的场景：只看当前 entry 名字，不再 normalize/split 整条路径。"""
+    return (name == config.SYNC_VERSION_DIR
+            or name.startswith(config.SYNC_TMP_TAG)
+            or name.endswith(config.SYNC_PART_SUFFIX))
+
+
 def parse_extensions(text):
     """'.dcm,.txt' / 'dcm;txt' → frozenset({'.dcm', '.txt'})；空 → None。"""
     if not text:
@@ -438,15 +445,19 @@ def parse_patterns(text):
 
 def build_filter(job):
     """从同步任务配置造出一次扫描用的过滤条件（now 在扫描开始时取一次）。"""
+    exts = parse_extensions(job.get("file_filter"))
+    include = parse_patterns(job.get("include_patterns"))
+    exclude = parse_patterns(job.get("exclude_patterns"))
+    min_size = int(job.get("min_size_kb") or 0) * 1024
+    max_size = int(job.get("max_size_kb") or 0) * 1024
+    min_age = int(job.get("min_age_days") or 0) * 86400
+    max_age = int(job.get("max_age_days") or 0) * 86400
+    if not (exts or include or exclude or min_size or max_size or min_age or max_age):
+        return None                    # 没有任何过滤 → 扫描时省掉逐文件调用
     return {
-        "exts": parse_extensions(job.get("file_filter")),
-        "include": parse_patterns(job.get("include_patterns")),
-        "exclude": parse_patterns(job.get("exclude_patterns")),
-        "min_size": int(job.get("min_size_kb") or 0) * 1024,
-        "max_size": int(job.get("max_size_kb") or 0) * 1024,
-        "min_age": int(job.get("min_age_days") or 0) * 86400,
-        "max_age": int(job.get("max_age_days") or 0) * 86400,
-        "now": time.time(),
+        "exts": exts, "include": include, "exclude": exclude,
+        "min_size": min_size, "max_size": max_size,
+        "min_age": min_age, "max_age": max_age, "now": time.time(),
     }
 
 

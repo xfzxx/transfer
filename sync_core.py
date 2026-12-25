@@ -37,6 +37,21 @@ try:
 except ImportError:                 # 不用 SFTP 的人不需要这个依赖
     paramiko = None
 
+try:                                # 原生计划热路径（可选；没有 .pyd 时自动退回纯 Python）
+    import sync_native
+except ImportError:
+    sync_native = None
+
+_NATIVE_CATS = (R.CAT_EQUAL, R.CAT_LEFT_ONLY, R.CAT_RIGHT_ONLY,
+                R.CAT_LEFT_AFTER_RIGHT_DELETE, R.CAT_RIGHT_AFTER_LEFT_DELETE,
+                R.CAT_LEFT_NEWER, R.CAT_RIGHT_NEWER, R.CAT_CONFLICT,
+                R.CAT_TIME_UNKNOWN, R.CAT_ERROR)
+_NATIVE_ACTS = (R.ACT_NONE, R.ACT_COPY_L2R, R.ACT_COPY_R2L, R.ACT_DELETE_L,
+                R.ACT_DELETE_R, R.ACT_SKIP, R.ACT_MANUAL, R.ACT_KEEP_BOTH,
+                R.ACT_RENAME_R, R.ACT_RENAME_L)
+_NATIVE_PREC = {None: 0, "ns": 0, "s": 1, "min": 60}
+_NATIVE_NO_TIME = sync_native.NO_TIME if sync_native is not None else -1
+
 _MAX_HASH_READ = 1024 * 1024
 _SCAN_PROGRESS_EVERY = 200
 
@@ -217,10 +232,12 @@ class SyncPlan(object):
             "rev": self.rev,
         }
 
-    def page(self, offset=0, limit=200, category=None):
+    def page(self, offset=0, limit=200, category=None, hide_equal=False):
         rows = self.items
         if category and category != "all":
             rows = [it for it in rows if it.category == category]
+        elif hide_equal:
+            rows = [it for it in rows if it.category != R.CAT_EQUAL]
         total = len(rows)
         try:
             offset = max(0, int(offset))
@@ -360,10 +377,11 @@ class LocalEndpoint(object):
                 res.errors.append((rel_dir or ".", str(e)))
                 continue
             for de in entries:
-                rel = de.name if not rel_dir else rel_dir + "/" + de.name
-                if R.is_reserved_rel(rel):
+                name = de.name
+                if R.is_reserved_name(name):
                     res.reserved += 1
                     continue
+                rel = name if not rel_dir else rel_dir + "/" + name
                 try:
                     if de.is_symlink():
                         res.links += 1
@@ -384,7 +402,8 @@ class LocalEndpoint(object):
                 except OSError as e:
                     res.errors.append((rel, str(e)))
                     continue
-                if not R.passes_filter(rel, st.st_size, int(st.st_mtime), flt):
+                if (flt is not None
+                        and not R.passes_filter(rel, st.st_size, int(st.st_mtime), flt)):
                     continue
                 res.files[rel] = Entry(rel, st.st_size, int(st.st_mtime), "s")
                 count += 1
@@ -590,11 +609,11 @@ class FtpEndpoint(object):
                 res.errors.append((rel_dir or ".", str(e)))
                 continue
             for name, size, _mraw, mnorm, mprec in files:
-                rel = name if not rel_dir else rel_dir + "/" + name
-                if R.is_reserved_rel(rel):
+                if R.is_reserved_name(name):
                     res.reserved += 1
                     continue
-                if not R.passes_filter(rel, size, mnorm, flt):
+                rel = name if not rel_dir else rel_dir + "/" + name
+                if flt is not None and not R.passes_filter(rel, size, mnorm, flt):
                     continue
                 res.files[rel] = Entry(rel, size, mnorm, mprec or "s")
                 res.total_bytes += int(size)
@@ -603,10 +622,10 @@ class FtpEndpoint(object):
                     progress({"files": count, "bytes": res.total_bytes,
                               "dirs": len(res.dirs)})
             for name in subdirs:
-                rel = name if not rel_dir else rel_dir + "/" + name
-                if R.is_reserved_rel(rel):
+                if R.is_reserved_name(name):
                     res.reserved += 1
                     continue
+                rel = name if not rel_dir else rel_dir + "/" + name
                 res.dirs.add(rel)
                 stack.append((rel, self._abs(rel)))
         if progress is not None:
@@ -795,32 +814,33 @@ class SftpEndpoint(object):
             except Exception as e:          # noqa: BLE001 —— 交给 build_plan 判扫描不完整
                 res.errors.append((rel_dir or ".", str(e)))
                 continue
-            for a in attrs:
-                name = a.filename
-                rel = name if not rel_dir else rel_dir + "/" + name
-                if R.is_reserved_rel(rel):
-                    res.reserved += 1
+        for a in attrs:
+            name = a.filename
+            if R.is_reserved_name(name):
+                res.reserved += 1
+                continue
+            rel = name if not rel_dir else rel_dir + "/" + name
+            mode = a.st_mode or 0
+            if mode == 0:
+                try:
+                    mode = sftp.stat(self._abs(rel)).st_mode or 0
+                except Exception:
+                    mode = 0
+            if stat.S_ISDIR(mode):
+                res.dirs.add(rel)
+                stack.append((rel, self._abs(rel)))
+            elif stat.S_ISLNK(mode):
+                res.links += 1
+            elif stat.S_ISREG(mode):
+                if (flt is not None
+                        and not R.passes_filter(rel, a.st_size, a.st_mtime, flt)):
                     continue
-                mode = a.st_mode or 0
-                if mode == 0:
-                    try:
-                        mode = sftp.stat(self._abs(rel)).st_mode or 0
-                    except Exception:
-                        mode = 0
-                if stat.S_ISDIR(mode):
-                    res.dirs.add(rel)
-                    stack.append((rel, self._abs(rel)))
-                elif stat.S_ISLNK(mode):
-                    res.links += 1
-                elif stat.S_ISREG(mode):
-                    if not R.passes_filter(rel, a.st_size, a.st_mtime, flt):
-                        continue
-                    res.files[rel] = Entry(rel, a.st_size, a.st_mtime, "s")
-                    res.total_bytes += int(a.st_size or 0)
-                    count += 1
-                    if progress is not None and count % _SCAN_PROGRESS_EVERY == 0:
-                        progress({"files": count, "bytes": res.total_bytes,
-                                  "dirs": len(res.dirs)})
+                res.files[rel] = Entry(rel, a.st_size, a.st_mtime, "s")
+                res.total_bytes += int(a.st_size or 0)
+                count += 1
+                if progress is not None and count % _SCAN_PROGRESS_EVERY == 0:
+                    progress({"files": count, "bytes": res.total_bytes,
+                              "dirs": len(res.dirs)})
         if progress is not None:
             progress({"files": count, "bytes": res.total_bytes, "dirs": len(res.dirs)})
         return res
@@ -957,18 +977,18 @@ def _scan_chunk(ep, rel_dir, flt):
     if ep.kind == "ftp":
         files, dirs = ep._get_conn().list_dir_strict(ep._abs(rel_dir))
         for name, size, _mraw, mnorm, mprec in files:
-            rel = name if not rel_dir else rel_dir + "/" + name
-            if R.is_reserved_rel(rel):
+            if R.is_reserved_name(name):
                 reserved += 1
                 continue
-            if not R.passes_filter(rel, size, mnorm, flt):
+            rel = name if not rel_dir else rel_dir + "/" + name
+            if flt is not None and not R.passes_filter(rel, size, mnorm, flt):
                 continue
             entries.append((rel, size, mnorm, mprec or "s"))
         for name in dirs:
-            rel = name if not rel_dir else rel_dir + "/" + name
-            if R.is_reserved_rel(rel):
+            if R.is_reserved_name(name):
                 reserved += 1
                 continue
+            rel = name if not rel_dir else rel_dir + "/" + name
             subdirs.append(rel)
         return entries, subdirs, reserved, links
 
@@ -976,10 +996,10 @@ def _scan_chunk(ep, rel_dir, flt):
     attrs = sftp.listdir_attr(ep._abs(rel_dir))
     for a in attrs:
         name = a.filename
-        rel = name if not rel_dir else rel_dir + "/" + name
-        if R.is_reserved_rel(rel):
+        if R.is_reserved_name(name):
             reserved += 1
             continue
+        rel = name if not rel_dir else rel_dir + "/" + name
         mode = a.st_mode or 0
         if mode == 0:
             try:
@@ -991,7 +1011,8 @@ def _scan_chunk(ep, rel_dir, flt):
         elif stat.S_ISLNK(mode):
             links += 1
         elif stat.S_ISREG(mode):
-            if not R.passes_filter(rel, a.st_size, a.st_mtime, flt):
+            if (flt is not None
+                    and not R.passes_filter(rel, a.st_size, a.st_mtime, flt)):
                 continue
             entries.append((rel, a.st_size, a.st_mtime, "s"))
     return entries, subdirs, reserved, links
@@ -1143,6 +1164,18 @@ class SyncEngine(object):
     # ---------- 任务锁 / 心跳 ----------
 
     @contextlib.contextmanager
+    def _compare_guard(self):
+        """对比是只读的：只查一次「有没有别的任务在跑」，不抢写任务锁、不写 SQLite。
+        真正执行时再 claim_task（execute 里）。这样每次点「对比」省掉一次事务写入。
+        """
+        if self._db is not None:
+            active = self._db.find_active_task()
+            if active is not None:
+                from state_db import TaskLockedError
+                raise TaskLockedError(active)
+        yield 0, {}
+
+    @contextlib.contextmanager
     def _task_lock(self, job):
         if self._db is None:
             raise SyncError("状态库不可用，不能运行同步")
@@ -1198,7 +1231,7 @@ class SyncEngine(object):
         t0 = time.time()
         items, pair_infos, dirs_to_create, baseline_gone = [], [], {}, {}
         dirs_to_delete = {}
-        with self._task_lock(job) as (task_id, fin):
+        with self._compare_guard() as (task_id, fin):
             for idx, pair in enumerate(job["pairs"]):
                 if stop_event is not None and stop_event.is_set():
                     raise SyncCancelled("已停止")
@@ -1302,6 +1335,7 @@ class SyncEngine(object):
                     case_errors[rel] = reason
                     case_errors[other] = reason
 
+        nat = self._native_classify(job, rels, lres, rres, baseline)
         for n, rel in enumerate(rels):
             if stop_event is not None and stop_event.is_set():
                 raise SyncCancelled("已停止")
@@ -1314,6 +1348,22 @@ class SyncEngine(object):
                 reason = case_errors[rel]
                 base_row = None
                 dirty = True
+            elif nat is not None:
+                cat_id, act_id, dirty, needs_hash = nat[n]
+                cat = _NATIVE_CATS[cat_id]
+                action = _NATIVE_ACTS[act_id]
+                dirty = bool(dirty)
+                lhash = rhash = None
+                if needs_hash:
+                    try:
+                        lhash = left.hash_file(le)
+                        rhash = right.hash_file(re_)
+                        if lhash == rhash:
+                            cat = R.CAT_EQUAL
+                            action = R.ACT_NONE
+                    except Exception as e:      # noqa: BLE001
+                        cat, action = R.CAT_ERROR, R.ACT_SKIP
+                        reason = "计算哈希失败：%s" % e
             else:
                 base_row = baseline.get(rel)
                 left_side = le.side() if le is not None else None
@@ -1388,6 +1438,54 @@ class SyncEngine(object):
         self._detect_renames(job, left, right, baseline, lres, rres, items, tol,
                              stop_event)
         return items, dirs_to_create, gone, dirs_to_delete
+
+    @staticmethod
+    def _native_classify(job, rels, lres, rres, baseline):
+        """调 C++ 热路径；不可用/不支持的模式返回 None（调用方退回纯 Python）。"""
+        if sync_native is None:
+            return None
+        mode = job.get("compare")
+        variant = job.get("variant")
+        if mode not in ("time_size", "size"):
+            return None
+        if variant not in ("backup", "mirror", "update", "two-way"):
+            return None
+        try:
+            lent = [lres.files.get(r) for r in rels]
+            rent = [rres.files.get(r) for r in rels]
+            notime = _NATIVE_NO_TIME
+            ns = -1
+            l_size = [e.size if e is not None else ns for e in lent]
+            l_time = [e.mtime if e is not None and e.mtime is not None else notime
+                      for e in lent]
+            l_prec = [_NATIVE_PREC.get(e.precision if e is not None else None, 0)
+                      for e in lent]
+            r_size = [e.size if e is not None else ns for e in rent]
+            r_time = [e.mtime if e is not None and e.mtime is not None else notime
+                      for e in rent]
+            r_prec = [_NATIVE_PREC.get(e.precision if e is not None else None, 0)
+                      for e in rent]
+            brows = [baseline.get(r) for r in rels]
+            b_has = [1 if b is not None else 0 for b in brows]
+            b_l_size = [b.get("l_size") if b is not None
+                        and b.get("l_size") is not None else ns for b in brows]
+            b_l_time = [b.get("l_mtime") if b is not None
+                        and b.get("l_mtime") is not None else notime for b in brows]
+            b_l_prec = [_NATIVE_PREC.get(b.get("l_precision") if b is not None else None, 0)
+                        for b in brows]
+            b_r_size = [b.get("r_size") if b is not None
+                        and b.get("r_size") is not None else ns for b in brows]
+            b_r_time = [b.get("r_mtime") if b is not None
+                        and b.get("r_mtime") is not None else notime for b in brows]
+            b_r_prec = [_NATIVE_PREC.get(b.get("r_precision") if b is not None else None, 0)
+                        for b in brows]
+            return sync_native.classify_batch(
+                l_size, l_time, l_prec, r_size, r_time, r_prec,
+                b_has, b_l_size, b_l_time, b_l_prec, b_r_size, b_r_time,
+                b_r_prec, variant, mode, float(job.get("mtime_tolerance_s", 2)),
+                bool(job.get("allow_delete")))
+        except Exception:
+            return None
 
     @staticmethod
     def _fill_side_file_ids(ep, res, baseline, side):

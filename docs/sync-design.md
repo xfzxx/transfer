@@ -887,3 +887,54 @@ web_kit 替身层限制：仍用 Listbox，不引入 Treeview）：
   FreeFileSync 慢；想再快需要减少 equal 项的对象/to_dict 开销（未做）。
 - 第一次同步仍要为每个文件取一次 file id（建立基线）；之后未改文件不再 stat。
 - FTP/SFTP 扫描并行最多 4 条连接；「并发」默认仍 2。如果服务器怕连接多，把并发设 1 即退回串行扫描。
+
+---
+
+## 20. 原生计划热路径 + 深挖耗时点（2026-12-25，v2.7.5）
+
+用户要求"再快一个数量级"，确认接受「计划 5～10x、复制 2～4x」后继续深挖。原生分类原型单独只带来
+约 1.2x（因为分类只占 ~0.02s），随后按 profile 把真正耗时的地方逐个处理：
+
+1. **原生分类（C++ / pybind11）**：`sync_native.cpp` → `sync_native.cp312-win_amd64.pyd`
+   - `classify_batch(...)` 用 C++ 实现 time_size / size 两种比较、backup/mirror/update/two-way 的动作表、
+     `_baseline_dirty` 语义、`needs_hash`（冲突且同大小→Python 再算哈希）。content 与 custom 回退纯 Python。
+   - `sync_core._native_classify` 组装数组调用；异常/缺 pyd 自动回退。
+   - `tests/test_sync_native.py` 用 4 模式 × 2 比较 × 2 删除门控 × 13 状态组合逐项对比纯 Python 结果。
+   - 构建：`python setup_native.py build_ext --inplace`（MSVC BuildTools + pybind11 3.1.0，仅开发/打包侧）。
+     打包 spec 的 hiddenimports 加 `sync_native`；pyd 随 exe 一起带，最终用户不需要编译器/额外安装。
+2. **本地扫描不再调用过滤函数**：`build_filter` 没有任何过滤条件时返回 None；四种 scan 路径只在非 None 时调
+   `passes_filter`，不再每文件 1 次函数+字典判断。
+3. **保留名只看 entry 名字**：`is_reserved_name(name)`（只要父目录不是保留名——扫描时本来就从不进入
+   `.transfer_versions`）替代每文件 `is_reserved_rel(rel)` 的 normalize/split/any。
+4. **对比不再抢写任务锁**：`build_plan` 改用 `_compare_guard()` —— 只读 `find_active_task()` 检查是否有别的任务，
+   不 `claim_task`、不写 SQLite；真正执行时 `execute` 仍用 `_task_lock` 抢锁。每次点「对比」省掉一次事务。
+5. **「只看差异」下推到 API**：`SyncPlan.page(..., hide_equal=True)` 在服务端就过滤相同项；`/api/sync/plan`
+   支持 `hide_equal=1`；Web 默认只看差异时请求带 `hide_equal=1`，Tk `_load_all_plan_rows` 同样传；点「全部」/
+   取消只看差异时重新拉全量。等于/相同项不再进入 JSON / 前端树 / Tk Listbox。
+
+### 20.1 实测（本机合成：6000 文件 / 60 目录，有基线，重复对比）
+
+| 阶段 | v2.7.4 | 现在 |
+|---|---|---|
+| 本地扫描（两侧） | ~0.06s | ~0.03～0.05s |
+| 生成计划（build_plan，有基线） | ~0.61s | **~0.13～0.17s**（约 3.5～4.5x） |
+| 原生分类本身 | — | ~0.02s |
+
+- 6000 文件纯扫描 0.05s 左右；`build_plan` 首次（无基线、含全量 file id）约 0.5～0.9s（波动大，受杀软影响）。
+- Web 实际页面（908 个文件的演示数据，默认只看差异、服务端过滤）：点击「对比」到新计划出现约 0.43s
+  （含快照推送等待，非纯引擎时间）。
+- **复制段这轮没做原生**：纯 `copy2` 2 线程的地板约 3.83s/6000 小文件，当前引擎首次同步约 8.96s；
+  原生批处理复制留待下一轮（目标仍是 2～4x）。
+
+### 20.2 验证（实跑）
+
+- `pytest -q` → **271 passed**；`ruff` 通过；`check_bindings` → ERROR 0 / WARN 0；`node --check web/app.js` 通过
+- 原生分类与纯 Python 规则组合等价测试通过；FTP/SFTP/本地同步测试通过
+- 删除守卫登记行号随代码移动更新为 `sync_core.py:456`
+
+### 20.3 边界
+
+- 3.5～4.5x 是**重复对比、有基线、数据全相同**的引擎时间；首次全量/差异多时提升更小（采集+建 PlanItem 仍在）。
+- 计划对象仍是逐项 `PlanItem`；没有做 equal 项懒加载/完全对象化跳过——那是下一步才能继续往上推的点。
+- 复制段未原生化；FTP/SFTP 的扫描并行与 MLSD 缓存、本地过滤跳过等沿用 §19。
+- 原生扩展只构建 Windows x64 / CPython 3.12；其他 Python 版本需重新编译（缺 pyd 时自动回退纯 Python）。

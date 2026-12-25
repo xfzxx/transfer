@@ -1605,6 +1605,7 @@ async function loadSyncPlan() {
       const q = new URLSearchParams({
         offset: String(rows.length), limit: "1000",
         category: syncPlan.category || "",
+        hide_equal: (syncPlan.diffOnly && !syncPlan.category) ? "1" : "",
       });
       const r = await fetch("/api/sync/plan?" + q.toString(), { cache: "no-store" });
       const j = await r.json();
@@ -1978,6 +1979,14 @@ function renderSyncPlan() {
   renderSyncPlanMeta(s, rows.length, ordered.length);
 }
 
+function syncPlanExpectedTotal(p) {
+  if (!p) return 0;
+  if (syncPlan.diffOnly && !syncPlan.category) {
+    return Math.max(0, (p.total || 0) - (((p.counts || {}).equal) || 0));
+  }
+  return p.total || 0;
+}
+
 function renderSyncPlanMeta(s, shownFiles, nodeCount) {
   const p = s.plan;
   const box = $("#sync-cat-chips");
@@ -2056,9 +2065,10 @@ function renderSyncPlanMeta(s, shownFiles, nodeCount) {
     } else if (syncPlan.error) {
       banner.hidden = false;
       banner.textContent = "读取计划失败：" + syncPlan.error;
-    } else if (p && syncPlan.loaded < (p.total || 0) && !syncPlan.category) {
+    } else if (p && syncPlan.loaded < syncPlanExpectedTotal(p) && !syncPlan.category) {
       banner.hidden = false;
-      banner.textContent = "计划共 " + p.total + " 项，当前只加载了 " + syncPlan.loaded +
+      banner.textContent = "计划共 " + p.total + " 项（差异 " + syncPlanExpectedTotal(p) +
+        " 项），当前只加载了 " + syncPlan.loaded +
         " 项（最多 " + syncPlan.maxRows + "）。可点下方「加载更多」，或用分类/搜索缩小。";
     } else {
       banner.hidden = true;
@@ -2067,11 +2077,11 @@ function renderSyncPlanMeta(s, shownFiles, nodeCount) {
   }
   const lm = $("#sync-loadmore-wrap");
   if (lm) {
-    const more = !!(p && syncPlan.loaded < (p.total || 0));
+    const more = !!(p && syncPlan.loaded < syncPlanExpectedTotal(p));
     lm.hidden = !more;
     if (more) {
       lm.querySelector("button").textContent = "加载更多（当前 " + syncPlan.loaded +
-        " / " + p.total + "）";
+        " / " + syncPlanExpectedTotal(p) + "）";
     }
   }
 
@@ -2810,6 +2820,9 @@ function bindSync() {
     syncPlan.diffOnly = !!$("#sync-only-diff").checked;
     if (syncPlan.diffOnly && syncPlan.category === "equal") {
       syncPlan.category = "";
+      syncPlan.maxRows = SYNC_TREE_PAGE;
+      loadSyncPlan();
+    } else if (!syncPlan.category) {
       syncPlan.maxRows = SYNC_TREE_PAGE;
       loadSyncPlan();
     } else {

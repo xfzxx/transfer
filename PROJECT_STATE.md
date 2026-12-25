@@ -235,6 +235,12 @@
 > FTP 记住 MLSD 不支持（每连接只试一次）、本地未改文件复用基线 file id（新增/改动才 os.stat）、
 > 本地文件不再逐个做 junction 检查（只查目录）。修了 FTP 上传到新嵌套目录 pre-check 误报。
 > 合成基准 6000 文件：本地纯扫描 0.43s→0.06s，build_plan 1.23s→0.79s。
+>
+> **【计划原生提速 · 2026-12-25 · v2.7.5】**：新增 C++/pybind11 `sync_native` 分类热路径
+> （`setup_native.py` 编译 .pyd，spec hiddenimports 带上，缺了自动回退）；无过滤时扫描跳过
+> `passes_filter`；保留名只看 entry 名；build_plan 不再抢写任务锁（只读检查活跃任务）；
+> 「只看差异」下推 API（`hide_equal`）。6000 文件有基线 build_plan 实测 ~0.13～0.17s（v2.7.4 ~0.61s）。
+> **复制段原生批处理未做**。
 
 ### 0.2 铁规（**判据真在守它，不是口号**）
 

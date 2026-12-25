@@ -600,14 +600,14 @@ class WebBridge(object):
                 "items": [{"name": r[0], "src": r[1], "error": r[2], "at": r[3]}
                           for r in rows]}
 
-    def sync_plan_page(self, offset=0, limit=200, category=None):
+    def sync_plan_page(self, offset=0, limit=200, category=None, hide_equal=False):
         """同步计划的一页（只读；不走主线程 —— 引擎用锁保护 plan，读它不碰 Tk）。"""
         try:
             sync = getattr(self.app, "_sync", None)
             if sync is None:
                 return {"ok": False, "error": "同步页不可用", "total": 0,
                         "offset": 0, "limit": 0, "rows": []}
-            return sync.plan_page(offset, limit, category)
+            return sync.plan_page(offset, limit, category, hide_equal=hide_equal)
         except Exception as e:                  # noqa: BLE001
             return {"ok": False, "error": str(e), "total": 0, "offset": 0,
                     "limit": 0, "rows": []}
@@ -1275,9 +1275,11 @@ def _make_handler(bridge):
                 except (TypeError, ValueError):
                     off, lim = 0, 200
                 cat = (qs.get("category") or [""])[0] or None
+                hide_equal = (qs.get("hide_equal") or [""])[0] in ("1", "true", "yes")
                 try:
                     return self._send(200, json.dumps(
-                        bridge.sync_plan_page(off, lim, cat), ensure_ascii=False))
+                        bridge.sync_plan_page(off, lim, cat, hide_equal),
+                        ensure_ascii=False))
                 except Exception as e:          # noqa: BLE001
                     return self._send(200, json.dumps(
                         {"ok": False, "error": str(e), "total": 0, "offset": 0,
