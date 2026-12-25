@@ -34,6 +34,51 @@ _LABEL_TO_VARIANT = {v: k for k, v in config.SYNC_VARIANT_LABELS.items()}
 _LABEL_TO_COMPARE = {v: k for k, v in config.SYNC_COMPARE_LABELS.items()}
 _TICK_MS = 250
 _MAX_LOG_LINES = 500
+_TK_SORT_VALUES = ["名称 ↑", "名称 ↓", "左侧大小 ↑", "左侧大小 ↓",
+                   "右侧大小 ↑", "右侧大小 ↓", "状态 ↑", "状态 ↓"]
+_TK_SORT_KEYS = {"名称": "name", "左侧大小": "left",
+                 "右侧大小": "right", "状态": "status"}
+_TK_ACT_COLORS = {
+    "equal": "#8a94a0", "new": "#23721a", "update": "#1c5fb8",
+    "delete": "#a52b27", "conflict": "#a0520a", "manual": "#a0520a",
+    "rename": "#6b21a8", "skip": "#7e8081",
+}
+
+
+def _tk_act_meta(d):
+    """(图标, 颜色类) —— 与 Web 端的 syncActMeta 同一条判断。"""
+    if d.get("category") == "equal":
+        return "＝", "equal"
+    act = d.get("action")
+    if act in ("copy_l2r", "copy_r2l"):
+        if d.get("category") in ("left_newer", "right_newer"):
+            return "↑", "update"
+        return "＋", "new"
+    if act in ("delete_l", "delete_r"):
+        return "✕", "delete"
+    if act == "manual":
+        return "!", "manual"
+    if act == "keep_both":
+        return "⇄", "conflict"
+    if act in ("rename_r", "rename_l"):
+        return "↪", "rename"
+    if act == "none" and d.get("category") == "equal":
+        return "＝", "equal"
+    return "·", "skip"
+
+
+def _fmt_size(n):
+    try:
+        v = int(n)
+    except Exception:
+        return str(n)
+    if v < 1024:
+        return "%d B" % v
+    if v < 1024 * 1024:
+        return "%.1f KB" % (v / 1024.0)
+    if v < 1024 * 1024 * 1024:
+        return "%.1f MB" % (v / 1048576.0)
+    return "%.2f GB" % (v / 1073741824.0)
 
 
 class SyncTab(object):
@@ -98,6 +143,14 @@ class SyncTab(object):
         # 只在 Tk 用的展示辅助
         self._page_var = tk.StringVar(value="第 0/0 页（共 0 条）")
         self._summary_var = tk.StringVar(value="还没有对比结果")
+        self._tk_only_diff = tk.BooleanVar(value=True)
+        self._tk_sort_var = tk.StringVar(value=_TK_SORT_VALUES[0])
+        self._tk_search = tk.StringVar(value="")
+        self._tk_sort_key = "name"
+        self._tk_sort_dir = 1
+        self._tk_collapsed = set()
+        self._tk_all_dir_keys = set()
+        self._tk_last_plan_refresh = 0.0
 
     # ==================== 数据 / 配置 ====================
 
@@ -171,6 +224,17 @@ class SyncTab(object):
             self._page_offset = 0
             self._page_category = ""
             self._page_rows = []
+        if self._built:
+            try:
+                self._tk_search.set("")
+                self._tk_only_diff.set(True)
+                self._tk_sort_combo.set(_TK_SORT_VALUES[0])
+            except Exception:
+                pass
+        self._tk_sort_key = "name"
+        self._tk_sort_dir = 1
+        self._tk_collapsed = set()
+        self._tk_all_dir_keys = set()
         self._refresh_pairs_list()
         self._refresh_job_combo()
         self._refresh_plan_view()
@@ -903,9 +967,13 @@ class SyncTab(object):
                 int(progress.get("done", 0)), int(progress.get("total", 0)),
                 int(progress.get("copied", 0)), int(progress.get("deleted", 0)),
                 int(progress.get("failed", 0)))
-            cur = progress.get("current")
-            if cur:
-                base += "  当前：" + os.path.basename(str(cur))
+        cur = progress.get("current")
+        if cur:
+            base += "  当前：" + os.path.basename(str(cur))
+        if progress.get("bytes_total"):
+            base += "  %.1f / %.1f MB" % (
+                float(progress.get("bytes_done", 0)) / 1048576.0,
+                float(progress.get("bytes_total", 0)) / 1048576.0)
             if status == "stopping":
                 base += "（正在停止…）"
             return base
@@ -1026,7 +1094,7 @@ class SyncTab(object):
         jrow = ttkbootstrap.Frame(pg)
         jrow.grid(row=0, column=0, columnspan=3, sticky="ew", padx=6, pady=(4, 0))
         ttkbootstrap.Label(jrow, text="同步任务").pack(side="left")
-        self.sync_job_combo = ttk.Combobox(jrow, state="readonly", width=22)
+        self.sync_job_combo = ttk.Combobox(jrow, state="readonly", width=16)
         self.sync_job_combo.pack(side="left", padx=(4, 8))
         self.sync_job_combo.bind("<<ComboboxSelected>>", self._on_job_select)
         self.sync_job_new_btn = ttkbootstrap.Button(
@@ -1041,22 +1109,41 @@ class SyncTab(object):
             jrow, text="删除", command=self._on_job_delete,
             bootstyle="secondary-outline")
         self.sync_job_delete_btn.pack(side="left")
-        self.sync_sched_btn = ttkbootstrap.Button(
-            jrow, text="加入定时任务", command=self._on_schedule_sync,
+        self.sync_jobs_manage_btn = ttkbootstrap.Button(
+            jrow, text="管理…", command=self._on_jobs_manage,
             bootstyle="secondary-outline")
-        self.sync_sched_btn.pack(side="left", padx=(8, 0))
+        self.sync_jobs_manage_btn.pack(side="left", padx=(3, 0))
+        self.sync_sched_btn = ttkbootstrap.Button(
+            jrow, text="定时…", command=self._on_schedule_sync,
+            bootstyle="secondary-outline")
+        self.sync_sched_btn.pack(side="left", padx=(4, 0))
         self.sync_realtime_btn = ttkbootstrap.Button(
-            jrow, text="开始实时监控", command=self._on_realtime,
+            jrow, text="实时监控", command=self._on_realtime,
             bootstyle="secondary-outline")
         self.sync_realtime_btn.pack(side="left", padx=(4, 0))
+        # 列表仍是"当前选中项"的唯一模型（Web 替身也靠它）；Tk 档画成左右并排的卡片
         self.sync_pairs_list = tk.Listbox(
             pg, height=2, exportselection=False, activestyle="none",
             relief="flat", borderwidth=0, highlightthickness=1)
-        self.sync_pairs_list.grid(row=1, column=0, sticky="ew", padx=(6, 4), pady=4)
+        self.sync_pair_canvas = tk.Canvas(
+            pg, height=84, relief="flat", borderwidth=0, highlightthickness=1,
+            highlightbackground="#dfe3e8", highlightcolor="#dfe3e8")
+        self.sync_pair_canvas.grid(row=1, column=0, sticky="ew", padx=(6, 4), pady=4)
+        self._pair_cards_inner = tk.Frame(self.sync_pair_canvas)
+        self._pair_cards_window = self.sync_pair_canvas.create_window(
+            (0, 0), window=self._pair_cards_inner, anchor="nw")
         self._pair_sb = ttkbootstrap.Scrollbar(pg, orient="vertical",
-                                               command=self.sync_pairs_list.yview)
+                                               command=self.sync_pair_canvas.yview)
         self._pair_sb.grid(row=1, column=1, sticky="ns", pady=4)
-        self.sync_pairs_list.configure(yscrollcommand=self._pair_sb.set)
+        self.sync_pair_canvas.configure(yscrollcommand=self._pair_sb.set)
+        self._pair_cards_inner.bind(
+            "<Configure>",
+            lambda e: self.sync_pair_canvas.configure(
+                scrollregion=self.sync_pair_canvas.bbox("all")))
+        self.sync_pair_canvas.bind(
+            "<Configure>",
+            lambda e: self.sync_pair_canvas.itemconfigure(
+                self._pair_cards_window, width=e.width))
         pbtns = ttkbootstrap.Frame(pg)
         pbtns.grid(row=1, column=2, sticky="ne", padx=6, pady=4)
         self.sync_add_pair_btn = ttkbootstrap.Button(
@@ -1154,27 +1241,43 @@ class SyncTab(object):
         top.grid(row=0, column=0, columnspan=2, sticky="ew", padx=6, pady=(4, 0))
         ttkbootstrap.Label(top, text="分类筛选").pack(side="left")
         self.sync_category_filter = ttk.Combobox(
-            top, state="readonly", width=18,
+            top, state="readonly", width=16,
             values=["全部"] + [R.CATEGORY_LABELS[c] for c in R.CATEGORIES])
         self.sync_category_filter.set("全部")
-        self.sync_category_filter.pack(side="left", padx=(4, 8))
+        self.sync_category_filter.pack(side="left", padx=(4, 6))
         self.sync_category_filter.bind("<<ComboboxSelected>>", self._on_category_change)
+        ttkbootstrap.Checkbutton(
+            top, text="只看差异", variable=self._tk_only_diff,
+            command=self._on_tk_filter_change,
+            bootstyle="round-toggle").pack(side="left", padx=(0, 6))
+        ttkbootstrap.Label(top, text="搜索").pack(side="left")
+        self._tk_search_entry = ttkbootstrap.Entry(
+            top, textvariable=self._tk_search, width=10)
+        self._tk_search_entry.pack(side="left", padx=(4, 6))
+        self._tk_search_entry.bind("<KeyRelease>", lambda e: self._on_tk_filter_change())
+        ttkbootstrap.Label(top, text="排序").pack(side="left")
+        self._tk_sort_combo = ttk.Combobox(
+            top, state="readonly", width=11, values=_TK_SORT_VALUES)
+        self._tk_sort_combo.set(_TK_SORT_VALUES[0])
+        self._tk_sort_combo.pack(side="left", padx=(4, 6))
+        self._tk_sort_combo.bind("<<ComboboxSelected>>", self._on_tk_sort_change)
+        self.sync_expand_all_btn = ttkbootstrap.Button(
+            top, text="全部折叠", command=self._on_tk_expand_toggle,
+            bootstyle="secondary-outline")
+        self.sync_expand_all_btn.pack(side="left")
         self.sync_prev_page_btn = ttkbootstrap.Button(
             top, text="上一页", command=lambda: self._page_step(-1),
             bootstyle="secondary-outline")
-        self.sync_prev_page_btn.pack(side="left")
         self.sync_next_page_btn = ttkbootstrap.Button(
             top, text="下一页", command=lambda: self._page_step(+1),
             bootstyle="secondary-outline")
-        self.sync_next_page_btn.pack(side="left", padx=(4, 0))
-        ttkbootstrap.Label(top, textvariable=self._page_var).pack(side="left", padx=(8, 0))
         self.sync_export_plan_btn = ttkbootstrap.Button(
             top, text="导出 CSV", command=self._on_export_plan,
             bootstyle="secondary-outline")
         self.sync_export_plan_btn.pack(side="right")
 
         self.sync_plan_list = tk.Listbox(
-            sg, height=6, exportselection=False, activestyle="none",
+            sg, height=4, exportselection=False, activestyle="none",
             relief="flat", borderwidth=0, highlightthickness=1)
         self.sync_plan_list.grid(row=1, column=0, sticky="nsew", padx=(6, 4), pady=4)
         sg.rowconfigure(1, weight=1)
@@ -1182,6 +1285,7 @@ class SyncTab(object):
                                                command=self.sync_plan_list.yview)
         self._plan_sb.grid(row=1, column=1, sticky="ns", padx=(0, 6), pady=4)
         self.sync_plan_list.configure(yscrollcommand=self._plan_sb.set)
+        self.sync_plan_list.bind("<Button-1>", self._on_plan_click)
         self.sync_plan_list.bind("<Double-Button-1>", self._on_plan_double_click)
         self.sync_summary_label = ttkbootstrap.Label(
             sg, textvariable=self._summary_var, anchor="w")
@@ -1213,6 +1317,186 @@ class SyncTab(object):
         self.sync_pairs_list.delete(0, "end")
         for p in self._active_job().get("pairs", []):
             self.sync_pairs_list.insert("end", self._pair_line(p))
+        self._refresh_pair_cards()
+
+    # ---------- 目录对卡片（Tk 档；Web 档由页面自己的卡片渲染） ----------
+
+    def _refresh_pair_cards(self):
+        if not self._built or hasattr(self.sync_pairs_list, "_kind"):
+            return
+        inner = self._pair_cards_inner
+        for ch in inner.winfo_children():
+            ch.destroy()
+        pairs = self._active_job().get("pairs", [])
+        sel = set(self.sync_pairs_list.curselection())
+        if not pairs:
+            tk.Label(inner, text="还没有目录对：点右上角「添加目录对…」。",
+                     bg="#ffffff", fg="#7e8081").pack(anchor="w", padx=8, pady=12)
+        for i, p in enumerate(pairs):
+            bg = "#f0f7ff" if i in sel else "#fbfcfe"
+            card = tk.Frame(inner, bg=bg, highlightthickness=1,
+                            highlightbackground="#7aa7e6" if i in sel else "#dfe6ee")
+            card.pack(fill="x", padx=2, pady=2)
+            hdr = tk.Frame(card, bg=bg)
+            hdr.pack(fill="x")
+            idx_lbl = tk.Label(hdr, text="目录对 %d" % (i + 1), bg=bg,
+                               fg="#343a40", font=("Segoe UI", 9, "bold"))
+            idx_lbl.pack(side="left", padx=(6, 4), pady=(2, 0))
+            kind_lbl = tk.Label(
+                hdr, text="%s → %s" % (p["left"].get("kind", "").upper(),
+                                       p["right"].get("kind", "").upper()),
+                bg=bg, fg="#1f6ac0", font=("Segoe UI", 8))
+            kind_lbl.pack(side="left", pady=(2, 0))
+            for text, cmd, pad in (
+                    ("删除", lambda j=i: self._on_pair_card_delete(j), (2, 6)),
+                    ("编辑", lambda j=i: self._on_pair_card_edit(j), (2, 0)),
+                    ("⇄ 交换", lambda j=i: self._on_pair_swap(j), (2, 0))):
+                b = ttkbootstrap.Button(hdr, text=text, command=cmd,
+                                        bootstyle="secondary-outline", width=6 if text != "⇄ 交换" else 8)
+                b.pack(side="right", padx=pad, pady=(2, 0))
+            row = tk.Frame(card, bg=bg)
+            row.pack(fill="x", padx=6, pady=(2, 4))
+            for side, key in (("左", "left"), ("右", "right")):
+                ep = p.get(key) or {}
+                txt = "%s %s" % (side, ep.get("path") or "（未设置）")
+                lbl = tk.Label(row, text=txt, anchor="w", bg=bg, fg="#495057",
+                               font=("Consolas", 9))
+                lbl.pack(side="left", fill="x", expand=True)
+                lbl.bind("<Button-1>", lambda e, j=i: self._select_pair_index(j))
+            for w in (card, hdr, idx_lbl, kind_lbl):
+                w.bind("<Button-1>", lambda e, j=i: self._select_pair_index(j))
+        inner.update_idletasks()
+        try:
+            self.sync_pair_canvas.configure(
+                scrollregion=self.sync_pair_canvas.bbox("all"))
+        except Exception:
+            pass
+
+    def _select_pair_index(self, i):
+        try:
+            self.sync_pairs_list.selection_clear(0, "end")
+            self.sync_pairs_list.selection_set(i)
+            self.sync_pairs_list.activate(i)
+        except Exception:
+            pass
+        self._refresh_pair_cards()
+
+    def _on_pair_swap(self, i):
+        pairs = self._active_job().get("pairs", [])
+        if not (0 <= i < len(pairs)) or self._is_busy():
+            return
+        if not messagebox.askyesno(
+                "交换左右端",
+                "交换左右端后，这对目录的同步记录会被清空（下次要重新对比）。\n确定交换吗？"):
+            return
+        ok, msg = self.swap_pair(pairs[i]["id"])
+        if not ok:
+            messagebox.showerror("交换左右端", msg)
+
+    def _on_pair_card_edit(self, i):
+        self._select_pair_index(i)
+        self._on_edit_pair()
+
+    def _on_pair_card_delete(self, i):
+        self._select_pair_index(i)
+        self._on_remove_pair()
+
+    # ---------- 任务管理（Tk） ----------
+
+    def _on_jobs_manage(self):
+        top = tk.Toplevel(self.root)
+        top.title("同步任务管理")
+        top.transient(self.root)
+        top.grab_set()
+        frm = ttkbootstrap.Frame(top, padding=10)
+        frm.pack(fill="both", expand=True)
+        lb = tk.Listbox(frm, height=8, width=70, exportselection=False)
+        lb.pack(fill="both", expand=True)
+
+        def refresh():
+            lb.delete(0, "end")
+            for j in self.job_list():
+                lb.insert("end", "%s  ·  %s  ·  %d 对目录%s" % (
+                    j.get("name", ""),
+                    config.SYNC_VARIANT_LABELS.get(j.get("variant"), j.get("variant", "")),
+                    j.get("pairs", 0), "  [当前]" if j.get("active") else ""))
+            if lb.size() and not lb.curselection():
+                lb.selection_set(0)
+
+        def chosen():
+            s = lb.curselection()
+            if not s:
+                return None
+            jobs = self.job_list()
+            idx = int(s[0])
+            return jobs[idx] if 0 <= idx < len(jobs) else None
+
+        def do_switch():
+            j = chosen()
+            if j is None:
+                return
+            ok, msg = self.select_job(j["id"])
+            if not ok:
+                messagebox.showerror("切换同步任务", msg)
+                return
+            refresh()
+
+        def do_rename():
+            j = chosen()
+            if j is None:
+                return
+            name = simpledialog.askstring("重命名同步任务", "新任务名：",
+                                          initialvalue=j["name"], parent=top)
+            if name is None:
+                return
+            ok, msg = self.rename_job(j["id"], name)
+            if not ok:
+                messagebox.showerror("重命名同步任务", msg)
+                return
+            refresh()
+
+        def do_delete():
+            j = chosen()
+            if j is None:
+                return
+            if len(self.job_list()) <= 1:
+                messagebox.showinfo("删除同步任务", "至少保留一个同步任务")
+                return
+            if not messagebox.askyesno(
+                    "删除同步任务",
+                    "删除同步任务「%s」？\n\n它的目录对设置和同步记录会被删除（两端文件不受影响）。"
+                    % j.get("name", ""), parent=top):
+                return
+            ok, msg = self.delete_job(j["id"])
+            if not ok:
+                messagebox.showerror("删除同步任务", msg)
+                return
+            refresh()
+
+        def do_new():
+            name = simpledialog.askstring("新建同步任务", "任务名：", parent=top)
+            if name is None:
+                return
+            ok, msg = self.new_job(name)
+            if not ok:
+                messagebox.showerror("新建同步任务", msg)
+                return
+            refresh()
+
+        btns = ttkbootstrap.Frame(frm)
+        btns.pack(fill="x", pady=(8, 0))
+        ttkbootstrap.Button(btns, text="切换", command=do_switch,
+                            bootstyle="primary").pack(side="left")
+        ttkbootstrap.Button(btns, text="重命名…", command=do_rename,
+                            bootstyle="secondary-outline").pack(side="left", padx=(4, 0))
+        ttkbootstrap.Button(btns, text="删除", command=do_delete,
+                            bootstyle="secondary-outline").pack(side="left", padx=(4, 0))
+        ttkbootstrap.Button(btns, text="新建…", command=do_new,
+                            bootstyle="secondary-outline").pack(side="left", padx=(4, 0))
+        ttkbootstrap.Button(btns, text="关闭", command=top.destroy,
+                            bootstyle="secondary-outline").pack(side="right")
+        refresh()
+        top.wait_window(top)
 
     def _selected_pair(self):
         sel = self.sync_pairs_list.curselection()
@@ -1691,43 +1975,267 @@ class SyncTab(object):
         if label == "全部":
             self._page_category = ""
         else:
-            code = {v: k for k, v in R.CATEGORY_LABELS.items()}.get(label, "")
-            self._page_category = code
+            self._page_category = {v: k for k, v in R.CATEGORY_LABELS.items()}.get(label, "")
+        if self._page_category == "equal" and bool(self._tk_only_diff.get()):
+            self._tk_only_diff.set(False)
         self._page_offset = 0
         self._refresh_plan_view()
 
-    def _page_step(self, delta):
-        page = self.plan_page(self._page_offset, self._page_size,
-                              self._page_category)
-        total = page.get("total", 0)
-        new_off = self._page_offset + delta * self._page_size
-        new_off = max(0, new_off)
-        if new_off >= total:
-            return
-        self._page_offset = new_off
+    def _on_tk_filter_change(self):
+        self._page_offset = 0
         self._refresh_plan_view()
+
+    def _on_tk_sort_change(self, _event=None):
+        label = (self._tk_sort_combo.get() or _TK_SORT_VALUES[0]).strip()
+        self._tk_sort_dir = -1 if label.endswith("↓") else 1
+        base = label[:-2].strip() if label.endswith(("↑", "↓")) else label
+        self._tk_sort_key = _TK_SORT_KEYS.get(base, "name")
+        self._refresh_plan_view()
+
+    def _on_tk_expand_toggle(self):
+        if self._tk_collapsed:
+            self._tk_collapsed = set()
+        else:
+            self._tk_collapsed = set(self._tk_all_dir_keys)
+        self._refresh_plan_view()
+
+    def _page_step(self, delta):
+        """Web 版已改成一页加载；Tk 隐藏的翻页按钮保留为 no-op。"""
+        return
+
+    def _load_all_plan_rows(self, cap=3000):
+        rows = []
+        total = 0
+        off = 0
+        while len(rows) < cap:
+            page = self.plan_page(off, 1000, self._page_category)
+            if not page or page.get("ok") is False:
+                break
+            chunk = page.get("rows") or []
+            total = int(page.get("total") or 0)
+            rows.extend(chunk)
+            off += len(chunk)
+            if not chunk or len(rows) >= total:
+                break
+        return rows, total
+
+    def _tk_sort_files(self, files):
+        key = self._tk_sort_key
+        rev = self._tk_sort_dir < 0
+
+        def val(d):
+            if key == "name":
+                return os.path.basename(str(d.get("rel") or "")).lower()
+            if key == "left":
+                v = d.get("l_size")
+                return -1 if v is None else int(v)
+            if key == "right":
+                v = d.get("r_size")
+                return -1 if v is None else int(v)
+            if key == "status":
+                return str(d.get("category_label") or d.get("category") or "")
+            return ""
+
+        try:
+            files.sort(key=val, reverse=rev)
+        except Exception:
+            files.sort(key=lambda d: str(d.get("rel") or ""))
+
+    def _tk_build_tree(self, rows, pairs):
+        """把计划行按 pair → 目录 → 文件 分组；返回 (entries, all_dir_keys)。"""
+        roots = {}
+        for d in rows:
+            pid = d.get("pair_id") or ""
+            root = roots.get(pid)
+            if root is None:
+                root = {"children": {}, "files": [], "stats": {}}
+                roots[pid] = root
+            parts = str(d.get("rel") or "").split("/")
+            node = root
+            for i in range(len(parts) - 1):
+                nm = parts[i]
+                ch = node["children"].get(nm)
+                if ch is None:
+                    ch = {"name": nm, "path": "/".join(parts[:i + 1]),
+                          "children": {}, "files": [], "stats": {}}
+                    node["children"][nm] = ch
+                node = ch
+            node["files"].append(d)
+
+        def fin(node):
+            st = {"count": 0, "diff": 0, "conflict": 0, "delete": 0}
+            for d in node["files"]:
+                st["count"] += 1
+                if d.get("category") != "equal":
+                    st["diff"] += 1
+                if d.get("category") in ("conflict", "time_unknown"):
+                    st["conflict"] += 1
+                if d.get("action") in ("delete_l", "delete_r"):
+                    st["delete"] += 1
+            for ch in node["children"].values():
+                c = fin(ch)
+                for k in st:
+                    st[k] += c[k]
+            node["stats"] = st
+            return st
+
+        pair_order = {p.get("id"): i for i, p in enumerate(pairs)}
+        ordered_pids = sorted(roots.keys(),
+                              key=lambda pid: pair_order.get(pid, 999))
+        entries = []
+        all_keys = set()
+
+        def flatten(node, depth, pid):
+            dirs = sorted(node["children"].values(),
+                          key=lambda x: x["name"].lower())
+            files = list(node["files"])
+            self._tk_sort_files(files)
+            for ch in dirs:
+                key = pid + ":" + ch["path"]
+                all_keys.add(key)
+                entries.append({"type": "dir", "key": key, "depth": depth,
+                                "label": ch["name"], "stats": ch["stats"]})
+                if key not in self._tk_collapsed:
+                    flatten(ch, depth + 1, pid)
+            for d in files:
+                entries.append({"type": "file", "row": d, "depth": depth})
+
+        for pid in ordered_pids:
+            root = roots[pid]
+            fin(root)
+            show_pair = len(pairs) > 1 or len(roots) > 1
+            if show_pair:
+                key = "pair:" + pid
+                all_keys.add(key)
+                idx = pair_order.get(pid)
+                label = "目录对 %d" % (idx + 1) if idx is not None else "目录对"
+                p = pairs[idx] if idx is not None and idx < len(pairs) else None
+                if p is not None:
+                    label += "：%s → %s" % (self._endpoint_text(p.get("left") or {}),
+                                           self._endpoint_text(p.get("right") or {}))
+                entries.append({"type": "pair", "key": key, "depth": 0,
+                                "label": label, "stats": root["stats"]})
+                if key not in self._tk_collapsed:
+                    flatten(root, 1, pid)
+            else:
+                flatten(root, 0, pid)
+        return entries, all_keys
+
+    @staticmethod
+    def _tk_stats_text(st):
+        parts = ["%d 项不同，%d 项" % (st.get("diff", 0), st.get("count", 0))]
+        if st.get("conflict"):
+            parts.append("%d 冲突" % st["conflict"])
+        if st.get("delete"):
+            parts.append("%d 删除" % st["delete"])
+        return "，".join(parts)
+
+    def _on_plan_click(self, event):
+        try:
+            idx = int(self.sync_plan_list.nearest(event.y))
+        except Exception:
+            return
+        if 0 <= idx < len(self._page_rows):
+            row = self._page_rows[idx]
+            if isinstance(row, dict) and "_folder_key" in row:
+                key = row["_folder_key"]
+                if key in self._tk_collapsed:
+                    self._tk_collapsed.discard(key)
+                else:
+                    self._tk_collapsed.add(key)
+                self._refresh_plan_view()
 
     def _refresh_plan_view(self):
         if not self._built:
             return
-        page = self.plan_page(self._page_offset, self._page_size,
-                              self._page_category)
-        rows = page.get("rows") or []
-        self._page_rows = rows
+        if hasattr(self.sync_plan_list, "_kind"):
+            # Web 替身：只维护 Listbox 模型（Web 页面用 /api/sync/plan 自己渲染）
+            page = self.plan_page(self._page_offset, self._page_size,
+                                  self._page_category)
+            rows = page.get("rows") or []
+            self._page_rows = rows
+            self.sync_plan_list.delete(0, "end")
+            for d in rows:
+                line = "[%s] %s  →  %s" % (
+                    d.get("category_label", ""), d.get("rel", ""),
+                    d.get("action_label", ""))
+                if d.get("can_resolve") and d.get("action") == R.ACT_MANUAL:
+                    line += "（双击选择处理方式）"
+                if d.get("error"):
+                    line += "  ✖ " + str(d.get("error"))[:120]
+                self.sync_plan_list.insert("end", line)
+            return
+
+        rows, total = self._load_all_plan_rows()
+        q = str(self._tk_search.get() or "").strip().lower()
+        sel_rows = [d for d in rows
+                    if not (bool(self._tk_only_diff.get())
+                            and d.get("category") == "equal")]
+        if q:
+            sel_rows = [d for d in sel_rows
+                        if q in str(d.get("rel") or "").lower()]
+        entries, all_keys = self._tk_build_tree(sel_rows, self.pairs())
+        self._tk_all_dir_keys = all_keys
+        self._tk_collapsed = set(self._tk_collapsed) & all_keys
+        self._page_rows = []
         self.sync_plan_list.delete(0, "end")
-        for d in rows:
-            line = "[%s] %s  →  %s" % (
-                d.get("category_label", ""), d.get("rel", ""),
-                d.get("action_label", ""))
-            if d.get("can_resolve") and d.get("action") == R.ACT_MANUAL:
-                line += "（双击选择处理方式）"
-            if d.get("error"):
-                line += "  ✖ " + str(d.get("error"))[:120]
-            self.sync_plan_list.insert("end", line)
-        total = page.get("total", 0)
-        pages = max(1, (total + self._page_size - 1) // self._page_size)
-        cur = (self._page_offset // self._page_size) + 1 if total else 0
-        self._page_var.set("第 %d/%d 页（共 %d 条）" % (cur, pages, total))
+        running = False
+        current = ""
+        try:
+            with self._lock:
+                running = self._status in ("running", "stopping")
+                current = str(self._progress.get("current") or "")
+        except Exception:
+            pass
+        for e in entries:
+            row = e.get("row")
+            if row is not None:
+                icon, cls = _tk_act_meta(row)
+                color = _TK_ACT_COLORS.get(cls, "#495057")
+                lsz = "—" if row.get("l_size") is None else "%s" % _fmt_size(row.get("l_size"))
+                rsz = "—" if row.get("r_size") is None else "%s" % _fmt_size(row.get("r_size"))
+                mark = ""
+                st = row.get("status")
+                if st in ("done", "failed", "skipped"):
+                    mark = {"done": "✓", "failed": "✖", "skipped": "–"}[st]
+                elif running and current and current == row.get("rel"):
+                    mark = "…"
+                line = "%s%s %s   %s / %s   %s   [%s]%s" % (
+                    "   " * e["depth"], icon,
+                    os.path.basename(str(row.get("rel") or "")), lsz, rsz,
+                    row.get("action_label") or row.get("action") or "",
+                    row.get("category_label") or row.get("category") or "",
+                    ("  " + mark) if mark else "")
+                self.sync_plan_list.insert("end", line)
+                idx = self.sync_plan_list.size() - 1
+                try:
+                    self.sync_plan_list.itemconfig(
+                        idx, foreground=color,
+                        background=("#f0f7ff" if mark == "…" else "#ffffff"))
+                except Exception:
+                    pass
+                self._page_rows.append(row)
+            else:
+                mark = "▸" if e["key"] in self._tk_collapsed else "▾"
+                line = "%s%s %s   (%s)" % (
+                    "   " * e["depth"], mark, e.get("label", ""),
+                    self._tk_stats_text(e.get("stats") or {}))
+                self.sync_plan_list.insert("end", line)
+                idx = self.sync_plan_list.size() - 1
+                try:
+                    self.sync_plan_list.itemconfig(
+                        idx, foreground="#343a40", background="#f4f7fa")
+                except Exception:
+                    pass
+                self._page_rows.append({"_folder_key": e["key"]})
+        more = "（上限 3000，已显示 %d / %d 条）" % (len(rows), total) \
+            if total > len(rows) else "共 %d 条" % total
+        self._page_var.set("%s · 当前显示 %d 条" % (more, len(sel_rows)))
+        try:
+            self.sync_expand_all_btn.configure(
+                text=("展开全部" if self._tk_collapsed else "全部折叠"))
+        except Exception:
+            pass
 
     # ---------- 轮询 ----------
 
@@ -1854,13 +2362,13 @@ class SyncTab(object):
                       self.sync_remove_pair_btn):
                 self._set_enabled(b, st.get("can_edit"))
             for b in (self.sync_job_new_btn, self.sync_job_saveas_btn,
-                      self.sync_job_delete_btn):
+                      self.sync_job_delete_btn, self.sync_jobs_manage_btn):
                 self._set_enabled(b, st.get("can_edit"))
             self._set_enabled(self.sync_sched_btn, st.get("can_edit"))
             self._set_enabled(self.sync_realtime_btn, st.get("can_realtime"))
             try:
                 self.sync_realtime_btn.configure(
-                    text=("停止实时监控" if st.get("realtime") else "开始实时监控"))
+                    text=("停止监控" if st.get("realtime") else "开始监控"))
             except Exception:
                 pass
             try:
@@ -1873,12 +2381,21 @@ class SyncTab(object):
             pct = 0.0
             if status in ("running", "stopping") and prog.get("total"):
                 pct = 100.0 * float(prog.get("done", 0)) / max(1, int(prog["total"]))
+                if prog.get("bytes_total"):
+                    pct = 100.0 * float(prog.get("bytes_done", 0)) / max(
+                        1, int(prog["bytes_total"]))
             elif prog.get("phase") == "cleanup" and prog.get("total"):
                 pct = 100.0 * float(prog.get("done", 0)) / max(1, int(prog["total"]))
             try:
                 self.sync_progress.configure(value=pct)
             except Exception:
                 pass
+            # 运行中：每 ~0.8 秒重画当前列表，让每行显示完成/失败/跳过/当前高亮
+            if status in ("running", "stopping") and not hasattr(self.sync_plan_list, "_kind"):
+                now = time.time()
+                if now - self._tk_last_plan_refresh > 0.8:
+                    self._tk_last_plan_refresh = now
+                    self._refresh_plan_view()
         except Exception:                   # noqa: BLE001 —— 轮询绝不能让界面停摆
             pass
         try:
