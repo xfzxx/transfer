@@ -14,6 +14,7 @@ r"""同步引擎（FreeFileSync 式）—— 不碰 Tk/Web，只做 IO + 编排�
 """
 
 import contextlib
+import ctypes
 import datetime
 import errno
 import hashlib
@@ -92,6 +93,23 @@ def _file_id_of(st):
     if not ino:
         return None
     return "%d:%d" % (getattr(st, "st_dev", 0) or 0, ino)
+
+
+def _is_network_path(path):
+    """UNC 或映射的网络驱动器（GetDriveTypeW == DRIVE_REMOTE）→ True。
+    网络盘上逐文件 os.stat 的延迟极高（一次一个 SMB 往返），file id 要跳过按需补。"""
+    try:
+        p = str(path or "")
+        if p.startswith("\\\\") or p.startswith("//"):
+            return True
+        if os.name == "nt":
+            drive, _rest = os.path.splitdrive(p)
+            if drive:
+                return int(ctypes.windll.kernel32.GetDriveTypeW(
+                    (drive + "\\"))) == 4
+    except Exception:
+        pass
+    return False
 
 
 class ScanResult(object):
@@ -366,6 +384,8 @@ class LocalEndpoint(object):
     def __init__(self, ep):
         self.root = os.path.abspath(ep.get("path") or "")
         self.profile = ""
+        # UNC / 映射网络盘：扫描可并行，但跳过逐文件 file id 的 os.stat（SMB 往返太贵）
+        self.fs_remote = _is_network_path(self.root)
 
     def describe(self):
         return "本地 " + self.root
@@ -396,6 +416,8 @@ class LocalEndpoint(object):
 
     def scan(self, flt=None, stop_event=None, progress=None, workers=1):
         """递归扫描本地目录。不跟随符号链接/目录联接；保留名跳过。"""
+        if workers and int(workers) > 1 and self.fs_remote:
+            return _scan_parallel(self, flt, stop_event, progress, workers)
         res = ScanResult()
         root = self.root
         stack = [(root, "")]
@@ -1008,6 +1030,35 @@ def _scan_chunk(ep, rel_dir, flt):
     links = 0
     entries = []
     subdirs = []
+    if ep.kind == "local":
+        with os.scandir(ep.child_path(rel_dir)) as it:
+            des = list(it)
+        for de in des:
+            name = de.name
+            if R.is_reserved_name(name):
+                reserved += 1
+                continue
+            rel = name if not rel_dir else rel_dir + "/" + name
+            try:
+                if de.is_symlink():
+                    links += 1
+                    continue
+                if de.is_dir(follow_symlinks=False):
+                    if _is_junction(de.path):
+                        links += 1
+                        continue
+                    subdirs.append(rel)
+                    continue
+                if not de.is_file(follow_symlinks=False):
+                    continue
+                st = de.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if (flt is not None
+                    and not R.passes_filter(rel, st.st_size, int(st.st_mtime), flt)):
+                continue
+            entries.append((rel, st.st_size, int(st.st_mtime), "s"))
+        return entries, subdirs, reserved, links
     if ep.kind == "ftp":
         files, dirs = ep._get_conn().list_dir_strict(ep._abs(rel_dir))
         for name, size, _mraw, mnorm, mprec in files:
@@ -1544,7 +1595,7 @@ class SyncEngine(object):
 
     @staticmethod
     def _fill_side_file_ids(ep, res, baseline, side):
-        if getattr(ep, "kind", "") != "local":
+        if getattr(ep, "kind", "") != "local" or getattr(ep, "fs_remote", False):
             return
         for rel, e in res.files.items():
             row = baseline.get(rel)

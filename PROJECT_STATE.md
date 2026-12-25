@@ -255,6 +255,10 @@
 > **【Web 状态即时推送 · 2026-12-25 · v2.7.8】**：`WebBridge._state_wakeup` 事件；
 > SSE 循环改 `wait(0.3)`，`SyncTab._notify_state()` 在对比/同步状态变化时 set；
 > 908 文件演示点击→新计划 0.43s→0.31s。Tk tick 仍 250ms；覆盖类原生复制试做后因更慢（30s vs 25s）已回退。
+>
+> **【网络盘扫描 · 2026-12-25 · v2.7.9】**：`_is_network_path`（UNC/映射盘）；
+> 网络盘侧跳过逐文件 file id 的 os.stat；网络盘本地目录用 `_scan_parallel` 并行列举。
+> 本机模拟 `fs_remote=True` 测试通过；无真实 SMB 环境测速。
 
 ### 0.2 铁规（**判据真在守它，不是口号**）
 

@@ -825,3 +825,36 @@ def test_version_retention_cleans_only_old_stamps(tmp_path):
     assert res.versions_purged >= 1
     assert not (vdir / old_name).exists()
     assert (vdir / new_name).is_dir()
+
+
+# ===================== 网络盘（UNC/映射盘）扫描 =====================
+
+def test_is_network_path_detection(tmp_path):
+    assert sync_core._is_network_path(r"\\server\share\dir") is True
+    assert sync_core._is_network_path("//server/share") is True
+    assert sync_core._is_network_path(str(tmp_path)) is False
+
+
+def test_local_scan_parallel_for_remote_fs(tmp_path):
+    env = Env(tmp_path)
+    write(env.left / "a" / "f1.dcm", b"1", 1000)
+    write(env.left / "b" / "f2.dcm", b"22", 1001)
+    ep = sync_core.LocalEndpoint({"kind": "local", "path": str(env.left)})
+    ep.fs_remote = True
+    res = ep.scan(workers=3)
+    assert set(res.files) == {"a/f1.dcm", "b/f2.dcm"}
+    assert res.files["b/f2.dcm"].size == 2
+    assert {"a", "b"} <= res.dirs
+
+
+def test_remote_fs_side_skips_file_id_stat(tmp_path, monkeypatch):
+    env = Env(tmp_path)
+    write(env.left / "a.dcm", b"A", 1000)
+    ep = sync_core.LocalEndpoint({"kind": "local", "path": str(env.left)})
+    ep.fs_remote = True
+    calls = []
+    monkeypatch.setattr(ep, "fill_file_id", lambda e: calls.append(e.rel))
+    res = ep.scan()
+    sync_core.SyncEngine._fill_side_file_ids(ep, res, {}, "l")
+    assert calls == []
+    assert res.files["a.dcm"].file_id is None

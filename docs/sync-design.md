@@ -1022,3 +1022,36 @@ web_kit 替身层限制：仍用 Listbox，不引入 Treeview）：
 
 - Tk 的 `_TICK_MS` 仍是 250ms（没有改成事件唤醒）；超大计划仍会受 Tk Listbox 重画限制。
 - 计划段 CPU 瓶颈（扫描 / SQLite 基线读取 / Python 循环）不是这次改动的目标。
+
+---
+
+## 24. 网络盘（UNC / 映射盘）扫描卡慢（2026-12-25，v2.7.9）
+
+用户反馈别的电脑（v2.7.8，右端是网络盘）扫描右端卡住、整体很慢。本地扫描路径对网络盘有两个
+系统性劣势：
+
+1. `_fill_side_file_ids` 对本地端每个新增/改动文件做 `os.stat` 取 file id；在 SMB 上每次 stat 都是
+   一个网络往返。首次同步基线为空 → 右端每个文件都 stat，看起来像卡死。
+2. 本地扫描是串行 `os.scandir`；在 SMB 上每个目录的列举也有往返，目录多时延迟叠加。
+
+### 24.1 改动
+
+- 新 `_is_network_path(path)`：`\\\\`/`//` 前缀，或 Windows `GetDriveTypeW` == `DRIVE_REMOTE`（映射盘）。
+- `LocalEndpoint.fs_remote` 标记；网络盘侧 **跳过 `_fill_side_file_ids` 的逐文件 os.stat**（file_id 留空；
+  重命名检测仍按大小+mtime→内容哈希工作，不依赖 file id）。
+- 网络盘侧的本地扫描复用 `_scan_parallel`（`_scan_chunk` 增加 local 分支：线程池并行 `os.scandir` 子目录，
+  仍不跟随符号链接/junction，保留原过滤与保留名逻辑）。
+- 固定本地磁盘不受影响（仍单线程扫描、仍按需取 file id）。
+
+### 24.2 验证
+
+- 新增 3 测试：UNC 路径识别、`fs_remote=True` 时本地并行扫描、网络盘侧不调用 `fill_file_id`；
+  本地同步测试 45 例通过
+- 说明：只在本机模拟 `fs_remote=True` + 临时目录验证并行路径；没有真实 SMB/UNC 环境做端到端测速
+
+### 24.3 边界
+
+- 如果网络盘本身不可达/断线，`os.scandir` 仍会在系统调用里阻塞无法被 Stop 打断（Windows SMB 超时），
+  这不是本次改动能消除的；先把网络盘连上或临时选本地目录。
+- 并行扫描受「并发(扫描/复制)」控制（默认 2，最多 4 条扫描线程）；如果服务器/网络盘怕并发，可设 1。
+- 网络盘侧 file id 为空，重命名检测退化为大小+mtime+内容哈希（本地固定盘仍用 file id）。
