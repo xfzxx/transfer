@@ -160,7 +160,7 @@ def test_sync_state_table_and_index_exist(tmp_path):
         conn.close()
 
 
-def test_migrate_v3_to_v4(tmp_path):
+def test_migrate_v3_to_v5(tmp_path):
     db_path = str(tmp_path / "v3.db")
     conn = sqlite3.connect(db_path)
     try:
@@ -173,10 +173,29 @@ def test_migrate_v3_to_v4(tmp_path):
     db.ensure_schema()
     with sqlite3.connect(db_path) as c:
         ver = c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0]
-    assert ver == "4"
+    assert ver == "5"
     db.apply_sync_state_ops("p-1", upserts=[{"rel_path": "a/b.bin", "l_size": 1,
                                              "r_size": 1, "l_mtime": 10, "r_mtime": 10}])
     assert "a/b.bin" in db.load_sync_state("p-1")
+
+
+def test_migrate_v4_to_v5_adds_file_id_columns(tmp_path):
+    db_path = str(tmp_path / "v4.db")
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(config._SCHEMA_DDL)
+        conn.execute("ALTER TABLE sync_state DROP COLUMN l_file_id")
+        conn.execute("ALTER TABLE sync_state DROP COLUMN r_file_id")
+        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version','4')")
+        conn.commit()
+    finally:
+        conn.close()
+    db = state_db.TransferStateDB(db_path)
+    db.ensure_schema()
+    with sqlite3.connect(db_path) as c:
+        ver = c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0]
+        cols = {r[1] for r in c.execute("PRAGMA table_info(sync_state)")}
+    assert ver == "5" and {"l_file_id", "r_file_id"} <= cols
 
 
 def test_sync_state_ops_roundtrip(tmp_path):

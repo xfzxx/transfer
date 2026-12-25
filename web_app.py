@@ -934,6 +934,10 @@ class WebBridge(object):
         if action == "sync_job_delete":
             ok, msg = app._sync.delete_job(payload.get("job_id") or None)
             return {"ok": bool(ok), "error": msg}
+        if action == "sync_browse_dirs":
+            return app._sync.browse_remote(
+                payload.get("kind") or "", payload.get("profile") or "",
+                payload.get("path") or "/")
         raise ValueError("未知语义动作：%r" % (action,))
 
     def _invoke(self, req):

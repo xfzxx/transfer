@@ -9,7 +9,6 @@ import sys
 import traceback
 
 import config
-import notify_win
 import state_db
 import sync_core
 
@@ -110,14 +109,6 @@ def run_sync_job(job_name):
     _log(job_name, "结束：%s（复制 %d / 删除 %d / 改名 %d / 跳过 %d / 失败 %d）" % (
         res.status, res.copied, res.deleted, res.renamed, res.skipped,
         res.failed))
-    try:
-        notify_win.notify(
-            "定时同步：" + job_name,
-            "复制 %d / 删除 %d / 失败 %d" % (
-                res.copied + res.renamed, res.deleted, res.failed),
-            error=(res.status != "done"))
-    except Exception:
-        pass
     if res.status == "done":
         return config.SCHEDULE_EXIT_OK
     if res.status in ("partial", "stopped"):

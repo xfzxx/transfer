@@ -314,7 +314,7 @@
         <span class="lbl">文件类型过滤</span>
         <input class="input grow" data-var="sync_file_filter" type="text" placeholder="如 .dcm,.txt" spellcheck="false">
         <button class="btn btn-outline" id="sync_custom_rules_btn">自定义规则…</button>
-        <button class="btn btn-outline" id="sync_filter_btn">高级过滤…</button>
+        <button class="btn btn-outline" id="sync_filter_btn">高级设置…</button>
       </div>
     </div>
 
@@ -623,14 +623,36 @@
   </div>
 </div>
 
+<!-- FTP/SFTP 远程目录浏览（同步页目录对用） -->
+<div class="modal" id="sync-remote-browser" hidden>
+  <div class="modal-box modal-box-sm">
+    <div class="modal-head">
+      <span id="srb-title">浏览远程目录</span>
+      <button class="btn btn-outline" id="srb-close">关闭</button>
+    </div>
+    <div class="row">
+      <span class="lbl">远程目录</span>
+      <input class="input grow" id="srb-path" type="text" spellcheck="false">
+      <button class="btn btn-outline" id="srb-go">转到</button>
+      <button class="btn btn-outline" id="srb-up">上级</button>
+    </div>
+    <ul class="list list-scroll" id="srb-list"></ul>
+    <p class="hint" id="srb-status"></p>
+    <div class="modal-foot">
+      <button class="btn btn-primary" id="srb-select">选择此目录</button>
+      <button class="btn btn-outline" id="srb-cancel">取消</button>
+    </div>
+  </div>
+</div>
+
 <!-- 高级过滤：通配符 / 大小 / 年龄 -->
 <div class="modal" id="sync-filter-form" hidden>
   <div class="modal-box modal-box-sm">
     <div class="modal-head">
-      <span>高级过滤</span>
+      <span>高级设置</span>
       <button class="btn btn-outline" id="sf-close">关闭</button>
     </div>
-    <p class="hint">通配符用逗号/分号分隔（如 *.tmp, cache/*），匹配相对路径、不区分大小写。大小单位 KB、年龄单位天；0 = 不限。年龄过滤遇到读不到修改时间的文件会跳过。</p>
+    <p class="hint">通配符用逗号/分号分隔（如 *.tmp, cache/*），匹配相对路径、不区分大小写。大小单位 KB、年龄单位天；0 = 不限。年龄过滤遇到读不到修改时间的文件会跳过。版本保留天数：超过这个天数的 .transfer_versions 版本目录会在同步成功后自动清理；0 = 不清理。</p>
     <div class="row">
       <span class="lbl">包含通配符</span>
       <input class="input grow" type="text" data-var="sync_include_patterns" spellcheck="false" placeholder="如 *.dcm, sub/*">
@@ -650,6 +672,10 @@
       <input class="input input-num" type="number" min="0" data-var="sync_min_age_days">
       <span class="lbl">最大年龄(天)</span>
       <input class="input input-num" type="number" min="0" data-var="sync_max_age_days">
+    </div>
+    <div class="row">
+      <span class="lbl">版本保留(天)</span>
+      <input class="input input-num" type="number" min="0" max="3650" data-var="sync_version_keep_days">
     </div>
     <p class="hint">改完直接关闭即可，下一次「对比」生效；扩展名过滤在主页面那一行。</p>
     <div class="modal-foot">

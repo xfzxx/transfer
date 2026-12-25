@@ -57,16 +57,25 @@ class PlanStaleError(SyncError):
 
 class Entry(object):
     """一次扫描得到的一个文件。mtime 统一为 epoch 秒（整数）。"""
-    __slots__ = ("rel", "size", "mtime", "precision")
+    __slots__ = ("rel", "size", "mtime", "precision", "file_id")
 
-    def __init__(self, rel, size, mtime, precision="s"):
+    def __init__(self, rel, size, mtime, precision="s", file_id=None):
         self.rel = rel
         self.size = int(size)
         self.mtime = None if mtime is None else int(mtime)
         self.precision = precision or "s"
+        self.file_id = file_id
 
     def side(self):
         return (self.size, self.mtime, self.precision)
+
+
+def _file_id_of(st):
+    """本地文件 id = st_dev:st_ino（NTFS 上是稳定文件索引）；拿不到返回 None。"""
+    ino = getattr(st, "st_ino", 0) or 0
+    if not ino:
+        return None
+    return "%d:%d" % (getattr(st, "st_dev", 0) or 0, ino)
 
 
 class ScanResult(object):
@@ -85,12 +94,14 @@ class PlanItem(object):
     __slots__ = ("pair_id", "rel", "category", "action", "reason",
                  "l_size", "l_mtime", "l_precision",
                  "r_size", "r_mtime", "r_precision",
+                 "l_file_id", "r_file_id",
                  "l_hash", "r_hash", "baseline_dirty", "choice", "status", "error",
                  "new_rel", "new_side")
 
     def __init__(self, pair_id, rel, category, action, reason="",
                  l_size=None, l_mtime=None, l_precision=None,
                  r_size=None, r_mtime=None, r_precision=None,
+                 l_file_id=None, r_file_id=None,
                  l_hash=None, r_hash=None, baseline_dirty=False):
         self.pair_id = pair_id
         self.rel = rel
@@ -103,6 +114,8 @@ class PlanItem(object):
         self.r_size = r_size
         self.r_mtime = r_mtime
         self.r_precision = r_precision
+        self.l_file_id = l_file_id
+        self.r_file_id = r_file_id
         self.l_hash = l_hash
         self.r_hash = r_hash
         self.baseline_dirty = bool(baseline_dirty)
@@ -133,6 +146,7 @@ class PlanItem(object):
             "reason": self.reason,
             "l_size": self.l_size, "l_mtime": self.l_mtime, "l_precision": self.l_precision,
             "r_size": self.r_size, "r_mtime": self.r_mtime, "r_precision": self.r_precision,
+            "l_file_id": self.l_file_id, "r_file_id": self.r_file_id,
             "status": self.status, "error": self.error,
             "choice": self.choice, "manual": self.action == R.ACT_MANUAL,
             "l_exists": self.l_size is not None,
@@ -146,16 +160,17 @@ class PlanItem(object):
 
 class SyncPlan(object):
     __slots__ = ("job_token", "job", "items", "pair_infos", "dirs_to_create",
-                 "baseline_gone", "counts", "action_counts", "created_at",
-                 "elapsed_s", "rev")
+                 "dirs_to_delete", "baseline_gone", "counts", "action_counts",
+                 "created_at", "elapsed_s", "rev")
 
     def __init__(self, job_token, job, items, pair_infos, dirs_to_create,
-                 baseline_gone, created_at, elapsed_s=0.0):
+                 baseline_gone, created_at, elapsed_s=0.0, dirs_to_delete=None):
         self.job_token = job_token
         self.job = job
         self.items = items
         self.pair_infos = pair_infos
         self.dirs_to_create = dirs_to_create
+        self.dirs_to_delete = dirs_to_delete or {}
         self.baseline_gone = baseline_gone
         self.created_at = created_at
         self.elapsed_s = elapsed_s
@@ -197,6 +212,7 @@ class SyncPlan(object):
             "pairs": list(self.pair_infos), "created_at": self.created_at,
             "elapsed_s": self.elapsed_s,
             "dirs_to_create": sum(len(v) for v in self.dirs_to_create.values()),
+            "dirs_to_delete": sum(len(v) for v in self.dirs_to_delete.values()),
             "rev": self.rev,
         }
 
@@ -224,8 +240,9 @@ class SyncPlan(object):
 
 class RunResult(object):
     __slots__ = ("status", "started_at", "finished_at", "total", "copied", "deleted",
-                 "skipped", "failed", "versioned", "dirs_created", "dirs_failed",
-                 "bytes_done", "bytes_total", "errors", "end_reason", "renamed")
+                 "skipped", "failed", "versioned", "dirs_created", "dirs_deleted", "dirs_failed",
+                 "bytes_done", "bytes_total", "errors", "end_reason", "renamed",
+                 "versions_purged")
 
     def __init__(self, total=0, bytes_total=0):
         self.status = "done"
@@ -235,10 +252,12 @@ class RunResult(object):
         self.copied = 0
         self.deleted = 0
         self.renamed = 0
+        self.versions_purged = 0
         self.skipped = 0
         self.failed = 0
         self.versioned = 0
         self.dirs_created = 0
+        self.dirs_deleted = 0
         self.dirs_failed = 0
         self.bytes_done = 0
         self.bytes_total = int(bytes_total)
@@ -251,8 +270,10 @@ class RunResult(object):
             "finished_at": self.finished_at, "total": self.total,
             "copied": self.copied, "deleted": self.deleted,
             "renamed": self.renamed,
+            "versions_purged": self.versions_purged,
             "skipped": self.skipped, "failed": self.failed,
             "versioned": self.versioned, "dirs_created": self.dirs_created,
+            "dirs_deleted": self.dirs_deleted,
             "dirs_failed": self.dirs_failed, "bytes_done": self.bytes_done,
             "bytes_total": self.bytes_total, "errors": list(self.errors),
             "end_reason": self.end_reason,
@@ -319,7 +340,7 @@ class LocalEndpoint(object):
             raise SyncError("读取文件属性失败：%s（%s）" % (p, e)) from e
         if not stat.S_ISREG(st.st_mode):
             return None
-        return Entry(rel, st.st_size, int(st.st_mtime), "s")
+        return Entry(rel, st.st_size, int(st.st_mtime), "s", _file_id_of(st))
 
     def scan(self, flt=None, stop_event=None, progress=None):
         """递归扫描本地目录。不跟随符号链接/目录联接；保留名跳过。"""
@@ -352,13 +373,15 @@ class LocalEndpoint(object):
                         continue
                     if not de.is_file(follow_symlinks=False):
                         continue
-                    st = de.stat(follow_symlinks=False)
+                    # ⚠️ Windows 上 DirEntry.stat() 的 st_ino 是 0；必须 os.stat 才有稳定 file id
+                    st = os.stat(de.path, follow_symlinks=False)
                 except OSError as e:
                     res.errors.append((rel, str(e)))
                     continue
                 if not R.passes_filter(rel, st.st_size, int(st.st_mtime), flt):
                     continue
-                res.files[rel] = Entry(rel, st.st_size, int(st.st_mtime), "s")
+                res.files[rel] = Entry(rel, st.st_size, int(st.st_mtime), "s",
+                                       _file_id_of(st))
                 count += 1
                 res.total_bytes += int(st.st_size)
                 if progress is not None and count % _SCAN_PROGRESS_EVERY == 0:
@@ -402,6 +425,28 @@ class LocalEndpoint(object):
         if parent:
             os.makedirs(parent, exist_ok=True)
         os.replace(src, dst)
+
+    def rmdir_rel(self, rel):
+        """删空目录；非空/不存在返回 False（不抛）。"""
+        try:
+            os.rmdir(self.child_path(rel))
+            return True
+        except OSError:
+            return False
+
+    def list_dir_strict(self, rel):
+        files, dirs = [], []
+        with os.scandir(self.child_path(rel)) as it:
+            for de in it:
+                if de.is_dir(follow_symlinks=False):
+                    dirs.append(de.name)
+                elif de.is_file(follow_symlinks=False):
+                    st = de.stat(follow_symlinks=False)
+                    files.append((de.name, st.st_size, int(st.st_mtime)))
+        return files, dirs
+
+    def delete_rel(self, rel):
+        os.remove(self.child_path(rel))
 
     def ensure_dir(self, rel_dir):
         if not rel_dir:
@@ -570,6 +615,20 @@ class FtpEndpoint(object):
         dst = self._abs(dst_rel)
         conn.ensure_remote_dir(dst.rpartition("/")[0])
         conn.rename(self._abs(src_rel), dst)
+
+    def rmdir_rel(self, rel):
+        try:
+            self._get_conn().rmdir(self._abs(rel))
+            return True
+        except Exception:
+            return False
+
+    def list_dir_strict(self, rel):
+        files, dirs = self._get_conn().list_dir_strict(self._abs(rel))
+        return [(n, s, mnorm) for n, s, _raw, mnorm, _prec in files], list(dirs)
+
+    def delete_rel(self, rel):
+        self._get_conn().delete_file(self._abs(rel))
 
     def ensure_dir(self, rel_dir):
         if rel_dir:
@@ -805,6 +864,27 @@ class SftpEndpoint(object):
         self._mkdirs(dst.rpartition("/")[0])
         sftp.rename(self._abs(src_rel), dst)
 
+    def rmdir_rel(self, rel):
+        try:
+            self._get_conn().rmdir(self._abs(rel))
+            return True
+        except Exception:
+            return False
+
+    def list_dir_strict(self, rel):
+        attrs = self._get_conn().listdir_attr(self._abs(rel))
+        files, dirs = [], []
+        for a in attrs:
+            mode = a.st_mode or 0
+            if stat.S_ISDIR(mode):
+                dirs.append(a.filename)
+            elif stat.S_ISREG(mode):
+                files.append((a.filename, a.st_size, a.st_mtime))
+        return files, dirs
+
+    def delete_rel(self, rel):
+        self._get_conn().remove(self._abs(rel))
+
     def put_local(self, local_path, rel, expected_size):
         sftp = self._get_conn()
         abs_path = self._abs(rel)
@@ -854,6 +934,35 @@ def _make_endpoint(ep, profiles, log=None, timeout=10):
     if kind == "sftp":
         return SftpEndpoint(ep, profiles, log=log, timeout=timeout)
     raise SyncError("不支持的端点类型：%r" % (kind,))
+
+
+def list_remote_dirs(kind, profiles, profile_name, path):
+    """列出 FTP/SFTP 某个目录的直接子目录（给同步页的远程目录浏览用）。
+
+    返回 {ok, path, parent, dirs} 或 {ok: False, error}。只读，不建目录、不改文件。
+    """
+    if kind not in ("ftp", "sftp"):
+        return {"ok": False, "error": "只有 FTP/SFTP 支持远程浏览", "dirs": []}
+    ep = _make_endpoint({"kind": kind, "path": path or "/",
+                         "profile": profile_name}, profiles, timeout=10)
+    try:
+        ep.validate()
+        if kind == "ftp":
+            _files, dirs = ep._get_conn().list_dir_strict(ep.root)
+        else:
+            attrs = ep._get_conn().listdir_attr(ep.root)
+            dirs = [a.filename for a in attrs
+                    if stat.S_ISDIR(a.st_mode or 0)]
+        parent = ep.root.rstrip("/").rpartition("/")[0] or "/"
+        return {"ok": True, "path": ep.root, "parent": parent,
+                "dirs": sorted(dirs)}
+    except Exception as e:                  # noqa: BLE001
+        return {"ok": False, "error": str(e), "path": path or "/", "dirs": []}
+    finally:
+        try:
+            ep.close()
+        except Exception:
+            pass
 
 
 # ===================== 引擎 =====================
@@ -968,6 +1077,7 @@ class SyncEngine(object):
         pmap = _profile_map(profiles)
         t0 = time.time()
         items, pair_infos, dirs_to_create, baseline_gone = [], [], {}, {}
+        dirs_to_delete = {}
         with self._task_lock(job) as (task_id, fin):
             for idx, pair in enumerate(job["pairs"]):
                 if stop_event is not None and stop_event.is_set():
@@ -976,12 +1086,15 @@ class SyncEngine(object):
                 items.extend(one["items"])
                 if one["dirs"]:
                     dirs_to_create[pair["id"]] = one["dirs"]
+                if one.get("dirs_delete"):
+                    dirs_to_delete[pair["id"]] = one["dirs_delete"]
                 if one["gone"]:
                     baseline_gone[pair["id"]] = one["gone"]
                 pair_infos.append(one["info"])
                 fin["total_seen"] = len(items)
         plan = SyncPlan(job_token(job), job, items, pair_infos, dirs_to_create,
-                        baseline_gone, _now(), elapsed_s=round(time.time() - t0, 3))
+                        baseline_gone, _now(), elapsed_s=round(time.time() - t0, 3),
+                        dirs_to_delete=dirs_to_delete)
         self._log("对比完成：%d 项（%s）" % (
             len(items), ", ".join("%s=%d" % (R.CATEGORY_LABELS.get(k, k), v)
                                   for k, v in sorted(plan.counts.items()))))
@@ -1018,10 +1131,11 @@ class SyncEngine(object):
             self._log("对比 [%s] %s ↔ %s：左 %d 个文件 / 右 %d 个文件" % (
                 pair["id"], left.describe(), right.describe(),
                 len(lres.files), len(rres.files)))
-            pair_items, pair_dirs, gone = self._build_pair_items(
+            pair_items, pair_dirs, gone, pair_dirs_del = self._build_pair_items(
                 job, pair, left, right, baseline, lres, rres, stop_event, progress)
             return {
                 "items": pair_items, "dirs": pair_dirs, "gone": gone,
+                "dirs_delete": pair_dirs_del,
                 "info": {
                     "pair_id": pair["id"],
                     "left": pair["left"], "right": pair["right"],
@@ -1096,6 +1210,8 @@ class SyncEngine(object):
                             r_size=re_.size if re_ else None,
                             r_mtime=re_.mtime if re_ else None,
                             r_precision=re_.precision if re_ else None,
+                            l_file_id=le.file_id if le else None,
+                            r_file_id=re_.file_id if re_ else None,
                             baseline_dirty=True))
                         continue
                 cat = R.classify(left_side, right_side, base_row, mode=mode,
@@ -1119,6 +1235,8 @@ class SyncEngine(object):
                 r_size=re_.size if re_ is not None else None,
                 r_mtime=re_.mtime if re_ is not None else None,
                 r_precision=re_.precision if re_ is not None else None,
+                l_file_id=le.file_id if le is not None else None,
+                r_file_id=re_.file_id if re_ is not None else None,
                 l_hash=lhash, r_hash=rhash, baseline_dirty=dirty)
             items.append(item)
             if progress is not None and n and n % 1000 == 0:
@@ -1137,9 +1255,14 @@ class SyncEngine(object):
                 if d not in rres.dirs:
                     dirs_to_create.append(d)
         gone = [rel for rel in baseline if rel not in lres.files and rel not in rres.files]
+        dirs_to_delete = []
+        if job["variant"] in ("mirror", "two-way") and job["allow_delete"]:
+            dirs_to_delete = sorted(
+                (d for d in rres.dirs if d not in lres.dirs),
+                key=lambda d: d.count("/"), reverse=True)
         self._detect_renames(job, left, right, baseline, lres, rres, items, tol,
                              stop_event)
-        return items, dirs_to_create, gone
+        return items, dirs_to_create, gone, dirs_to_delete
 
     def _detect_renames(self, job, left, right, baseline, lres, rres, items, tol,
                         stop_event):
@@ -1159,11 +1282,14 @@ class SyncEngine(object):
         by_rel = {it.rel: it for it in items}
         drop, used_new = set(), set()
 
-        def _match_new(entries, base_size, base_mtime):
+        def _match_new(entries, base_size, base_mtime, base_file_id=None):
             for rel, e in sorted(entries.items()):
                 if rel in baseline or rel in used_new:
                     continue
-                if e.size == base_size and e.mtime == base_mtime:
+                same_time = (e.size == base_size and e.mtime == base_mtime)
+                same_id = bool(base_file_id and e.file_id
+                               and e.file_id == base_file_id)
+                if same_time or same_id:
                     return rel, e
             return None, None
 
@@ -1181,7 +1307,7 @@ class SyncEngine(object):
                                     row.get("r_mtime"), row.get("r_precision"), tol):
                 continue
             new_rel, l_new = _match_new(lres.files, row.get("l_size"),
-                                        row.get("l_mtime"))
+                                        row.get("l_mtime"), row.get("l_file_id"))
             if new_rel is None or new_rel in rres.files:
                 continue
             if not self._same_content(left, right, l_new, r_old):
@@ -1211,7 +1337,7 @@ class SyncEngine(object):
                                         row.get("l_mtime"), row.get("l_precision"), tol):
                     continue
                 new_rel, r_new = _match_new(rres.files, row.get("r_size"),
-                                            row.get("r_mtime"))
+                                            row.get("r_mtime"), row.get("r_file_id"))
                 if new_rel is None or new_rel in lres.files:
                     continue
                 if not self._same_content(left, right, l_old, r_new):
@@ -1383,6 +1509,20 @@ class SyncEngine(object):
                         _run_serial(serial)
                 else:
                     _run_serial(ordered)
+                # 多余空目录删除（镜像/双向；allow_delete 才在计划里）
+                for pair_id, dirs in (plan.dirs_to_delete or {}).items():
+                    if stop_event is not None and stop_event.is_set():
+                        stopped = True
+                        break
+                    eps = endpoints.get(pair_id)
+                    if not eps:
+                        continue
+                    for d in sorted(dirs, key=lambda x: x.count("/"), reverse=True):
+                        try:
+                            if eps[1].rmdir_rel(d):
+                                result.dirs_deleted += 1
+                        except Exception:      # noqa: BLE001 —— 清空目录是尽力而为，不中断同步
+                            pass
                 # 空目录创建
                 for pair_id, dirs in plan.dirs_to_create.items():
                     if stop_event is not None and stop_event.is_set():
@@ -1399,6 +1539,15 @@ class SyncEngine(object):
                             result.dirs_failed += 1
                             result.errors.append({"pair_id": pair_id, "rel": d,
                                                   "error": "创建目录失败：%s" % e})
+                # 清理过期版本目录（version_keep_days；0 = 不清理）
+                if not stopped:
+                    try:
+                        result.versions_purged = self._purge_old_versions(
+                            job, endpoints)
+                        if result.versions_purged:
+                            self._log("已清理过期的版本目录：%d 个" % result.versions_purged)
+                    except Exception as e:      # noqa: BLE001 —— 清理失败不影响本次同步结果
+                        self._log("清理过期版本目录失败：%s" % e)
             finally:
                 writer.flush()
                 for left_ep, right_ep in endpoints.values():
@@ -1717,6 +1866,50 @@ class SyncEngine(object):
                                           item.l_hash, item.r_hash)],
         }
 
+    def _purge_old_versions(self, job, endpoints):
+        days = int(job.get("version_keep_days") or 0)
+        if days <= 0:
+            return 0
+        cutoff = time.time() - days * 86400
+        removed = 0
+        for _pid, (left, right) in endpoints.items():
+            for ep in (left, right):
+                try:
+                    removed += self._purge_endpoint_versions(ep, cutoff)
+                except Exception as e:      # noqa: BLE001
+                    self._log("清理版本目录失败：%s" % e)
+        return removed
+
+    def _purge_endpoint_versions(self, ep, cutoff):
+        try:
+            _files, dirs = ep.list_dir_strict(config.SYNC_VERSION_DIR)
+        except Exception:
+            return 0                        # 没有版本目录（或读不到）→ 没什么可清
+        removed = 0
+        for name in dirs:
+            try:
+                ts = time.mktime(datetime.datetime.strptime(
+                    name[:15], "%Y%m%d-%H%M%S").timetuple())
+            except Exception:
+                ts = None
+            if ts is None or ts >= cutoff:
+                continue
+            try:
+                self._purge_tree(ep, config.SYNC_VERSION_DIR + "/" + name)
+                removed += 1
+            except Exception as e:          # noqa: BLE001
+                self._log("清理版本目录失败 %s：%s" % (name, e))
+        return removed
+
+    def _purge_tree(self, ep, rel_dir):
+        files, dirs = ep.list_dir_strict(rel_dir)
+        for name, *_rest in files:
+            ep.delete_rel(rel_dir + "/" + name)
+        for name in dirs:
+            self._purge_tree(ep, rel_dir + "/" + name)
+        if not ep.rmdir_rel(rel_dir):
+            raise SyncError("删除版本目录失败：%s" % rel_dir)
+
     def _retry(self, fn, stop_event=None):
         attempts = 1 + self._retry_count
         last = None
@@ -1851,6 +2044,8 @@ def _row_from_entries(rel, l_entry, r_entry, last_action, l_hash=None, r_hash=No
         "r_size": r_entry.size if r_entry is not None else None,
         "r_mtime": r_entry.mtime if r_entry is not None else None,
         "r_precision": r_entry.precision if r_entry is not None else None,
+        "l_file_id": l_entry.file_id if l_entry is not None else None,
+        "r_file_id": r_entry.file_id if r_entry is not None else None,
         "l_hash": l_hash, "r_hash": r_hash, "last_action": last_action,
     }
 
@@ -1860,5 +2055,6 @@ def _row_from_item(item, last_action):
         "rel_path": item.rel,
         "l_size": item.l_size, "l_mtime": item.l_mtime, "l_precision": item.l_precision,
         "r_size": item.r_size, "r_mtime": item.r_mtime, "r_precision": item.r_precision,
+        "l_file_id": item.l_file_id, "r_file_id": item.r_file_id,
         "l_hash": item.l_hash, "r_hash": item.r_hash, "last_action": last_action,
     }

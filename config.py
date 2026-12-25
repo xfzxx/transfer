@@ -88,7 +88,7 @@ MAX_LOG_LINES = 1000
 
 # 程序版本（窗口标题 / 「关于」/ 诊断包共用这一份）。以前标题里写死 "v2.4"，
 # 换了包版本号也不会变；集中到这里之后，改版本只需改这一行。
-APP_VERSION = "2.7.0"
+APP_VERSION = "2.7.1"
 
 # ===================== 阶段1：线程安全 UI 通道参数 =====================
 # 【回滚开关】置 False 即整体退回"后台线程直接 root.after"的旧行为。
@@ -133,7 +133,7 @@ STATE_DB_FILE    = os.path.join(DATA_DIR, ".ftp_transfer_state.db")
 # 逐字对齐，多一处"两边算法不一致就静默失效"的面；而 `src_path` 本来就是库里那一列
 # 的真实内容（改前就在存全路径），判重与写库用的是**同一个字符串**，没有换算。
 # 到此为止不再加宽：路径已经是"这个文件是谁"的最小完备答案。
-DB_SCHEMA_VERSION      = 4
+DB_SCHEMA_VERSION      = 5
 
 DB_BATCH_SIZE          = 200     # 攒够这么多条记录就提交一次
 
@@ -501,6 +501,8 @@ CREATE TABLE IF NOT EXISTS sync_state (
     r_size      INTEGER,
     r_mtime     INTEGER,
     r_precision TEXT,
+    l_file_id   TEXT,
+    r_file_id   TEXT,
     l_hash      TEXT,
     r_hash      TEXT,
     last_action TEXT,
@@ -2167,6 +2169,8 @@ def _clean_sync_job(d):
         "max_size_kb": _sync_int(d.get("max_size_kb"), 0, 1000000000, 0),
         "min_age_days": _sync_int(d.get("min_age_days"), 0, 36500, 0),
         "max_age_days": _sync_int(d.get("max_age_days"), 0, 36500, 0),
+        # 版本目录保留天数：0 = 永不自动清理；默认 30 天（每次同步成功后清理过期版本）
+        "version_keep_days": _sync_int(d.get("version_keep_days"), 0, 3650, 30),
         "custom_rules": custom_rules,
         "pairs": pairs,
     }

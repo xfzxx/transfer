@@ -273,3 +273,12 @@ def test_sftp_endpoint_is_constructed(tmp_path):
         [{"name": "t", "host": "h", "port": 22, "user": "u", "password": "p"}])
     assert ep.kind == "sftp" and ep.root == "/backup"
     assert ep.describe().startswith("SFTP h/backup")
+
+
+def test_sftp_list_remote_dirs(sftp_env):
+    env = sftp_env
+    r = sync_core.list_remote_dirs("sftp", env.profiles, "t", "/")
+    assert r["ok"] is True and {"backup", "src"} <= set(r["dirs"])
+    assert r["parent"] == "/"
+    r2 = sync_core.list_remote_dirs("sftp", env.profiles, "t", "/backup")
+    assert r2["ok"] is True and r2["path"] == "/backup" and r2["parent"] == "/"

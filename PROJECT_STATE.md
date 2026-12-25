@@ -216,6 +216,11 @@
 > （`kind=sync` 的定时任务记录，schtasks 用 `--run-sync`）、实时监控（`sync_realtime.py` + watchdog，
 > 只管左端本地目录，防抖 2s）、FTP/SFTP 复制并发（端点改线程本地连接）。**仍未做**：空目录删除、
 > 真实 FTP/FTPS/SFTP 服务器验证、版本目录自动清理、file id 级重命名检测。
+>
+> **【同步收尾 · 2026-12-25 · v2.7.1】已落码**：空目录删除（镜像/双向右端）、
+> 版本目录保留期（`version_keep_days`，默认 30 天，0=不清理）、同步页 FTP/SFTP 远程目录浏览、
+> file id 级重命名检测（`sync_state` 加 `l_file_id/r_file_id`，DB_SCHEMA_VERSION 4→5）。
+> 仍未做：真实 FTP/FTPS/SFTP 服务器现场验证。
 
 ### 0.2 铁规（**判据真在守它，不是口号**）
 

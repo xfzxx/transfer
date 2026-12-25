@@ -727,3 +727,80 @@ def test_rename_detection_requires_same_content(tmp_path):
     assert res.renamed == 0 and res.copied == 1
     assert (env.right / "b.dcm").read_bytes() == b"BBBB"
     assert (env.right / "a.dcm").read_bytes() == b"AAAA"
+
+
+def test_rename_detection_uses_file_id_when_mtime_changed(tmp_path):
+    env = Env(tmp_path)
+    write(env.left / "a.dcm", b"AAAA", 1000)
+    job = env.job()
+    env.run(job)
+    row = env.db.load_sync_state("p-1")["a.dcm"]
+    if not row.get("l_file_id"):
+        pytest.skip("这个文件系统拿不到稳定 file id")
+    (env.left / "a.dcm").rename(env.left / "b.dcm")
+    # 改名后把 mtime 改掉（file id 不变、内容不变）—— 内容哈希 + file id 仍能认出改名
+    write(env.left / "b.dcm", b"AAAA", 5000)
+    plan = env.plan(job)
+    it = plan.items[0]
+    assert it.action == R.ACT_RENAME_R and it.new_rel == "b.dcm"
+    res = env.execute(job, plan)
+    assert res.renamed == 1 and not (env.right / "a.dcm").exists()
+    assert (env.right / "b.dcm").read_bytes() == b"AAAA"
+
+
+# ===================== 空目录删除（二期尾巴） =====================
+
+def test_mirror_deletes_extra_empty_dirs(tmp_path):
+    env = Env(tmp_path)
+    write(env.left / "keep" / "a.dcm", b"A", 1000)
+    (env.right / "keep").mkdir()
+    (env.right / "old" / "old2").mkdir(parents=True)
+    job_off = env.job(variant="mirror", allow_delete=False)
+    plan, res = env.run(job_off)
+    assert plan.dirs_to_delete == {}
+    assert (env.right / "old" / "old2").is_dir()
+
+    job_on = env.job(variant="mirror", allow_delete=True)
+    plan, res = env.run(job_on)
+    assert set(plan.dirs_to_delete["p-1"]) == {"old", "old/old2"}
+    assert res.dirs_deleted >= 2
+    assert not (env.right / "old").exists()
+    assert (env.right / "keep" / "a.dcm").read_bytes() == b"A"
+
+
+def test_two_way_deletes_extra_empty_dirs_on_right(tmp_path):
+    env = Env(tmp_path)
+    write(env.left / "keep" / "a.dcm", b"A", 1000)
+    (env.right / "keep").mkdir()
+    (env.right / "extra").mkdir()
+    job = env.job(variant="two-way", allow_delete=True)
+    plan = env.plan(job)
+    assert "extra" in plan.dirs_to_delete.get("p-1", [])
+    env.execute(job, plan)
+    assert not (env.right / "extra").exists()
+
+
+# ===================== 版本目录自动清理 =====================
+
+def test_version_retention_cleans_only_old_stamps(tmp_path):
+    import datetime
+    env = Env(tmp_path)
+    write(env.left / "a.dcm", b"A", 1000)
+    now = datetime.datetime.now()
+    old = now - datetime.timedelta(days=60)
+    old_name = old.strftime("%Y%m%d-%H%M%S") + "-1"
+    new_name = now.strftime("%Y%m%d-%H%M%S") + "-2"
+    vdir = env.right / config.SYNC_VERSION_DIR
+    write(vdir / old_name / "old.dcm", b"OLD", 1000)
+    write(vdir / new_name / "new.dcm", b"NEW", 1000)
+
+    # 0 = 不清理
+    job0 = env.job(version_keep_days=0)
+    env.run(job0)
+    assert (vdir / old_name).is_dir()
+
+    job = env.job(version_keep_days=30)
+    plan, res = env.run(job)
+    assert res.versions_purged >= 1
+    assert not (vdir / old_name).exists()
+    assert (vdir / new_name).is_dir()

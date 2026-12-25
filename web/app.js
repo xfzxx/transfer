@@ -1839,7 +1839,9 @@ async function pickSyncDir(inputId) {
   const kind = inputId === "#sp-left-path"
     ? $("#sp-left-kind").value : $("#sp-right-kind").value;
   if (kind !== "local") {
-    toast("FTP / SFTP 端请直接填远程路径（如 /backup/data）");
+    const profile = inputId === "#sp-left-path"
+      ? $("#sp-left-profile").value : $("#sp-right-profile").value;
+    openSyncRemoteBrowser(inputId, kind, profile, inp.value || "/");
     return;
   }
   try {
@@ -1853,6 +1855,46 @@ async function pickSyncDir(inputId) {
   } catch (e) {
     toast("选择目录失败：" + e.message);
   }
+}
+
+let syncRemoteTarget = null;
+let syncRemoteParent = "/";
+
+async function loadSyncRemote(path) {
+  const t = syncRemoteTarget;
+  if (!t) return;
+  const res = await semantic("sync_browse_dirs", {
+    kind: t.kind, profile: t.profile, path: path || "/",
+  }, true);
+  if (!res || res.ok !== true) {
+    $("#srb-status").textContent = "读取失败：" + ((res && res.error) || "未知错误");
+    return;
+  }
+  syncRemoteParent = res.parent || "/";
+  $("#srb-path").value = res.path || "/";
+  const ul = $("#srb-list");
+  ul.innerHTML = "";
+  const dirs = res.dirs || [];
+  dirs.forEach((d) => {
+    const li = document.createElement("li");
+    li.textContent = d + "/";
+    const base = String(res.path || "/").replace(/\/+$/, "");
+    li.onclick = () => loadSyncRemote(base + "/" + d);
+    ul.appendChild(li);
+  });
+  $("#srb-status").textContent = "共 " + dirs.length + " 个子目录（点击进入）";
+}
+
+function openSyncRemoteBrowser(inputId, kind, profile, path) {
+  syncRemoteTarget = { inputId, kind, profile };
+  $("#srb-title").textContent = "浏览远程目录（" + String(kind).toUpperCase() + "）";
+  $("#sync-remote-browser").hidden = false;
+  loadSyncRemote(path || "/");
+}
+
+function closeSyncRemoteBrowser() {
+  $("#sync-remote-browser").hidden = true;
+  syncRemoteTarget = null;
 }
 
 async function exportSyncPlan() {
@@ -2064,6 +2106,17 @@ function bindSync() {
     const s = (state && state.sync) || {};
     if (s.can_edit === false) return;
     $("#sync-filter-form").hidden = false;
+  });
+  $("#srb-close").addEventListener("click", closeSyncRemoteBrowser);
+  $("#srb-cancel").addEventListener("click", closeSyncRemoteBrowser);
+  $("#srb-up").addEventListener("click", () => loadSyncRemote(syncRemoteParent || "/"));
+  $("#srb-go").addEventListener("click", () => loadSyncRemote($("#srb-path").value || "/"));
+  $("#srb-select").addEventListener("click", () => {
+    if (syncRemoteTarget) {
+      const inp = $(syncRemoteTarget.inputId);
+      if (inp) inp.value = $("#srb-path").value || "/";
+    }
+    closeSyncRemoteBrowser();
   });
   $("#sync-cat-filter").addEventListener("change", () => {
     syncPlan.category = $("#sync-cat-filter").value || "";

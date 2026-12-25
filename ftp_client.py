@@ -952,6 +952,10 @@ class FTPHelper:
         """远端改名（版本目录迁移用）。失败原样上抛，由调用方 fail-safe。"""
         self.ftp.rename(remote_src, remote_dst)
 
+    def rmdir(self, remote_path):
+        """删空目录（同步的空目录清理用）。非空会抛错，由调用方当作没删。"""
+        self.ftp.rmd(remote_path)
+
     def hash_file(self, remote_path, algorithm="sha256"):
         """流式读取远端文件算哈希（不落盘）。用于内容比较 / 冲突判同。"""
         h = hashlib.new(algorithm)
@@ -1185,6 +1189,9 @@ class FTPPooledConn:
     def _op_rename(self, remote_src, remote_dst):
         return self._helper.rename(remote_src, remote_dst)
 
+    def _op_rmdir(self, remote_path):
+        return self._helper.rmdir(remote_path)
+
     def _op_mtime(self, remote_path):
         return self._helper.mtime(remote_path)
 
@@ -1235,6 +1242,10 @@ class FTPPooledConn:
     def rename(self, remote_src, remote_dst):
         """远端改名。"""
         return self._with_reconnect(self._op_rename, remote_src, remote_dst)
+
+    def rmdir(self, remote_path):
+        """删远端空目录（带重连重放）。"""
+        return self._with_reconnect(self._op_rmdir, remote_path)
 
     def mtime(self, remote_path):
         """远端 mtime（epoch 秒）；取不到返回 None。"""

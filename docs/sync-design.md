@@ -697,7 +697,7 @@ $py = "D:\AI\08-env\python312\python.exe"
 | 接入 Windows 定时任务 | 同步页「加入定时任务」→ 生成 `kind="sync"` 的定时任务记录（默认每天 02:30，名字 `同步-<同步任务名>`），复用现有 `sched_tab` 注册/`schtasks`；`config.schtasks_run_command` 对同步任务用 `--run-sync <job>`；`定时任务` 页可编辑时间/启停/删除；编辑同步任务时不覆盖它的 job/params | 记录清洗 / argv 断言在 `test_sync_cli.py`；未在真实系统计划任务里跑过到点触发 |
 | 实时同步 | 新 `sync_realtime.py`（watchdog 7.1.1，Apache-2.0）：递归监控**左端本地目录**，防抖 2 秒后自动跑一次 compare+execute；只盯左端；忽略 `.transfer_versions`/临时文件/`.part`；同步运行期间的变化会在结束后丢弃（不循环触发）；实时监控期间禁止手动对比/编辑；开始前若开了「允许删除」会再次确认 | `tests/test_sync_realtime.py` 2 例（PollingObserver）；Tk 冒烟：源端新增文件 → 自动复制到右端；停止后状态回 idle |
 | 并发扩大 | `threads` 现在对**所有复制动作**生效（本地/FTP/SFTP）；FTP/SFTP 端点改为每线程一条连接（线程本地 + 统一 close），删除/改名/保留两份仍串行；界面标签改「并发(复制)」 | FTP 3 线程 6 文件集成测试；SFTP keep-both 仍通过；原有本地线程测试 |
-| 通知 | 手动同步结束调 `notify_win.notify`（成功/失败）；无头 CLI 结束也发；实时同步不弹通知（避免刷屏） | 冒烟/代码路径；没有自动断言（系统托盘无法在 CI 验） |
+| 通知 | 手动同步结束调 `notify_win.notify`（成功/失败）；无头 CLI 与实时同步不弹通知（避免计划任务/实时刷屏） | 冒烟/代码路径；没有自动断言（系统托盘无法在 CI 验） |
 
 ### 15.2 仍未做 / 已知边界
 
@@ -717,3 +717,32 @@ $py = "D:\AI\08-env\python312\python.exe"
 - `node --check web/app.js` → 通过
 - Tk 真窗口冒烟：命名任务新建/另存/切换、实时监控触发复制、停止监控均通过
 - 版本号 `config.APP_VERSION` 2.6.1 → **2.7.0**（安装包名与 exe 版本资源随之）
+
+---
+
+## 16. 2.7.1 补全（2026-12-25）
+
+### 16.1 四个尾巴
+
+| 项 | 实现 | 验证 |
+|---|---|---|
+| 空目录删除 | 镜像/双向在 `allow_delete=True` 时，计划多一份 `dirs_to_delete`：**右端（目标端）存在、左端没有的目录**，文件操作完成后按深度倒序 `rmdir`（本地 `os.rmdir`、FTP `RMD`、SFTP `rmdir`）。非空/失败一律返回 False、不删文件、不中断同步；`allow_delete=False` 时计划里不出现。只处理右端，左端独有目录照旧在右端创建。 | `test_mirror_deletes_extra_empty_dirs`、`test_two_way_deletes_extra_empty_dirs_on_right`；`test_delete_guard` 已登记那处 `os.rmdir`（只删空目录） |
+| 版本目录自动清理 | 新任务字段 `version_keep_days`（默认 **30**，范围 0..3650，0=不清理）；每次同步成功后、按版本目录名的时间戳（`YYYYMMDD-HHMMSS-...`）判断，超过保留期的版本子目录递归删掉（本地/FTP/SFTP 都支持：列目录→删文件→删目录）。清理失败只记日志，不影响本次同步结果；`RunResult.versions_purged` 记录清掉的版本目录数。界面放在「高级设置…」里。 | `test_version_retention_cleans_only_old_stamps`（0 不清理 / 30 清旧留新） |
+| 同步页 FTP/SFTP 目录浏览 | 新 `sync_core.list_remote_dirs(kind, profiles, profile, path)`；Tk 目录对对话框「浏览…」对 FTP/SFTP 弹出远程浏览（上级、转到、双击进入、选择此目录）；Web 目录对模态框同样（`sync_browse_dirs` 语义动作 + 远程浏览模态框）。只读、不建目录。 | `test_ftp_list_remote_dirs`、`test_sftp_list_remote_dirs`；绑定检查 0/0 |
+| file id 级重命名检测 | `sync_state` 加 `l_file_id/r_file_id`（`DB_SCHEMA_VERSION` 4→5，`_migrate_v4_to_v5` 就地 ALTER）。本地扫描存 `st_dev:st_ino`（**Windows 的 `DirEntry.stat()` st_ino 是 0**，改用 `os.stat`）；FTP/SFTP 没有稳定 id 留空。重命名匹配：旧基线文件 id == 新文件 id **或** 大小+mtime 相等，再要求两端内容 SHA-256 一致；所以「改名并改了 mtime（file id 未变、内容未变）」也能认出。 | 原 4 个重命名用例 + `test_rename_detection_uses_file_id_when_mtime_changed`（真 Windows file id）；`test_migrate_v4_to_v5_adds_file_id_columns` |
+
+### 16.2 仍未做 / 边界
+
+- 空目录删除只做**右端**（镜像/双向）；不追踪左端独有空目录的删除传播（左端独有的空目录仍会在右端创建）。
+- 版本清理按版本目录名里的时间戳，不按文件 mtime；手工改过目录名的时间戳可能误判（无周期自动清理，只在同步成功后顺带清）。
+- file id 只对本地有效；FTP/SFTP 仍走「大小+mtime → 内容哈希」的匹配。
+- 真实 FTP/FTPS/SFTP 服务器现场验证仍未做；FTP 端到端用本机 pyftpdlib 明文服务器、SFTP 用假 SSHClient/SFTP。
+- 实时监控仍只盯左端本地目录；无头 CLI 不发托盘通知。
+
+### 16.3 验证结果（2026-12-25 实跑）
+
+- `python -m pytest -q` → **267 passed**
+- `python -m ruff check .` → All checks passed
+- `python tools/check_bindings.py` → ERROR 0 / WARN 0
+- `node --check web/app.js` → 通过
+- 版本号 2.7.0 → **2.7.1**（重新打 exe 与两个安装包）

@@ -252,10 +252,23 @@ def _migrate_v3_to_v4(conn, db_path):
     return 0
 
 
+# 【同步】v4 → v5：sync_state 多两列 file id（本地端 st_dev:st_ino，重命名检测用）。
+# 老库就地 ALTER（列默认 NULL）；新库的 DDL 里已经带这两列。
+def _migrate_v4_to_v5(conn, db_path):
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(sync_state)")}
+    if "l_file_id" not in cols:
+        conn.execute("ALTER TABLE sync_state ADD COLUMN l_file_id TEXT")
+    if "r_file_id" not in cols:
+        conn.execute("ALTER TABLE sync_state ADD COLUMN r_file_id TEXT")
+    conn.execute("UPDATE meta SET value='5' WHERE key='schema_version'")
+    return 0
+
+
 # 同步基线的列清单：SELECT 与返回字典都从这一份派生，防止"两处手写清单对不上"。
 _SYNC_STATE_COLS = ("rel_path", "l_size", "l_mtime", "l_precision",
                     "r_size", "r_mtime", "r_precision",
-                    "l_hash", "r_hash", "last_action", "updated_at")
+                    "l_hash", "r_hash", "last_action", "updated_at",
+                    "l_file_id", "r_file_id")
 _SYNC_STATE_COLS_SQL = ", ".join(_SYNC_STATE_COLS)
 
 
@@ -448,7 +461,7 @@ class TransferStateDB:
     # 于是"再加一级"只需要往 MIGRATIONS 里加一条。
     # 返回值 = 被丢弃的重复行条数（见 _migrate_v2_to_v3 决策③），调用方记日志用。
     MIGRATIONS = {"1": _migrate_v1_to_v2, "2": _migrate_v2_to_v3,
-                  "3": _migrate_v3_to_v4}
+                  "3": _migrate_v3_to_v4, "4": _migrate_v4_to_v5}
 
     def ensure_schema(self):
         conn = self._short_conn()

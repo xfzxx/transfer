@@ -284,3 +284,13 @@ def test_ftp_parallel_upload_uses_threads(ftp_env):
         assert (env.ftp_root / "backup" / ("f%02d.dcm" % i)).read_bytes() \
             == b"data-%d" % i
     assert len(env.db.load_sync_state("p-1")) == 6
+
+
+def test_ftp_list_remote_dirs(ftp_env):
+    env = ftp_env
+    r = sync_core.list_remote_dirs("ftp", env.profiles, "t", "/")
+    assert r["ok"] is True and {"backup", "src"} <= set(r["dirs"])
+    assert r["parent"] == "/"
+    r2 = sync_core.list_remote_dirs("ftp", env.profiles, "t", "/backup")
+    assert r2["ok"] is True and r2["path"] == "/backup"
+    assert r2["parent"] == "/"
