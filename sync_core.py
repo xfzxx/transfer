@@ -2082,7 +2082,7 @@ class SyncEngine(object):
                 nonlocal n
                 if not rows:
                     return
-                nat = (self._native_classify_raw(job, rows)
+                nat = (self._native_classify_raw(job, rows, has_base=has_base)
                        if use_native else None)
                 raw_meta = []
                 for rel, ls, lm, lp, lf, rs, rm, rp, rf, base_row in rows:
@@ -2485,7 +2485,7 @@ class SyncEngine(object):
             return None
 
     @staticmethod
-    def _native_classify_raw(job, rows):
+    def _native_classify_raw(job, rows, has_base=True):
         """大路径：直接用原始行 (rel,l_size,l_mtime,l_prec,l_fid,r_...,base) 调 C++，
         避免为 4.4M 个 equal 行先创建 Entry 对象。"""
         if sync_native is None:
@@ -2500,25 +2500,29 @@ class SyncEngine(object):
         notime = _NATIVE_NO_TIME
         l_size, l_time, l_prec = [], [], []
         r_size, r_time, r_prec = [], [], []
-        b_has, b_ls, b_lt, b_lp, b_rs, b_rt, b_rp = [], [], [], [], [], [], []
+        if not has_base:
+            b_has = b_ls = b_lt = b_lp = b_rs = b_rt = b_rp = []
+        else:
+            b_has, b_ls, b_lt, b_lp, b_rs, b_rt, b_rp = [], [], [], [], [], [], []
         for row in rows:
             ls, lm, lp = row[1], row[2], row[3]
             rs, rm, rp = row[5], row[6], row[7]
-            b = row[9]
             l_size.append(ls if ls is not None else ns)
             l_time.append(lm if ls is not None and lm is not None else notime)
             l_prec.append(_NATIVE_PREC.get(lp if ls is not None else None, 0))
             r_size.append(rs if rs is not None else ns)
             r_time.append(rm if rs is not None and rm is not None else notime)
             r_prec.append(_NATIVE_PREC.get(rp if rs is not None else None, 0))
-            has_b = b is not None and b[0] is not None
-            b_has.append(1 if has_b else 0)
-            b_ls.append(b[1] if has_b and b[1] is not None else ns)
-            b_lt.append(b[2] if has_b and b[2] is not None else notime)
-            b_lp.append(_NATIVE_PREC.get(b[3] if has_b else None, 0))
-            b_rs.append(b[5] if has_b and b[5] is not None else ns)
-            b_rt.append(b[6] if has_b and b[6] is not None else notime)
-            b_rp.append(_NATIVE_PREC.get(b[7] if has_b else None, 0))
+            if has_base:
+                b = row[9]
+                has_b = b is not None and b[0] is not None
+                b_has.append(1 if has_b else 0)
+                b_ls.append(b[1] if has_b and b[1] is not None else ns)
+                b_lt.append(b[2] if has_b and b[2] is not None else notime)
+                b_lp.append(_NATIVE_PREC.get(b[3] if has_b else None, 0))
+                b_rs.append(b[5] if has_b and b[5] is not None else ns)
+                b_rt.append(b[6] if has_b and b[6] is not None else notime)
+                b_rp.append(_NATIVE_PREC.get(b[7] if has_b else None, 0))
         try:
             return sync_native.classify_batch(
                 l_size, l_time, l_prec, r_size, r_time, r_prec,

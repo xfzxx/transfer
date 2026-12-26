@@ -62,6 +62,7 @@
   2.7.17 大路径 raw chunk（equal 行不建 Entry）；4.4M 合成分类 105.4s、1M 23.9s。
   2.7.18 大路径 baseline 延迟建 dict（equal 行只留原始 tuple）；20 万已有基线 9.67s。
   2.7.19 大路径空 baseline 查询裁列（不选 12 个 NULL baseline 列）；基准波动大。
+  2.7.20 无 baseline 时 C++ 分类不再构造 7 个空基线数组；实测仍慢于 FFS 14.14（1.5～1.65s vs 2.75～4.5s）。
 
 ## 直接使用（exe）
 

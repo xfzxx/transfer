@@ -171,18 +171,25 @@ static std::vector<std::tuple<int, int, bool, bool>> classify_batch(
     out.reserve(n);
     bool size_mode = (mode == "size");
     for (size_t i = 0; i < n; ++i) {
-        bool has_base = base_has[i] != 0;
+        bool has_base = !base_has.empty() && base_has[i] != 0;
         bool lch = false, rch = false;
+        long long bls = NO_SIZE, blt = NO_TIME, brs = NO_SIZE, brt = NO_TIME;
+        int blp = 0, brp = 0;
         if (has_base) {
+            bls = b_l_size[i];
+            blt = b_l_mtime[i];
+            blp = b_l_prec[i];
+            brs = b_r_size[i];
+            brt = b_r_mtime[i];
+            brp = b_r_prec[i];
             lch = side_changed(l_size[i], l_mtime[i], l_prec[i],
-                               b_l_size[i], b_l_mtime[i], b_l_prec[i], tol);
+                               bls, blt, blp, tol);
             rch = side_changed(r_size[i], r_mtime[i], r_prec[i],
-                               b_r_size[i], b_r_mtime[i], b_r_prec[i], tol);
+                               brs, brt, brp, tol);
         }
         int cat = classify_one(l_size[i], l_mtime[i], l_prec[i],
                                r_size[i], r_mtime[i], r_prec[i],
-                               has_base, b_l_size[i], b_l_mtime[i], b_l_prec[i],
-                               b_r_size[i], b_r_mtime[i], b_r_prec[i],
+                               has_base, bls, blt, blp, brs, brt, brp,
                                size_mode, tol);
         int act = action_for(variant, cat, allow_delete);
         bool dirty = !has_base || lch || rch;

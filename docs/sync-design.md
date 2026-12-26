@@ -1309,3 +1309,31 @@ web_kit 替身层限制：仍用 Listbox，不引入 Treeview）：
 - 全量 `pytest` → 278 passed；强制大路径 49 例通过；ruff 通过。
 - FFS 安装仍受阻：14.14 使用 Inno Setup 7.1.1，innoextract 1.9 与 innounp 2.67 均不支持；
   `/DIR` 在免费版会弹“仅商用版有效”的对话框。目标仍未完成。
+
+---
+
+## 35. FreeFileSync 14.14 同机基准（2026-12-26，v2.7.20）
+
+### 35.1 环境与数据
+
+- 用户授权将 FreeFileSync 免费版安装到默认 `C:\Program Files\FreeFileSync`；实际安装 **14.14**。
+- 数据：`D:\AI\99-temp\ffs-bench`，左右各 150,000 个 1 字节文件（50 目录/侧），共 300,000 文件。
+- 模式：两侧完全相同；比较 = **时间+大小**；FFS Mirror（无差异）；本工具 backup + time_size、空 baseline。
+- FFS batch 配置经修正（`<Include><Item>*</Item></Include>`、`SizeMin/Max Unit="None"`、`TimeSpan Type="None"`、
+  `Differences` 四方向属性、`Batch` ErrorDialog/PostSyncAction）后，日志确认“找到 300,100 个项目”。
+
+### 35.2 实测
+
+| 工具 | 300k 文件（150k 两侧）对比/生成计划 |
+|---|---|
+| FreeFileSync 14.14 | **1.52 / 1.57 / 1.65s**（3 次，日志确认 300,100 项） |
+| 本工具 v2.7.19/20 | **2.75～4.50s**（多次，受磁盘/杀软影响） |
+
+结论：**本工具目前比 FFS 慢约 1.7～3 倍，未达到“不慢于 FreeFileSync”。**
+
+### 35.3 本轮小优化
+
+- 无 baseline 时，`_native_classify_raw` 不再构造 7 个空的基线数组，直接传空向量；
+  C++ `classify_batch` 支持 `base_has` 为空（全按无 baseline 处理）。
+- 这是为缩小差距做的局部优化；基准波动大，尚未证明它单独能改变上述结论。
+- 全量 `pytest` → 278 passed；ruff 通过。
