@@ -517,6 +517,31 @@ class SyncPlan(object):
             idx += 1
         return {"total": total, "offset": offset, "limit": limit, "rows": out}
 
+    def iter_rows(self):
+        """按 (目录对, 相对路径) 顺序产出 PlanItem；equal 行逐条读，不整体物化。"""
+        order = {p.get("id"): i for i, p in enumerate(self.job.get("pairs", []))}
+        real = sorted(self._real_items,
+                      key=lambda it: (order.get(it.pair_id, 9999), it.rel))
+        eq_it = iter(self._equal_rows)
+        try:
+            eq = next(eq_it)
+        except StopIteration:
+            eq = None
+        i = 0
+        while i < len(real) or eq is not None:
+            if eq is None or (
+                    i < len(real)
+                    and (order.get(real[i].pair_id, 9999), real[i].rel)
+                    <= (order.get(eq[0], 9999), eq[1])):
+                yield real[i]
+                i += 1
+            else:
+                yield _equal_row_item(eq)
+                try:
+                    eq = next(eq_it)
+                except StopIteration:
+                    eq = None
+
     def page(self, offset=0, limit=200, category=None, hide_equal=False):
         try:
             offset = max(0, int(offset))
@@ -550,7 +575,7 @@ class SyncPlan(object):
 
     def all_rows(self):
         variant = self.job.get("variant")
-        return [it.to_dict(variant) for it in self.items]
+        return [it.to_dict(variant) for it in self.iter_rows()]
 
 
 class RunResult(object):
@@ -1830,10 +1855,10 @@ class SyncEngine(object):
         try:
             conn.execute(
                 "CREATE TABLE l (rel TEXT PRIMARY KEY, size INTEGER, "
-                "mtime INTEGER, precision TEXT, file_id TEXT)")
+                "mtime INTEGER, precision TEXT, file_id TEXT, cf TEXT)")
             conn.execute(
                 "CREATE TABLE r (rel TEXT PRIMARY KEY, size INTEGER, "
-                "mtime INTEGER, precision TEXT, file_id TEXT)")
+                "mtime INTEGER, precision TEXT, file_id TEXT, cf TEXT)")
             for table, scan, prog in (("l", lscan, lprog), ("r", rscan, rprog)):
                 rows = []
                 inserted = 0
@@ -1843,21 +1868,23 @@ class SyncEngine(object):
                         raise SyncCancelled("已停止")
                     if flt is not None and not R.passes_filter(rel, size, mtime, flt):
                         continue
-                    rows.append((rel, size, mtime, "s", None))
+                    rows.append((rel, size, mtime, "s", None, rel.casefold()))
                     total_bytes += int(size)
                     inserted += 1
                     if len(rows) >= 2000:
                         conn.executemany(
-                            "INSERT OR REPLACE INTO %s (rel,size,mtime,precision,file_id) "
-                            "VALUES (?,?,?,?,?)" % table, rows)
+                            "INSERT OR REPLACE INTO %s "
+                            "(rel,size,mtime,precision,file_id,cf) "
+                            "VALUES (?,?,?,?,?,?)" % table, rows)
                         rows = []
                     if prog is not None and inserted % 2000 == 0:
                         prog({"files": inserted, "bytes": total_bytes,
                               "dirs": len(scan.get("dirs") or ())})
                 if rows:
                     conn.executemany(
-                        "INSERT OR REPLACE INTO %s (rel,size,mtime,precision,file_id) "
-                        "VALUES (?,?,?,?,?)" % table, rows)
+                        "INSERT OR REPLACE INTO %s "
+                        "(rel,size,mtime,precision,file_id,cf) "
+                        "VALUES (?,?,?,?,?,?)" % table, rows)
                 conn.commit()
                 if prog is not None:
                     prog({"files": inserted, "bytes": total_bytes,
@@ -1888,11 +1915,11 @@ class SyncEngine(object):
             try:
                 groups = {}
                 for k, rrel in conn.execute(
-                        "SELECT lower(rel), rel FROM "
-                        "(SELECT rel FROM l UNION SELECT rel FROM r) "
-                        "WHERE lower(rel) IN (SELECT lower(rel) FROM "
-                        "(SELECT rel FROM l UNION SELECT rel FROM r) "
-                        "GROUP BY lower(rel) HAVING COUNT(*) > 1)"):
+                        "SELECT cf, rel FROM "
+                        "(SELECT rel, cf FROM l UNION SELECT rel, cf FROM r) "
+                        "WHERE cf IN (SELECT cf FROM "
+                        "(SELECT rel, cf FROM l UNION SELECT rel, cf FROM r) "
+                        "GROUP BY cf HAVING COUNT(*) > 1)"):
                     groups.setdefault(k, set()).add(rrel)
                 for rels in groups.values():
                     lset, rset = set(), set()

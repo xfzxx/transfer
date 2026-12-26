@@ -1082,7 +1082,7 @@ class SyncTab(object):
         w = csv.writer(buf)
         w.writerow(["目录对", "分类", "相对路径", "左端大小", "左端修改时间",
                     "右端大小", "右端修改时间", "动作", "原因", "状态", "错误"])
-        for it in plan.items:
+        for it in plan.iter_rows():
             d = it.to_dict(plan.job.get("variant"))
             w.writerow([it.pair_id, d["category_label"], it.rel,
                         d["l_size"], d["l_mtime"], d["r_size"], d["r_mtime"],

@@ -278,6 +278,10 @@
 > **【大路径 C++ 分类 + baseline 批量 · 2026-12-26 · v2.7.14】**：5000 行 chunk 调 C++ classify；
 > `upsert_sync_equal_rows` 以紧凑 tuple + executemany 批量写 equal 基线（不跳过）；`apply_sync_state_ops`
 > 也改 executemany。6000 强制大路径 build 0.69s；278 tests。
+>
+> **【4.4M 合成压测 · 2026-12-26 · v2.7.15】**：Unicode casefold；CSV 用 iter_rows 流式；
+> 合成 4.4M 全 equal 分类 310.30s（20 万 12.56s / 100 万 86.31s）；4.4M baseline 批量写 67.88s。
+> 非真实文件/网络扫描；278 tests。
 
 ### 0.2 铁规（**判据真在守它，不是口号**）
 

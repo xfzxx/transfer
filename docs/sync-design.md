@@ -1209,3 +1209,30 @@ web_kit 替身层限制：仍用 Listbox，不引入 Treeview）：
 - 全部本地测试（48 例）在 `_LARGE_PLAN_FILES=0` 强制大路径下通过；全量 `pytest` → **278 passed**；ruff 通过。
 - 6000 文件强制大路径：build_plan **0.81s→0.69s**；有基线重复对比 **0.43s**；执行 6000 拷贝 7.59s。
 - 仍未在 440 万真实数据上验证；大路径 `case_errors` 仍用 SQLite `lower()`（ASCII 近似）。
+
+---
+
+## 30. 4.4M 合成压测 + 收口（2026-12-26，v2.7.15）
+
+### 30.1 改动
+
+- 大路径大小写冲突改为 **Unicode `str.casefold()`**：写入 `l/r` 表时存 `cf` 列，按 `cf` 分组找重复；
+  不再用 SQLite `lower()` 的 ASCII 近似。
+- CSV / `all_rows()` 改为 `SyncPlan.iter_rows()` 流式归并（真实项 + equal 行），Tk `plan_csv_text` 逐行产出，
+  不再为导出先建 4.4M 个 `PlanItem`；CSV 文本本身仍是一次性字符串（极大时内存仍高，但不再是 PlanItem 对象）。
+
+### 30.2 合成压测（`D:\AI\99-temp\scale_large_plan.py`，仅元数据，不落真实文件）
+
+- 直接生成 4.4M 条二进制扫描记录（左右各一份）+ 空 baseline，调用 `_build_pair_items_large`，全部 equal：
+  - 20 万：12.56s
+  - 100 万：86.31s
+  - **440 万：310.30s**（约 5.2 分钟；items=0，equal=4,400,000，已溢到临时 SQLite）
+- 4.4M equal baseline 批量写回（`upsert_sync_equal_rows`，真实 SQLite 临时库）：
+  **67.88s**，写入 4,400,000 行（**没有跳过任何行**）。
+- 注意：这是元数据合成测试，不含真实磁盘/网络扫描、hash、文件复制；但证明分类与 baseline 路径在 440 万行规模下可完成。
+
+### 30.3 验证
+
+- 强制 `_LARGE_PLAN_FILES=0` 的本地测试 49 例通过（含大小写冲突，现在用 casefold）。
+- 全量 `pytest` → **278 passed**；ruff 通过。
+- 仍未做 440 万**真实文件/网络盘**端到端测试；真实扫描/复制耗时另计。
