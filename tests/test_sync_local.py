@@ -878,3 +878,27 @@ def test_lazy_equal_page_does_not_materialize_all(tmp_path):
     assert plan._items_cache is None
     p3 = plan.page(0, 10, hide_equal=True)
     assert p3["total"] == 0 and p3["rows"] == []
+
+
+def test_equal_rows_spill_to_sqlite_and_page(tmp_path):
+    env = Env(tmp_path)
+    for i in range(20):
+        write(env.left / ("s%02d.dcm" % i), b"x", 1000)
+    job = env.job()
+    env.run(job)
+    plan = env.plan(job)
+    rows = list(plan._equal_rows)
+    store = sync_core._EqualRows(threshold=3)
+    for row in rows:
+        store.append(row)
+    assert len(store) == 20 and store._store is not None
+    assert list(store)[0][1] == rows[0][1]
+    assert len(store[2:5]) == 3
+    plan._equal_rows = store
+    plan._items_cache = None
+    p = plan.page(0, 10, hide_equal=False)
+    assert p["total"] == 20 and len(p["rows"]) == 10
+    pe = plan.page(5, 5, category="equal")
+    assert pe["total"] == 20 and len(pe["rows"]) == 5
+    assert plan._items_cache is None
+    plan.close()

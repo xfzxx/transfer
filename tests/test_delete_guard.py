@@ -28,7 +28,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 #   —— 加进来之前先回答一句：**这个目录被误删，用户会损失什么？**
 REGISTERED = {
     # 空目录清理（镜像/双向）：只删空目录（os.rmdir，非递归）；非空会抛错返回 False，不删文件。
-    "sync_core.py:578": "删除计划里的空目录（os.rmdir）；非空失败不删，属于空目录同步功能",
+    "sync_core.py:752": "删除计划里的空目录（os.rmdir）；非空失败不删，属于空目录同步功能",
 }
 
 DELETE_FUNCS = {("shutil", "rmtree"), ("os", "rmdir")}

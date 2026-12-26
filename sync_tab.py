@@ -618,6 +618,7 @@ class SyncTab(object):
                 plan = self._make_engine().build_plan(
                     job, profiles, stop_event=self._stop_event,
                     progress=self._on_progress)
+                old_plan = self._plan
                 with self._lock:
                     self._plan = plan
                     self._plan_valid = True
@@ -631,6 +632,8 @@ class SyncTab(object):
                     self._status = "ready"
                     self._message = self._plan_summary(plan)
                 self._log_line("对比完成：" + self._plan_summary(plan))
+                if old_plan is not None and old_plan is not plan:
+                    old_plan.close()
                 self._notify_state()
             except state_db.TaskLockedError:
                 self._set_error("已有任务在运行（传输或同步），请等它结束再试")

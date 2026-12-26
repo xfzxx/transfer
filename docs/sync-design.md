@@ -1123,3 +1123,26 @@ web_kit 替身层限制：仍用 Listbox，不引入 Treeview）：
   全量 dict；更大（千万级）需要磁盘化/流式计划与 baseline。
 - 首次同步若 baseline 为空，`execute` 仍会为所有 equal 行写基线（4.4M 行）；本次未跳过。
 - 100,000 行 DOM/Listbox 的渲染性能尚未压测；超过 10 万差异仍受上限。
+
+---
+
+## 27. 大计划 equal 行磁盘溢出（2026-12-26，v2.7.12）
+
+### 27.1 改动
+
+- 新增 `_EqualRows`（list 兼容）：默认收集 equal 紧凑行；超过 **200,000 行** 时创建临时 SQLite
+  （`DATA_DIR\.sync_equal_*.sqlite`，`journal_mode=OFF / synchronous=OFF`，2000 行一批）并把已有行写入，
+  之后的 equal 行直接落盘，不再常驻 Python tuple 列表。
+- `build_plan` 把同一个 `_EqualRows` sink 传给 `_plan_pair` / `_build_pair_items`；小计划仍是纯 list 行为。
+- `SyncPlan.page` 的 `_page_merge` 改为迭代 equal 行（store 只顺序读当前页所需行），不再依赖下标；
+  相同/全部/合并分页都能走 SQLite；`plan._equal_rows` 仍支持 `len/iter/slice`。
+- `execute` 的 skipped 计数与 baseline 写回直接遍历 `_equal_rows`（磁盘行逐条读），**没有跳过 baseline**。
+- `SyncPlan.close()` 关闭并删除临时 SQLite；Tk 替换旧计划时释放。
+- 边界：`build_plan` 的扫描结果 `lres/rres.files` 与 `baseline` 仍为内存 dict；本次只解决计划返回后的
+  equal 行常驻内存，尚未做扫描/基线的流式 SQLite。更大规模还需要下一阶段。
+
+### 27.2 验证
+
+- 新增 `test_equal_rows_spill_to_sqlite_and_page`：20 行、threshold=3 触发溢出；`len/iter/slice`、
+  `page(category=equal)`、`page(hide_equal=False)` 均正确，`_items_cache is None`。
+- 全量 `pytest` → 276 passed；ruff 通过。

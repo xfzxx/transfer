@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import shutil
+import sqlite3
 import stat
 import tempfile
 import threading
@@ -192,6 +193,163 @@ class PlanItem(object):
         return d
 
 
+class _EqualSQLite(object):
+    """紧凑 equal 行的磁盘存储（只在大计划溢出时使用）。"""
+
+    def __init__(self):
+        fd, self.path = tempfile.mkstemp(prefix=".sync_equal_", suffix=".sqlite",
+                                         dir=config.DATA_DIR)
+        os.close(fd)
+        self._conn = sqlite3.connect(self.path)
+        self._conn.execute("PRAGMA journal_mode=OFF")
+        self._conn.execute("PRAGMA synchronous=OFF")
+        self._conn.execute("PRAGMA temp_store=MEMORY")
+        self._conn.execute("PRAGMA cache_size=-65536")
+        self._conn.execute(
+            "CREATE TABLE rows (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "pair_id TEXT, rel TEXT, l_size INTEGER, l_mtime INTEGER, "
+            "l_precision TEXT, r_size INTEGER, r_mtime INTEGER, "
+            "r_precision TEXT, l_file_id TEXT, r_file_id TEXT, "
+            "baseline_dirty INTEGER)")
+        self._conn.commit()
+        self._pending = []
+        self._count = 0
+
+    def add(self, t):
+        self._pending.append(t)
+        self._count += 1
+        if len(self._pending) >= 2000:
+            self._flush()
+
+    def add_many(self, rows):
+        rows = list(rows)
+        if not rows:
+            return
+        self._flush()
+        self._conn.executemany(
+            "INSERT INTO rows (pair_id, rel, l_size, l_mtime, l_precision, "
+            "r_size, r_mtime, r_precision, l_file_id, r_file_id, "
+            "baseline_dirty) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            [(t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9],
+              int(bool(t[10]))) for t in rows])
+        self._conn.commit()
+        self._count += len(rows)
+
+    def _flush(self):
+        if not self._pending:
+            return
+        self._conn.executemany(
+            "INSERT INTO rows (pair_id, rel, l_size, l_mtime, l_precision, "
+            "r_size, r_mtime, r_precision, l_file_id, r_file_id, "
+            "baseline_dirty) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            [(t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9],
+              int(bool(t[10]))) for t in self._pending])
+        self._pending = []
+        self._conn.commit()
+
+    @staticmethod
+    def _tuple(row):
+        return (row[1], row[2], row[3], row[4], row[5], row[6], row[7],
+                row[8], row[9], row[10], bool(row[11]))
+
+    def __len__(self):
+        return self._count
+
+    def iter_all(self):
+        self._flush()
+        cur = self._conn.execute(
+            "SELECT id, pair_id, rel, l_size, l_mtime, l_precision, r_size, "
+            "r_mtime, r_precision, l_file_id, r_file_id, baseline_dirty "
+            "FROM rows ORDER BY id")
+        for row in cur:
+            yield self._tuple(row)
+
+    def get_slice(self, start, stop):
+        self._flush()
+        start = max(0, int(start or 0))
+        if stop is None:
+            lim = -1
+        else:
+            lim = max(0, int(stop) - start)
+        cur = self._conn.execute(
+            "SELECT id, pair_id, rel, l_size, l_mtime, l_precision, r_size, "
+            "r_mtime, r_precision, l_file_id, r_file_id, baseline_dirty "
+            "FROM rows ORDER BY id LIMIT ? OFFSET ?", (lim, start))
+        return [self._tuple(row) for row in cur]
+
+    def __getitem__(self, key):
+        if isinstance(key, slice):
+            start = key.start or 0
+            if start < 0 or (key.stop is not None and key.stop < 0):
+                rows = list(self.iter_all())
+                return rows[key]
+            return self.get_slice(start, key.stop)
+        rows = self.get_slice(key, key + 1)
+        if not rows:
+            raise IndexError(key)
+        return rows[0]
+
+    def close(self):
+        try:
+            self._flush()
+            self._conn.close()
+        except Exception:
+            pass
+        try:
+            os.remove(self.path)
+        except OSError:
+            pass
+
+
+class _EqualRows(object):
+    """list 兼容的 equal 行容器：超过 threshold 后把已有行溢到 SQLite，后续直接落盘。"""
+
+    def __init__(self, threshold=200000):
+        self._threshold = max(1, int(threshold))
+        self._list = []
+        self._store = None
+        self._count = 0
+
+    def append(self, t):
+        self._count += 1
+        if self._store is not None:
+            self._store.add(t)
+            return
+        self._list.append(t)
+        if len(self._list) >= self._threshold:
+            self._store = _EqualSQLite()
+            self._store.add_many(self._list)
+            self._list = []
+
+    def extend(self, rows):
+        for t in rows:
+            self.append(t)
+
+    def __len__(self):
+        return self._count
+
+    def __bool__(self):
+        return self._count > 0
+
+    def __iter__(self):
+        if self._store is not None:
+            yield from self._store.iter_all()
+        else:
+            yield from self._list
+
+    def __getitem__(self, key):
+        if self._store is not None:
+            return self._store[key]
+        return self._list[key]
+
+    def close(self):
+        if self._store is not None:
+            self._store.close()
+            self._store = None
+        self._list = []
+        self._count = 0
+
+
 class SyncPlan(object):
     __slots__ = ("job_token", "job", "_real_items", "_equal_rows", "_items_cache",
                  "pair_infos", "dirs_to_create",
@@ -237,6 +395,14 @@ class SyncPlan(object):
 
     def total(self):
         return len(self._real_items) + len(self._equal_rows)
+
+    def close(self):
+        """释放大计划的磁盘溢出文件（小计划无操作）。"""
+        try:
+            if hasattr(self._equal_rows, "close"):
+                self._equal_rows.close()
+        except Exception:
+            pass
 
     def recount(self):
         counts, actions = {}, {}
@@ -285,21 +451,29 @@ class SyncPlan(object):
         order = {p.get("id"): i for i, p in enumerate(self.job.get("pairs", []))}
         real = sorted(real_items, key=lambda it: (order.get(it.pair_id, 9999), it.rel))
         total = len(real) + len(eq_rows)
+        eq_it = iter(eq_rows)
+        try:
+            eq = next(eq_it)
+        except StopIteration:
+            eq = None
         out = []
-        i = j = idx = 0
+        i = idx = 0
         stop = offset + limit
-        while idx < stop and (i < len(real) or j < len(eq_rows)):
-            take_real = (j >= len(eq_rows) or (
+        while idx < stop and (i < len(real) or eq is not None):
+            take_real = (eq is None or (
                 i < len(real) and (order.get(real[i].pair_id, 9999), real[i].rel)
-                <= (order.get(eq_rows[j][0], 9999), eq_rows[j][1])))
+                <= (order.get(eq[0], 9999), eq[1])))
             if take_real:
                 if idx >= offset:
                     out.append(real[i].to_dict(variant))
                 i += 1
             else:
                 if idx >= offset:
-                    out.append(_equal_row_item(eq_rows[j]).to_dict(variant))
-                j += 1
+                    out.append(_equal_row_item(eq).to_dict(variant))
+                try:
+                    eq = next(eq_it)
+                except StopIteration:
+                    eq = None
             idx += 1
         return {"total": total, "offset": offset, "limit": limit, "rows": out}
 
@@ -1382,12 +1556,13 @@ class SyncEngine(object):
         t0 = time.time()
         items, pair_infos, dirs_to_create, baseline_gone = [], [], {}, {}
         dirs_to_delete = {}
-        equal_rows = []
+        equal_rows = _EqualRows()
         with self._compare_guard() as (task_id, fin):
             for idx, pair in enumerate(job["pairs"]):
                 if stop_event is not None and stop_event.is_set():
                     raise SyncCancelled("已停止")
-                one = self._plan_pair(job, pair, idx, pmap, stop_event, progress)
+                one = self._plan_pair(job, pair, idx, pmap, stop_event, progress,
+                                      equal_rows=equal_rows)
                 items.extend(one["items"])
                 if one["dirs"]:
                     dirs_to_create[pair["id"]] = one["dirs"]
@@ -1395,7 +1570,6 @@ class SyncEngine(object):
                     dirs_to_delete[pair["id"]] = one["dirs_delete"]
                 if one["gone"]:
                     baseline_gone[pair["id"]] = one["gone"]
-                equal_rows.extend(one.get("equal_rows") or ())
                 pair_infos.append(one["info"])
                 fin["total_seen"] = len(items)
         plan = SyncPlan(job_token(job), job, items, pair_infos, dirs_to_create,
@@ -1406,7 +1580,8 @@ class SyncEngine(object):
                                   for k, v in sorted(plan.counts.items()))))
         return plan
 
-    def _plan_pair(self, job, pair, idx, pmap, stop_event, progress):
+    def _plan_pair(self, job, pair, idx, pmap, stop_event, progress,
+                   equal_rows=None):
         left = _make_endpoint(pair["left"], pmap, log=self._log,
                               timeout=self._ftp_timeout)
         right = _make_endpoint(pair["right"], pmap, log=self._log,
@@ -1440,7 +1615,8 @@ class SyncEngine(object):
                 len(lres.files), len(rres.files)))
             (pair_items, pair_dirs, gone, pair_dirs_del,
              pair_equal) = self._build_pair_items(
-                job, pair, left, right, baseline, lres, rres, stop_event, progress)
+                job, pair, left, right, baseline, lres, rres, stop_event, progress,
+                equal_rows=equal_rows)
             return {
                 "items": pair_items, "dirs": pair_dirs, "gone": gone,
                 "dirs_delete": pair_dirs_del,
@@ -1464,7 +1640,7 @@ class SyncEngine(object):
                 config.SYNC_VARIANT_LABELS.get(variant, variant)))
 
     def _build_pair_items(self, job, pair, left, right, baseline, lres, rres,
-                          stop_event, progress):
+                          stop_event, progress, equal_rows=None):
         mode = job["compare"]
         tol = job["mtime_tolerance_s"]
         variant = job["variant"]
@@ -1474,7 +1650,7 @@ class SyncEngine(object):
         self._fill_side_file_ids(left, lres, baseline, "l")
         self._fill_side_file_ids(right, rres, baseline, "r")
         items = []
-        equal_rows = []
+        equal_rows = [] if equal_rows is None else equal_rows
         rels = sorted(set(lres.files) | set(rres.files))
 
         # 仅大小写不同的跨端同名文件：Windows 本地端会撞在一起。双方都标错误、不执行。
