@@ -1090,3 +1090,36 @@ web_kit 替身层限制：仍用 Listbox，不引入 Treeview）：
 
 - 本地同步 + 原生等价测试 46 例通过；全量见最终报告
 - 说明：本机没有真实 SMB 环境；原生扫描只在本机临时目录/模拟 UNC 标志下验证，真实网络盘速度需现场测。
+
+---
+
+## 26. 大计划差异列表加载（2026-12-26，v2.7.11）
+
+用户现场：计划共 4,413,538 项，差异 15,757 项；Web 只加载 3000 项。原来差异列表也受 3000 上限限制，
+且「全部/相同」会 `plan.items` 全量物化 equal 行（数百万 PlanItem）导致卡死。
+
+### 26.1 改动
+
+- Web：默认只看差异时 `maxRows` 上限从 3000 提到 **100,000**（差异/分类筛选）；「全部」（含 440 万 equal）
+  和「相同」分类仍只加载 3000 起步，点「加载更多」按 50,000/3000 增长。
+- Tk：只看差异/分类筛选时 `_load_all_plan_rows` 上限 100,000；全部/相同仍 3000。
+- `SyncPlan.page` 不再为了「全部/相同」全量物化 equal：
+  - `category="equal"` 直接切 `_equal_rows` 的当前页（只有极少数 real equal 时才归并）；
+  - `category=""` 且 `hide_equal=False` 时用 `_page_merge` 按 (目录对, 相对路径) 归并真实项与紧凑行，
+    只物化当前页；
+  - `plan._items_cache` 仍保持 None，只有测试/CSV/显式 `.items` 才物化。
+- 大差异（>3000 行）运行中不再每 250ms 全量重拉计划行（Web/Tk 都跳过运行中的逐项刷新），
+  完成后统一刷新一次，避免 15k 行时轮询把界面拖死。
+
+### 26.2 验证
+
+- 新增 `test_lazy_equal_page_does_not_materialize_all`：50 个相同文件，`page(category="equal")`、
+  `page(hide_equal=False)` 都只返回当前页且 `_items_cache is None`；`hide_equal=True` 返回空。
+- `pytest` 目标测试 + CLI/native 9 例通过；ruff、node --check 通过。
+
+### 26.3 仍未解决（下一步）
+
+- **内存**：4.4M 的 equal 行仍全部是 Python 紧凑 tuple（约 GB 级）；baseline 仍 `load_sync_state`
+  全量 dict；更大（千万级）需要磁盘化/流式计划与 baseline。
+- 首次同步若 baseline 为空，`execute` 仍会为所有 equal 行写基线（4.4M 行）；本次未跳过。
+- 100,000 行 DOM/Listbox 的渲染性能尚未压测；超过 10 万差异仍受上限。

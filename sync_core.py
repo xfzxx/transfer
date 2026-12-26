@@ -280,17 +280,30 @@ class SyncPlan(object):
             "rev": self.rev,
         }
 
-    def page(self, offset=0, limit=200, category=None, hide_equal=False):
-        if category and category != "all":
-            if category == R.CAT_EQUAL and self._equal_rows:
-                rows = [it for it in self.items if it.category == category]
+    def _page_merge(self, real_items, eq_rows, offset, limit, variant):
+        """按 (目录对顺序, 相对路径) 归并真实项与紧凑 equal 行，只物化当前页。"""
+        order = {p.get("id"): i for i, p in enumerate(self.job.get("pairs", []))}
+        real = sorted(real_items, key=lambda it: (order.get(it.pair_id, 9999), it.rel))
+        total = len(real) + len(eq_rows)
+        out = []
+        i = j = idx = 0
+        stop = offset + limit
+        while idx < stop and (i < len(real) or j < len(eq_rows)):
+            take_real = (j >= len(eq_rows) or (
+                i < len(real) and (order.get(real[i].pair_id, 9999), real[i].rel)
+                <= (order.get(eq_rows[j][0], 9999), eq_rows[j][1])))
+            if take_real:
+                if idx >= offset:
+                    out.append(real[i].to_dict(variant))
+                i += 1
             else:
-                rows = [it for it in self._real_items if it.category == category]
-        elif hide_equal:
-            rows = [it for it in self._real_items if it.category != R.CAT_EQUAL]
-        else:
-            rows = self.items
-        total = len(rows)
+                if idx >= offset:
+                    out.append(_equal_row_item(eq_rows[j]).to_dict(variant))
+                j += 1
+            idx += 1
+        return {"total": total, "offset": offset, "limit": limit, "rows": out}
+
+    def page(self, offset=0, limit=200, category=None, hide_equal=False):
         try:
             offset = max(0, int(offset))
         except (TypeError, ValueError):
@@ -300,8 +313,26 @@ class SyncPlan(object):
         except (TypeError, ValueError):
             limit = 200
         variant = self.job.get("variant")
-        return {"total": total, "offset": offset, "limit": limit,
-                "rows": [it.to_dict(variant) for it in rows[offset:offset + limit]]}
+        if category == R.CAT_EQUAL:
+            real_eq = [it for it in self._real_items if it.category == R.CAT_EQUAL]
+            if not self._equal_rows:
+                rows = real_eq
+                return {"total": len(rows), "offset": offset, "limit": limit,
+                        "rows": [it.to_dict(variant) for it in rows[offset:offset + limit]]}
+            return self._page_merge(real_eq, self._equal_rows, offset, limit, variant)
+        if category and category != "all":
+            rows = [it for it in self._real_items if it.category == category]
+            return {"total": len(rows), "offset": offset, "limit": limit,
+                    "rows": [it.to_dict(variant) for it in rows[offset:offset + limit]]}
+        if hide_equal:
+            rows = [it for it in self._real_items if it.category != R.CAT_EQUAL]
+            return {"total": len(rows), "offset": offset, "limit": limit,
+                    "rows": [it.to_dict(variant) for it in rows[offset:offset + limit]]}
+        if not self._equal_rows:
+            rows = self._real_items
+            return {"total": len(rows), "offset": offset, "limit": limit,
+                    "rows": [it.to_dict(variant) for it in rows[offset:offset + limit]]}
+        return self._page_merge(self._real_items, self._equal_rows, offset, limit, variant)
 
     def all_rows(self):
         variant = self.job.get("variant")

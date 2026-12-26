@@ -1514,9 +1514,20 @@ const SYNC_CAT_LABELS = {
 };
 
 const SYNC_TREE_PAGE = 3000;
+const SYNC_DIFF_MAX = 100000;
+function syncPlanMaxRows() {
+  if (syncPlan.category === "equal") return SYNC_TREE_PAGE;
+  if (syncPlan.category || syncPlan.diffOnly) return SYNC_DIFF_MAX;
+  return SYNC_TREE_PAGE;
+}
+function syncPlanLoadStep() {
+  if (syncPlan.category === "equal") return SYNC_TREE_PAGE;
+  if (syncPlan.category || syncPlan.diffOnly) return 50000;
+  return SYNC_TREE_PAGE;
+}
 const syncPlan = {
   key: "", status: "", rev: 0, category: "", rows: [], total: 0, loaded: 0,
-  loading: false, reqSeq: 0, maxRows: SYNC_TREE_PAGE, lastLoad: 0,
+  loading: false, reqSeq: 0, maxRows: SYNC_DIFF_MAX, lastLoad: 0,
   sort: { key: "name", dir: 1 }, collapsed: new Set(), search: "", diffOnly: true,
   error: "",
 };
@@ -2034,7 +2045,7 @@ function renderSyncPlanMeta(s, shownFiles, nodeCount) {
         b.addEventListener("click", () => {
           syncPlan.category = c.key;
           syncPlan.diffOnly = c.key === "" && !!c.diff;
-          syncPlan.maxRows = SYNC_TREE_PAGE;
+          syncPlan.maxRows = syncPlanMaxRows();
           const cb = $("#sync-only-diff");
           if (cb) cb.checked = syncPlan.diffOnly;
           loadSyncPlan();
@@ -2432,7 +2443,7 @@ function renderSync() {
     syncPlan.total = 0;
     syncPlan.loaded = 0;
     syncPlan.error = "";
-    syncPlan.maxRows = SYNC_TREE_PAGE;
+    syncPlan.maxRows = syncPlanMaxRows();
     syncPlan.sort = { key: "name", dir: 1 };
     syncPlan.collapsed = new Set();
     syncPlan.search = "";
@@ -2455,7 +2466,8 @@ function renderSync() {
     if (key) loadSyncPlan();
   }
   /* 运行中轮询：让每一行显示 完成/失败/跳过/进行中 */
-  if (key && isRun && !syncPlan.loading && Date.now() - syncPlan.lastLoad > 250) {
+  if (key && isRun && !syncPlan.loading && syncPlan.loaded <= 3000 &&
+      Date.now() - syncPlan.lastLoad > 250) {
     loadSyncPlan();
   }
 }
@@ -2820,10 +2832,10 @@ function bindSync() {
     syncPlan.diffOnly = !!$("#sync-only-diff").checked;
     if (syncPlan.diffOnly && syncPlan.category === "equal") {
       syncPlan.category = "";
-      syncPlan.maxRows = SYNC_TREE_PAGE;
+      syncPlan.maxRows = syncPlanMaxRows();
       loadSyncPlan();
     } else if (!syncPlan.category) {
-      syncPlan.maxRows = SYNC_TREE_PAGE;
+      syncPlan.maxRows = syncPlanMaxRows();
       loadSyncPlan();
     } else {
       renderSyncPlan();
@@ -2859,7 +2871,7 @@ function bindSync() {
     renderSyncPlan();
   });
   $("#sync-loadmore-btn").addEventListener("click", () => {
-    syncPlan.maxRows += SYNC_TREE_PAGE;
+    syncPlan.maxRows += syncPlanLoadStep();
     loadSyncPlan();
   });
 

@@ -858,3 +858,23 @@ def test_remote_fs_side_skips_file_id_stat(tmp_path, monkeypatch):
     sync_core.SyncEngine._fill_side_file_ids(ep, res, {}, "l")
     assert calls == []
     assert res.files["a.dcm"].file_id is None
+
+
+def test_lazy_equal_page_does_not_materialize_all(tmp_path):
+    env = Env(tmp_path)
+    for i in range(50):
+        write(env.left / ("f%02d.dcm" % i), b"x", 1000)
+    job = env.job()
+    env.run(job)                       # 建基线
+    plan = env.plan(job)
+    assert plan.counts == {R.CAT_EQUAL: 50}
+    assert len(plan._equal_rows) == 50
+    assert plan._items_cache is None
+    p1 = plan.page(0, 10, category="equal")
+    assert p1["total"] == 50 and len(p1["rows"]) == 10
+    assert plan._items_cache is None
+    p2 = plan.page(0, 10, hide_equal=False)
+    assert p2["total"] == 50 and len(p2["rows"]) == 10
+    assert plan._items_cache is None
+    p3 = plan.page(0, 10, hide_equal=True)
+    assert p3["total"] == 0 and p3["rows"] == []

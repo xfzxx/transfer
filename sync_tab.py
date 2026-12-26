@@ -2020,7 +2020,14 @@ class SyncTab(object):
         """Web 版已改成一页加载；Tk 隐藏的翻页按钮保留为 no-op。"""
         return
 
-    def _load_all_plan_rows(self, cap=3000):
+    def _load_all_plan_rows(self, cap=None):
+        if cap is None:
+            if self._page_category == "equal":
+                cap = 3000
+            elif self._page_category or self._tk_only_diff.get():
+                cap = 100000
+            else:
+                cap = 3000
         rows = []
         total = 0
         off = 0
@@ -2411,7 +2418,8 @@ class SyncTab(object):
             # 运行中：每 ~0.8 秒重画当前列表，让每行显示完成/失败/跳过/当前高亮
             if status in ("running", "stopping") and not hasattr(self.sync_plan_list, "_kind"):
                 now = time.time()
-                if now - self._tk_last_plan_refresh > 0.8:
+                if (now - self._tk_last_plan_refresh > 0.8
+                        and len(self._page_rows) <= 3000):
                     self._tk_last_plan_refresh = now
                     self._refresh_plan_view()
         except Exception:                   # noqa: BLE001 —— 轮询绝不能让界面停摆
