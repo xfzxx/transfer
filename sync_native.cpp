@@ -255,19 +255,14 @@ static std::tuple<std::vector<std::tuple<std::string, long long, long long>>,
                   std::vector<std::tuple<std::string, std::string>>, long long>
 scan_local(const std::string& root_s, int workers,
            const std::string& version_dir, const std::string& tmp_tag,
-           const std::string& part_suffix, const std::string& out_path = "") {
+           const std::string& part_suffix, const std::string& out_path = "",
+           size_t collect_limit = 0) {
     std::vector<std::tuple<std::string, long long, long long>> files;
     std::vector<std::string> dirs;
     std::vector<std::tuple<std::string, std::string>> errors;
     long long reserved = 0, links = 0, file_count = 0;
     std::ofstream out;
-    if (!out_path.empty()) {
-        out.open(std::filesystem::path(to_wide(out_path)),
-                 std::ios::binary | std::ios::trunc);
-        if (!out.is_open()) {
-            errors.emplace_back(".", "无法创建扫描临时文件");
-        }
-    }
+    bool spilled = false;
     std::wstring root = to_wide(root_s);
     while (root.size() > 1 &&
            (root.back() == L'\\' || root.back() == L'/') &&
@@ -364,7 +359,30 @@ scan_local(const std::string& root_s, int workers,
                 reserved += lreserved;
                 links += llinks;
                 file_count += (long long)lfiles.size();
-                if (!out_path.empty()) {
+                bool collect_ok = out_path.empty() ||
+                    (collect_limit > 0 && !spilled &&
+                     file_count <= (long long)collect_limit);
+                if (!collect_ok && !out_path.empty()) {
+                    if (!spilled) {
+                        out.open(std::filesystem::path(to_wide(out_path)),
+                                 std::ios::binary | std::ios::trunc);
+                        if (!out.is_open()) {
+                            errors.emplace_back(".", "无法创建扫描临时文件");
+                        }
+                        for (auto& t : files) {
+                            const std::string& rel = std::get<0>(t);
+                            uint32_t n = (uint32_t)rel.size();
+                            long long sz = std::get<1>(t), mt = std::get<2>(t);
+                            out.write(reinterpret_cast<const char*>(&n), sizeof(n));
+                            out.write(rel.data(), (std::streamsize)rel.size());
+                            out.write(reinterpret_cast<const char*>(&sz), sizeof(sz));
+                            out.write(reinterpret_cast<const char*>(&mt), sizeof(mt));
+                        }
+                        files.clear();
+                        spilled = true;
+                    }
+                }
+                if (!out_path.empty() && spilled) {
                     for (auto& t : lfiles) {
                         const std::string& rel = std::get<0>(t);
                         uint32_t n = (uint32_t)rel.size();
@@ -496,7 +514,8 @@ PYBIND11_MODULE(sync_native, m) {
     m.def("scan_local", &scan_local, "native local/UNC directory scan",
           py::arg("root"), py::arg("workers"), py::arg("version_dir"),
           py::arg("tmp_tag"), py::arg("part_suffix"),
-          py::arg("out_path") = std::string());
+          py::arg("out_path") = std::string(),
+          py::arg("collect_limit") = (size_t)0);
     m.def("copy_new_files", &copy_new_files,
           "batch copy new local files (no overwrite, no versioning)");
 #endif

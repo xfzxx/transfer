@@ -61,6 +61,8 @@ _SCAN_PROGRESS_EVERY = 200
 _LARGE_PLAN_FILES = 200000
 _EQUAL_BASELINE_BULK = 100000
 _LARGE_SQLITE_MEMORY = 500000   # 300k～50 万左右用内存 SQLite，省磁盘临时库
+_MEDIUM_SCAN_LIMIT = 300000      # 每侧最多收 30 万条到内存；超过则落二进制
+_MEDIUM_PLAN_FILES = 600000      # 两侧合计 ≤60 万走内存原始分类路径
 
 
 class SyncError(Exception):
@@ -789,7 +791,7 @@ class LocalEndpoint(object):
             raise SyncCancelled("已停止")
         return res
 
-    def scan_stream_file(self, workers=1):
+    def scan_stream_file(self, workers=1, collect_limit=0):
         """原生扫描到临时二进制文件（供大计划流式落 SQLite；小计划再读回）。"""
         fd, path = tempfile.mkstemp(prefix=".sync_scan_", suffix=".bin",
                                     dir=config.DATA_DIR)
@@ -798,16 +800,42 @@ class LocalEndpoint(object):
             raw = sync_native.scan_local(
                 self.root, max(1, min(int(workers or 1), 4)),
                 config.SYNC_VERSION_DIR, config.SYNC_TMP_TAG,
-                config.SYNC_PART_SUFFIX, path)
+                config.SYNC_PART_SUFFIX, path, int(collect_limit or 0))
         except Exception:
             try:
                 os.remove(path)
             except OSError:
                 pass
             raise
-        _files, dirs, reserved, links, errors, count = raw
+        files, dirs, reserved, links, errors, count = raw
         return {"path": path, "dirs": dirs, "reserved": reserved,
-                "links": links, "errors": errors, "count": count}
+                "links": links, "errors": errors, "count": count,
+                "files": files, "spilled": bool(count) and not files}
+
+    def result_from_list(self, scan, flt, stop_event, progress):
+        """内存扫描列表 → ScanResult（过滤、Entry、进度）；不读二进制。"""
+        res = ScanResult()
+        res.dirs.update(scan.get("dirs") or ())
+        res.reserved = int(scan.get("reserved") or 0)
+        res.links = int(scan.get("links") or 0)
+        for rel, msg in scan.get("errors") or ():
+            res.errors.append((rel, msg))
+        count = 0
+        for rel, size, mtime in scan.get("files") or ():
+            if stop_event is not None and stop_event.is_set():
+                raise SyncCancelled("已停止")
+            if flt is not None and not R.passes_filter(rel, size, mtime, flt):
+                continue
+            res.files[rel] = Entry(rel, size, mtime, "s")
+            res.total_bytes += int(size)
+            count += 1
+            if progress is not None and count % _SCAN_PROGRESS_EVERY == 0:
+                progress({"files": count, "bytes": res.total_bytes,
+                          "dirs": len(res.dirs)})
+        if progress is not None:
+            progress({"files": count, "bytes": res.total_bytes,
+                      "dirs": len(res.dirs)})
+        return res
 
     def load_stream_file(self, scan, flt, stop_event, progress):
         """把流式扫描文件读成 ScanResult（过滤、建 Entry、进度），并删除临时文件。"""
@@ -1782,9 +1810,9 @@ class SyncEngine(object):
                 progress({"phase": "scan", "pair": _idx, "side": "right", **d})
 
         scan_workers = max(1, min(int(job.get("threads") or 1), 4))
-        lscan = left.scan_stream_file(scan_workers)
+        lscan = left.scan_stream_file(scan_workers, _MEDIUM_SCAN_LIMIT)
         try:
-            rscan = right.scan_stream_file(scan_workers)
+            rscan = right.scan_stream_file(scan_workers, _MEDIUM_SCAN_LIMIT)
         except Exception:
             try:
                 os.remove(lscan["path"])
@@ -1800,9 +1828,11 @@ class SyncEngine(object):
             nright = int(rscan.get("count") or 0)
             self._log("对比 [%s] %s ↔ %s：左 %d 个文件 / 右 %d 个文件" % (
                 pair["id"], left.describe(), right.describe(), nleft, nright))
-            if nleft + nright <= _LARGE_PLAN_FILES:
-                lres = left.load_stream_file(lscan, flt, stop_event, _lprog)
-                rres = right.load_stream_file(rscan, flt, stop_event, _rprog)
+            use_memory = (not lscan.get("spilled") and not rscan.get("spilled")
+                          and nleft + nright <= _MEDIUM_PLAN_FILES)
+            if use_memory:
+                lres = left.result_from_list(lscan, flt, stop_event, _lprog)
+                rres = right.result_from_list(rscan, flt, stop_event, _rprog)
                 try:
                     baseline = self._db.load_sync_state(pair["id"]) if self._db else {}
                 except Exception as e:
@@ -1810,7 +1840,8 @@ class SyncEngine(object):
                 (pair_items, pair_dirs, gone, pair_dirs_del,
                  pair_equal) = self._build_pair_items(
                     job, pair, left, right, baseline, lres, rres, stop_event,
-                    progress, equal_rows=equal_rows)
+                    progress, equal_rows=equal_rows,
+                    fill_ids=(nleft + nright <= _LARGE_PLAN_FILES))
                 return {
                     "items": pair_items, "dirs": pair_dirs, "gone": gone,
                     "dirs_delete": pair_dirs_del, "equal_rows": pair_equal,
@@ -2295,15 +2326,16 @@ class SyncEngine(object):
                 config.SYNC_VARIANT_LABELS.get(variant, variant)))
 
     def _build_pair_items(self, job, pair, left, right, baseline, lres, rres,
-                          stop_event, progress, equal_rows=None):
+                          stop_event, progress, equal_rows=None, fill_ids=True):
         mode = job["compare"]
         tol = job["mtime_tolerance_s"]
         variant = job["variant"]
         allow_delete = job["allow_delete"]
         # 本地端 file id 按需补：路径没变且侧边大小/mtime 与基线一致 → 复用基线里的 id，
         # 不调 os.stat；新增/改过的文件才 stat 一次（Windows DirEntry.stat 没有 st_ino）。
-        self._fill_side_file_ids(left, lres, baseline, "l")
-        self._fill_side_file_ids(right, rres, baseline, "r")
+        if fill_ids:
+            self._fill_side_file_ids(left, lres, baseline, "l")
+            self._fill_side_file_ids(right, rres, baseline, "r")
         items = []
         equal_rows = [] if equal_rows is None else equal_rows
         rels = sorted(set(lres.files) | set(rres.files))

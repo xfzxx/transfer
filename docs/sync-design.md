@@ -1348,3 +1348,16 @@ web_kit 替身层限制：仍用 Listbox，不引入 Treeview）：
   仍比 FFS 慢约 1.7～1.9x，目标未达成。
 - 无 baseline 时 C++ `classify_batch` 接受空 `base_has` 向量，Python 不再构造 7 个空基线数组。
 - 全量 `pytest` → 278 passed；ruff 通过；本机已装 v2.7.21。
+
+---
+
+## 37. 60 万以内改走原生扫描 + 内存 PlanItem（2026-12-26，v2.7.22）
+
+- C++ `scan_local` 新增 `collect_limit`：worker 先收集内存列表；超过上限才把已有项写入二进制临时文件并继续落盘；
+  返回 files 列表 + count。避免 30 万级文件先写二进制再读回。
+- `scan_stream_file(..., collect_limit)`；`LocalEndpoint.result_from_list()` 把内存列表直接建成 `ScanResult`。
+- 本地↔本地：两侧均未溢出且合计 ≤60 万时走内存路径（`_build_pair_items`，`fill_ids=False`），
+  >60 万才走二进制 + SQLite 的大路径；≤20 万仍填 file id，20～60 万不填（大路径本来也只给差异项填）。
+- 300k（150k 两侧）实测本工具 build_plan：**2.58～2.78s**（v2.7.21 为 2.75～2.89s）；
+  FFS 14.14 同数据仍为 1.52～1.65s，**未达标**。
+- 全量 `pytest` → 278 passed；ruff 通过；本机已装 v2.7.22。
