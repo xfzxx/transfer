@@ -1542,3 +1542,11 @@ web_kit 替身层限制：仍用 Listbox，不引入 Treeview）：
   equal 行条件改为 `cat == CAT_EQUAL`，content equal 的哈希结果不再把 equal 行误转成 PlanItem。
 - 仍未解决：>1200 万回退 SQLite；content/custom 会逐文件在 Python 分支（不做 C++ 分类）；
   同步执行没有批处理加速。全量 `pytest` 278 passed；ruff 通过；目标未完成。
+
+---
+
+## 50. 复制 worker 翻倍（2026-12-26，v2.7.35）
+
+- 本地批量复制（新文件原生 `copy_new_files`）worker 从 `threads`（上限 8）改为 `threads*2`（上限 8）；
+- 覆盖/删除/版本仍走通用 Python 路径；只提高新文件复制并发，不改变语义。
+- 全量 `pytest` 278 passed；ruff 通过；目标未完成。

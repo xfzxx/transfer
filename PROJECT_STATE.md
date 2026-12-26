@@ -340,6 +340,8 @@
 >
 > **【所有模式 raw · 2026-12-26 · v2.7.34】**：raw_ok 放开到 content/custom；content equal 行修复；
 > 仍 ≤1200 万、content/custom Python 分支慢、同步未改。
+>
+> **【复制 worker · 2026-12-26 · v2.7.35】**：本地新文件原生复制 worker threads*2（上限 8）；覆盖/删除/版本未改。
 
 ### 0.2 铁规（**判据真在守它，不是口号**）
 

@@ -77,6 +77,7 @@
   2.7.32 有 baseline 的 time_size/size raw 内存路径；4.4M UNC baseline 88.56s。
   2.7.33 原生扫描实时进度（scan_status）+ 扫描线程翻倍；修复“扫描中”一分钟不动。
   2.7.34 所有模式共享 raw 内存路径（content/custom 走 Python 分支）；仍 ≤1200 万。
+  2.7.35 复制 worker 翻倍（threads*2，上限 8）；覆盖/删除/版本仍未改。
 
 ## 直接使用（exe）
 

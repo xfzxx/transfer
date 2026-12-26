@@ -3029,7 +3029,7 @@ class SyncEngine(object):
 
                 # 并发只对「本地↔本地 的复制」生效（LocalEndpoint 无状态，可共享）；
                 # FTP 端点持有连接，仍按顺序走。删除永远在复制之后、串行。
-                workers = max(1, min(int(job.get("threads") or 1), 8))
+                workers = max(1, min(int(job.get("threads") or 1) * 2, 8))
                 parallel, serial = [], []
                 for it in ordered:
                     if it.action in (R.ACT_COPY_L2R, R.ACT_COPY_R2L):
