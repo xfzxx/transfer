@@ -19,6 +19,7 @@ import datetime
 import errno
 import hashlib
 import json
+import mmap
 import os
 import shutil
 import sqlite3
@@ -118,22 +119,23 @@ def _is_network_path(path):
 
 def _iter_scan_bin(path):
     """读取原生扫描写出的二进制记录：uint32 rel 长度 + rel + int64 size + int64 mtime。"""
+    if os.path.getsize(path) == 0:
+        return
     with open(path, "rb") as f:
-        while True:
-            hdr = f.read(4)
-            if not hdr:
-                return
-            if len(hdr) != 4:
-                raise SyncError("扫描临时文件损坏")
-            n = struct.unpack("<I", hdr)[0]
-            raw = f.read(n)
-            if len(raw) != n:
-                raise SyncError("扫描临时文件损坏")
-            tail = f.read(16)
-            if len(tail) != 16:
-                raise SyncError("扫描临时文件损坏")
-            size, mtime = struct.unpack("<qq", tail)
-            yield raw.decode("utf-8", "replace"), size, mtime
+        with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+            pos, total = 0, len(mm)
+            while pos < total:
+                if total - pos < 4:
+                    raise SyncError("扫描临时文件损坏")
+                n = struct.unpack_from("<I", mm, pos)[0]
+                pos += 4
+                if pos + n + 16 > total:
+                    raise SyncError("扫描临时文件损坏")
+                rel = mm[pos:pos + n].decode("utf-8", "replace")
+                pos += n
+                size, mtime = struct.unpack_from("<qq", mm, pos)
+                pos += 16
+                yield rel, size, mtime
 
 
 class ScanResult(object):
@@ -241,7 +243,7 @@ class _EqualSQLite(object):
     def add(self, t):
         self._pending.append(t)
         self._count += 1
-        if len(self._pending) >= 2000:
+        if len(self._pending) >= 20000:
             self._flush()
 
     def add_many(self, rows):
@@ -1855,10 +1857,10 @@ class SyncEngine(object):
         try:
             conn.execute(
                 "CREATE TABLE l (rel TEXT PRIMARY KEY, size INTEGER, "
-                "mtime INTEGER, precision TEXT, file_id TEXT, cf TEXT)")
+                "mtime INTEGER, precision TEXT, file_id TEXT, cf TEXT) WITHOUT ROWID")
             conn.execute(
                 "CREATE TABLE r (rel TEXT PRIMARY KEY, size INTEGER, "
-                "mtime INTEGER, precision TEXT, file_id TEXT, cf TEXT)")
+                "mtime INTEGER, precision TEXT, file_id TEXT, cf TEXT) WITHOUT ROWID")
             for table, scan, prog in (("l", lscan, lprog), ("r", rscan, rprog)):
                 rows = []
                 inserted = 0
@@ -1871,9 +1873,9 @@ class SyncEngine(object):
                     rows.append((rel, size, mtime, "s", None, rel.casefold()))
                     total_bytes += int(size)
                     inserted += 1
-                    if len(rows) >= 2000:
+                    if len(rows) >= 20000:
                         conn.executemany(
-                            "INSERT OR REPLACE INTO %s "
+                            "INSERT INTO %s "
                             "(rel,size,mtime,precision,file_id,cf) "
                             "VALUES (?,?,?,?,?,?)" % table, rows)
                         rows = []
@@ -1882,7 +1884,7 @@ class SyncEngine(object):
                               "dirs": len(scan.get("dirs") or ())})
                 if rows:
                     conn.executemany(
-                        "INSERT OR REPLACE INTO %s "
+                        "INSERT INTO %s "
                         "(rel,size,mtime,precision,file_id,cf) "
                         "VALUES (?,?,?,?,?,?)" % table, rows)
                 conn.commit()
@@ -1913,40 +1915,22 @@ class SyncEngine(object):
             # 仅大小写不同的跨端同名文件：与内存版一致，双方标错误、不自动处理。
             case_errors = {}
             try:
-                groups = {}
-                for k, rrel in conn.execute(
-                        "SELECT cf, rel FROM "
-                        "(SELECT rel, cf FROM l UNION SELECT rel, cf FROM r) "
-                        "WHERE cf IN (SELECT cf FROM "
-                        "(SELECT rel, cf FROM l UNION SELECT rel, cf FROM r) "
-                        "GROUP BY cf HAVING COUNT(*) > 1)"):
-                    groups.setdefault(k, set()).add(rrel)
-                for rels in groups.values():
-                    lset, rset = set(), set()
-                    for rrel in rels:
-                        if conn.execute("SELECT 1 FROM l WHERE rel=?",
-                                        (rrel,)).fetchone():
-                            lset.add(rrel)
-                        if conn.execute("SELECT 1 FROM r WHERE rel=?",
-                                        (rrel,)).fetchone():
-                            rset.add(rrel)
-                    for rel in lset:
-                        if rel in rset:
-                            continue
-                        for other in rset:
-                            if other != rel:
-                                reason = ("仅大小写不同（左 %s / 右 %s），"
-                                          "不自动处理" % (rel, other))
-                                case_errors[rel] = reason
-                                case_errors[other] = reason
+                for lrel, rrel in conn.execute(
+                        "SELECT l.rel, r.rel FROM l JOIN r ON l.cf=r.cf "
+                        "AND l.rel<>r.rel WHERE NOT EXISTS "
+                        "(SELECT 1 FROM r r2 WHERE r2.rel=l.rel)"):
+                    reason = ("仅大小写不同（左 %s / 右 %s），"
+                              "不自动处理" % (lrel, rrel))
+                    case_errors[lrel] = reason
+                    case_errors[rrel] = reason
             except sqlite3.Error:
                 case_errors = {}
             sql = (
-                "SELECT u.rel, l.size, l.mtime, l.precision, l.file_id, "
+                "SELECT COALESCE(l.rel, r.rel), l.size, l.mtime, l.precision, l.file_id, "
                 "r.size, r.mtime, r.precision, r.file_id, " + bcols +
-                " FROM (SELECT rel FROM l UNION SELECT rel FROM r) u "
-                "LEFT JOIN l ON l.rel=u.rel LEFT JOIN r ON r.rel=u.rel " +
-                join + "ORDER BY u.rel")
+                " FROM l FULL OUTER JOIN r ON l.rel=r.rel " +
+                join.replace("u.rel", "COALESCE(l.rel, r.rel)") +
+                "ORDER BY COALESCE(l.rel, r.rel)")
             cur = conn.execute(sql, params)
             n = 0
             chunk = []
@@ -2100,7 +2084,7 @@ class SyncEngine(object):
                             and base_row.get("r_mtime") == re_.mtime):
                         re_.file_id = base_row["r_file_id"]
                 chunk.append((rel, le, re_, base_row))
-                if len(chunk) >= 5000:
+                if len(chunk) >= 20000:
                     _flush_chunk(chunk)
                     chunk = []
             _flush_chunk(chunk)

@@ -781,7 +781,7 @@ class TransferStateDB:
         finally:
             conn.close()
 
-    def upsert_sync_equal_rows(self, rows, batch_size=5000):
+    def upsert_sync_equal_rows(self, rows, batch_size=20000):
         """大计划 equal 行的基线批量写回（紧凑 tuple，不先转 dict）。
 
         rows 的格式与 sync_core._row_from_equal 的 tuple 一致：

@@ -282,6 +282,9 @@
 > **【4.4M 合成压测 · 2026-12-26 · v2.7.15】**：Unicode casefold；CSV 用 iter_rows 流式；
 > 合成 4.4M 全 equal 分类 310.30s（20 万 12.56s / 100 万 86.31s）；4.4M baseline 批量写 67.88s。
 > 非真实文件/网络扫描；278 tests。
+>
+> **【4.4M 再压 · 2026-12-26 · v2.7.16】**：mmap 扫描读取；l/r WITHOUT ROWID；FULL OUTER JOIN；
+> JOIN 大小写冲突；20000 批量。4.4M 合成分类 310.30s→116.70s；baseline 67.88→64.99s；278 tests。
 
 ### 0.2 铁规（**判据真在守它，不是口号**）
 

@@ -58,6 +58,7 @@
   2.7.13 大计划扫描/基线流式化：本地↔本地 >20 万文件走二进制扫描→SQLite JOIN 基线，不建全量 scan/baseline dict。
   2.7.14 大路径分类按 5000 行调用 C++；equal 首次基线批量 executemany（不跳过任何行）。
   2.7.15 大路径 Unicode casefold；CSV 流式归并；4.4M 合成元数据分类 310s、基线写入 68s。
+  2.7.16 大路径 mmap 扫描读取 + FULL OUTER JOIN + 20000 批；4.4M 合成分类 116.7s、基线 65s。
 
 ## 直接使用（exe）
 

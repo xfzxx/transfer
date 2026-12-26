@@ -1236,3 +1236,27 @@ web_kit 替身层限制：仍用 Listbox，不引入 Treeview）：
 - 强制 `_LARGE_PLAN_FILES=0` 的本地测试 49 例通过（含大小写冲突，现在用 casefold）。
 - 全量 `pytest` → **278 passed**；ruff 通过。
 - 仍未做 440 万**真实文件/网络盘**端到端测试；真实扫描/复制耗时另计。
+
+---
+
+## 31. 4.4M 大路径性能再压（2026-12-26，v2.7.16）
+
+- `_iter_scan_bin` 改用 `mmap` + `struct.unpack_from`，减少 4.4M 条记录的 3 次 `read` 调用。
+- 大路径 SQL：
+  - `l` / `r` 改 `WITHOUT ROWID`；`INSERT` 不再 `OR REPLACE`；
+  - 主查询改 `l FULL OUTER JOIN r` + `COALESCE(l.rel,r.rel)`，去掉 `UNION` 临时表；
+  - 大小写冲突改用 `l JOIN r ON l.cf=r.cf AND l.rel<>r.rel`（不再全表 GROUP BY）。
+- 批量阈值：扫描二进制→SQLite 20000 行/批、C++ 分类 20000 行/chunk、equal 溢盘 20000 行/批；
+  `upsert_sync_equal_rows` 默认 batch 20000。
+
+### 31.1 合成压测（同 §30 脚本，全 equal、空 baseline）
+
+| 规模 | v2.7.15 | v2.7.16 |
+|---|---|---|
+| 20 万 | 12.56s | **8.88s** |
+| 100 万 | 86.31s | **35.11s** |
+| 440 万 | 310.30s | **116.70s**（约 2.66x） |
+
+- 4.4M equal baseline 批量写入：67.88s → **64.99s**（batch 20000）。
+- 仍是合成元数据；真实磁盘/网络扫描、复制未含。
+- 全量 `pytest` → 278 passed；强制大路径本地测试 49 例通过；ruff 通过。
