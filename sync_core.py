@@ -1813,8 +1813,11 @@ class SyncEngine(object):
         scan_workers = max(1, min(int(job.get("threads") or 1), 4))
         has_base = bool(self._db is not None
                         and self._db.has_sync_state(pair["id"]))
-        scan_limit = (_MEDIUM_BASELINE_PLAN_FILES // 2 if has_base
-                      else _MEDIUM_SCAN_LIMIT)
+        raw_ok = (job.get("compare") in ("time_size", "size")
+                  and job.get("variant") in ("backup", "mirror", "update", "two-way")
+                  and sync_native is not None)
+        scan_limit = (_MEDIUM_SCAN_LIMIT if raw_ok
+                      else _MEDIUM_BASELINE_PLAN_FILES // 2)
         lscan = left.scan_stream_file(scan_workers, scan_limit)
         try:
             rscan = right.scan_stream_file(scan_workers, scan_limit)
@@ -1836,7 +1839,7 @@ class SyncEngine(object):
             use_memory = (not lscan.get("spilled") and not rscan.get("spilled")
                           and nleft + nright <= _MEDIUM_PLAN_FILES)
             if (use_memory and nleft + nright > _MEDIUM_BASELINE_PLAN_FILES
-                    and has_base):
+                    and has_base and not raw_ok):
                 use_memory = False
             if use_memory:
                 try:
@@ -1844,7 +1847,7 @@ class SyncEngine(object):
                 except Exception as e:
                     raise SyncError("读取同步基线失败：%s" % e) from e
                 if (nleft + nright > _LARGE_PLAN_FILES
-                        and not baseline
+                        and raw_ok
                         and job.get("compare") in ("time_size", "size")
                         and job.get("variant") in ("backup", "mirror",
                                                    "update", "two-way")
@@ -1852,7 +1855,7 @@ class SyncEngine(object):
                     (pair_items, pair_dirs, gone, pair_dirs_del,
                      pair_equal) = self._build_pair_items_mem(
                         job, pair, left, right, lscan, rscan, flt, stop_event,
-                        progress, equal_rows=equal_rows)
+                        progress, equal_rows=equal_rows, baseline=baseline)
                     return {
                         "items": pair_items, "dirs": pair_dirs, "gone": gone,
                         "dirs_delete": pair_dirs_del, "equal_rows": pair_equal,
@@ -2362,7 +2365,7 @@ class SyncEngine(object):
             config.SYNC_VARIANT_LABELS.get(variant, variant)))
 
     def _build_pair_items_mem(self, job, pair, left, right, lscan, rscan, flt,
-                              stop_event, progress, equal_rows=None):
+                              stop_event, progress, equal_rows=None, baseline=None):
         """无 baseline 的 20～60 万级内存快路径：不建 ScanResult/Entry（equal 行不建对象）。"""
         mode = job["compare"]
         tol = job["mtime_tolerance_s"]
@@ -2408,6 +2411,7 @@ class SyncEngine(object):
                         case_errors[other] = reason
         items = []
         n = len(rels)
+        has_base = bool(baseline)
         mem_total = max(n, 1)
         for start in range(0, n, 20000):
             chunk = rels[start:start + 20000]
@@ -2416,14 +2420,21 @@ class SyncEngine(object):
             for rel in chunk:
                 l = lmap.get(rel)  # noqa: E741
                 r = rmap.get(rel)
-                cdata.append((rel, l, r))
+                b = baseline.get(rel) if baseline else None
+                bt = None
+                if b is not None:
+                    bt = (rel, b.get("l_size"), b.get("l_mtime"), b.get("l_precision"),
+                          b.get("l_file_id"), b.get("r_size"), b.get("r_mtime"),
+                          b.get("r_precision"), b.get("r_file_id"), b.get("l_hash"),
+                          b.get("r_hash"), b.get("last_action"))
+                cdata.append((rel, l, r, b))
                 rows.append((rel,
                              l[0] if l else None, l[1] if l else None,
                              "s" if l else None, None,
                              r[0] if r else None, r[1] if r else None,
-                             "s" if r else None, None, None))
-            nat = self._native_classify_raw(job, rows, has_base=False)
-            for i, (rel, l, r) in enumerate(cdata):  # noqa: E741
+                             "s" if r else None, None, bt))
+            nat = self._native_classify_raw(job, rows, has_base=has_base)
+            for i, (rel, l, r, b) in enumerate(cdata):  # noqa: E741
                 lhash = rhash = None
                 reason = ""
                 lhash_edge = False
@@ -2464,7 +2475,7 @@ class SyncEngine(object):
                             reason = "计算哈希失败：%s" % e
                             lhash_edge = True
                     if not lhash_edge:
-                        cat = R.classify(left_side, right_side, None, mode=mode,
+                        cat = R.classify(left_side, right_side, b, mode=mode,
                                          tolerance=tol, content_equal=content_equal)
                         if R.needs_hash_check(cat, left_side, right_side):
                             try:
@@ -2477,7 +2488,7 @@ class SyncEngine(object):
                                 lhash = rhash = None
                         action = R.action_for(variant, cat, allow_delete=allow_delete,
                                               custom_rules=job.get("custom_rules"))
-                    dirty = True
+                    dirty = _baseline_dirty(b, left_side, right_side, tol)
                 if (nat is not None and cat == R.CAT_EQUAL
                         and lhash is None and rhash is None and not reason):
                     equal_rows.append((

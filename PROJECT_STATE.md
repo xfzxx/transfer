@@ -331,6 +331,9 @@
 >
 > **【900 万测试构建 · 2026-12-26 · v2.7.31】**：raw 阈值 1200 万、equal 内存 500 万；8.8M 合成分类 28.87s。
 > 仅无 baseline/time_size/size；有 baseline 与 custom/content 仍慢，目标未完成。
+>
+> **【baseline raw · 2026-12-26 · v2.7.32】**：time_size/size + backup/mirror/update/two-way 有 baseline
+> 也走 raw 内存分类；4.4M UNC baseline 88.56s（FFS 190.15s）；custom/content 仍未覆盖。
 
 ### 0.2 铁规（**判据真在守它，不是口号**）
 

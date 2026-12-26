@@ -1506,3 +1506,16 @@ web_kit 替身层限制：仍用 Listbox，不引入 Treeview）：
   - v2.7.30 路径会落 SQLite；改后 **28.87s**（equal=4,400,000，store=False）。
 - 这是让用户先在那台 PACS 电脑上试的测试构建：只覆盖无 baseline 的 time_size/size raw 内存路径；
   有 baseline、custom/content 仍是 SQLite/Python 路径，**目标未完成**。
+
+---
+
+## 47. 有 baseline 的 raw 内存路径（2026-12-26，v2.7.32）
+
+- `_build_pair_items_mem(..., baseline=...)`：把 baseline 行转成 `_native_classify_raw` 需要的元组，
+  走 C++ 分类、equal 行直接进 `_EqualRows`；基线 dirty 由 C++ 返回。
+- 仅对 `time_size/size` + backup/mirror/update/two-way 且 sync_native 可用时启用；
+  custom/content/non-native 仍走原路径。
+- 有 baseline 时扫描收集上限改为 `_MEDIUM_SCAN_LIMIT`（raw 可用时），超过 1200 万总文件才落二进制/SQLite。
+- 4.4M 真实文件、回环 UNC/SMB、已有 baseline：build_plan **88.56s**（v2.7.31 大路径 95.70s），
+  FFS 同数据 190.15s；**未覆盖 9.2M 真实数据与 custom/content，目标未完成**。
+- 全量 `pytest` → 278 passed；ruff 通过；本机已装 v2.7.32。
