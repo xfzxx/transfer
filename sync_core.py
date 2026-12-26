@@ -2360,36 +2360,42 @@ class SyncEngine(object):
         allow_delete = job["allow_delete"]
         equal_rows = [] if equal_rows is None else equal_rows
         lmap, rmap = {}, {}
+        all_lower = True
         for rel, size, mtime in lscan.get("files") or ():
             if flt is None or R.passes_filter(rel, size, mtime, flt):
                 lmap[rel] = (size, mtime)
+                if all_lower and not rel.islower():
+                    all_lower = False
         for rel, size, mtime in rscan.get("files") or ():
             if flt is None or R.passes_filter(rel, size, mtime, flt):
                 rmap[rel] = (size, mtime)
+                if all_lower and not rel.islower():
+                    all_lower = False
         rels = sorted(set(lmap) | set(rmap))
-        r_case = {}
-        for rel in rmap:
-            cf = rel.casefold()
-            prev = r_case.get(cf)
-            if prev is None:
-                r_case[cf] = rel
-            elif isinstance(prev, str):
-                r_case[cf] = [prev, rel]
-            else:
-                prev.append(rel)
         case_errors = {}
-        for rel in lmap:
-            if rel in rmap:
-                continue
-            val = r_case.get(rel.casefold())
-            if val is None:
-                continue
-            others = (val,) if isinstance(val, str) else val
-            for other in others:
-                if other != rel:
-                    reason = "仅大小写不同（左 %s / 右 %s），不自动处理" % (rel, other)
-                    case_errors[rel] = reason
-                    case_errors[other] = reason
+        if not all_lower:
+            r_case = {}
+            for rel in rmap:
+                cf = rel.casefold()
+                prev = r_case.get(cf)
+                if prev is None:
+                    r_case[cf] = rel
+                elif isinstance(prev, str):
+                    r_case[cf] = [prev, rel]
+                else:
+                    prev.append(rel)
+            for rel in lmap:
+                if rel in rmap:
+                    continue
+                val = r_case.get(rel.casefold())
+                if val is None:
+                    continue
+                others = (val,) if isinstance(val, str) else val
+                for other in others:
+                    if other != rel:
+                        reason = "仅大小写不同（左 %s / 右 %s），不自动处理" % (rel, other)
+                        case_errors[rel] = reason
+                        case_errors[other] = reason
         items = []
         n = len(rels)
         for start in range(0, n, 20000):
