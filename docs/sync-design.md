@@ -1361,3 +1361,17 @@ web_kit 替身层限制：仍用 Listbox，不引入 Treeview）：
 - 300k（150k 两侧）实测本工具 build_plan：**2.58～2.78s**（v2.7.21 为 2.75～2.89s）；
   FFS 14.14 同数据仍为 1.52～1.65s，**未达标**。
 - 全量 `pytest` → 278 passed；ruff 通过；本机已装 v2.7.22。
+
+---
+
+## 38. 无 baseline 的内存 raw 分类（2026-12-26，v2.7.23）
+
+- 20～60 万、无 baseline、time_size/size 的本地↔本地走 `_build_pair_items_mem`：
+  - 直接用原生扫描的 files 列表建 `rel→(size,mtime)`，不建 `ScanResult/Entry`；
+  - 分块调用 `_native_classify_raw(has_base=False)`；equal 行直接 append，差异才建 PlanItem；
+  - 小计划（≤20 万）仍保留 file id 填充，避免破坏 file id 复用测试；
+  - 有 baseline 或 content/custom 仍走原 `_build_pair_items`。
+- 避免 raw 路径前重复 `result_from_list` 建 30 万个 Entry；casefold 映射改为字符串/列表混合，减少 15 万个临时 list。
+- 300k 文件实测 build_plan：**1.81～1.87s**（v2.7.22 为 2.58～2.78s）；FFS 14.14 同数据 1.52～1.65s。
+  **仍慢约 1.1～1.2 倍，目标未达成。**
+- 全量 `pytest` → 276 passed / 2 skipped；ruff 通过；本机已装 v2.7.23。

@@ -1831,12 +1831,33 @@ class SyncEngine(object):
             use_memory = (not lscan.get("spilled") and not rscan.get("spilled")
                           and nleft + nright <= _MEDIUM_PLAN_FILES)
             if use_memory:
-                lres = left.result_from_list(lscan, flt, stop_event, _lprog)
-                rres = right.result_from_list(rscan, flt, stop_event, _rprog)
                 try:
                     baseline = self._db.load_sync_state(pair["id"]) if self._db else {}
                 except Exception as e:
                     raise SyncError("读取同步基线失败：%s" % e) from e
+                if (nleft + nright > _LARGE_PLAN_FILES
+                        and not baseline
+                        and job.get("compare") in ("time_size", "size")
+                        and job.get("variant") in ("backup", "mirror",
+                                                   "update", "two-way")
+                        and sync_native is not None):
+                    (pair_items, pair_dirs, gone, pair_dirs_del,
+                     pair_equal) = self._build_pair_items_mem(
+                        job, pair, left, right, lscan, rscan, flt, stop_event,
+                        progress, equal_rows=equal_rows)
+                    return {
+                        "items": pair_items, "dirs": pair_dirs, "gone": gone,
+                        "dirs_delete": pair_dirs_del, "equal_rows": pair_equal,
+                        "info": {
+                            "pair_id": pair["id"],
+                            "left": pair["left"], "right": pair["right"],
+                            "files_left": nleft, "files_right": nright,
+                            "baseline_rows": 0,
+                            "dirs_to_create": len(pair_dirs),
+                        },
+                    }
+                lres = left.result_from_list(lscan, flt, stop_event, _lprog)
+                rres = right.result_from_list(rscan, flt, stop_event, _rprog)
                 (pair_items, pair_dirs, gone, pair_dirs_del,
                  pair_equal) = self._build_pair_items(
                     job, pair, left, right, baseline, lres, rres, stop_event,
@@ -2323,7 +2344,157 @@ class SyncEngine(object):
         variant = job.get("variant")
         if variant not in R.SUPPORTED_VARIANTS:
             raise SyncError("同步模式「%s」尚未实现；当前支持 备份/镜像/更新/双向" % (
-                config.SYNC_VARIANT_LABELS.get(variant, variant)))
+            config.SYNC_VARIANT_LABELS.get(variant, variant)))
+
+    def _build_pair_items_mem(self, job, pair, left, right, lscan, rscan, flt,
+                              stop_event, progress, equal_rows=None):
+        """无 baseline 的 20～60 万级内存快路径：不建 ScanResult/Entry（equal 行不建对象）。"""
+        mode = job["compare"]
+        tol = job["mtime_tolerance_s"]
+        variant = job["variant"]
+        allow_delete = job["allow_delete"]
+        equal_rows = [] if equal_rows is None else equal_rows
+        lmap, rmap = {}, {}
+        for rel, size, mtime in lscan.get("files") or ():
+            if flt is None or R.passes_filter(rel, size, mtime, flt):
+                lmap[rel] = (size, mtime)
+        for rel, size, mtime in rscan.get("files") or ():
+            if flt is None or R.passes_filter(rel, size, mtime, flt):
+                rmap[rel] = (size, mtime)
+        rels = sorted(set(lmap) | set(rmap))
+        r_case = {}
+        for rel in rmap:
+            cf = rel.casefold()
+            prev = r_case.get(cf)
+            if prev is None:
+                r_case[cf] = rel
+            elif isinstance(prev, str):
+                r_case[cf] = [prev, rel]
+            else:
+                prev.append(rel)
+        case_errors = {}
+        for rel in lmap:
+            if rel in rmap:
+                continue
+            val = r_case.get(rel.casefold())
+            if val is None:
+                continue
+            others = (val,) if isinstance(val, str) else val
+            for other in others:
+                if other != rel:
+                    reason = "仅大小写不同（左 %s / 右 %s），不自动处理" % (rel, other)
+                    case_errors[rel] = reason
+                    case_errors[other] = reason
+        items = []
+        n = len(rels)
+        for start in range(0, n, 20000):
+            chunk = rels[start:start + 20000]
+            rows = []
+            for rel in chunk:
+                l = lmap.get(rel)  # noqa: E741
+                r = rmap.get(rel)
+                rows.append((rel,
+                             l[0] if l else None, l[1] if l else None,
+                             "s" if l else None, None,
+                             r[0] if r else None, r[1] if r else None,
+                             "s" if r else None, None, None))
+            nat = self._native_classify_raw(job, rows, has_base=False)
+            for i, rel in enumerate(chunk):
+                l = lmap.get(rel)  # noqa: E741
+                r = rmap.get(rel)
+                left_side = (l[0], l[1], "s") if l else None
+                right_side = (r[0], r[1], "s") if r else None
+                lhash = rhash = None
+                reason = ""
+                lhash_edge = False
+                if rel in case_errors:
+                    cat, action = R.CAT_ERROR, R.ACT_SKIP
+                    reason = case_errors[rel]
+                    dirty = True
+                elif nat is not None:
+                    cat_id, act_id, dirty, needs_hash = nat[i]
+                    cat = _NATIVE_CATS[cat_id]
+                    action = _NATIVE_ACTS[act_id]
+                    dirty = bool(dirty)
+                    if needs_hash:
+                        le = Entry(rel, l[0], l[1], "s") if l else None
+                        re_ = Entry(rel, r[0], r[1], "s") if r else None
+                        try:
+                            lhash = left.hash_file(le)
+                            rhash = right.hash_file(re_)
+                            if lhash == rhash:
+                                cat, action = R.CAT_EQUAL, R.ACT_NONE
+                        except Exception as e:      # noqa: BLE001
+                            cat, action = R.CAT_ERROR, R.ACT_SKIP
+                            reason = "计算哈希失败：%s" % e
+                            lhash = rhash = None
+                else:
+                    le = Entry(rel, l[0], l[1], "s") if l else None
+                    re_ = Entry(rel, r[0], r[1], "s") if r else None
+                    content_equal = None
+                    if mode == "content" and le is not None and re_ is not None:
+                        try:
+                            lhash = left.hash_file(le)
+                            rhash = right.hash_file(re_)
+                            content_equal = lhash == rhash
+                        except Exception as e:      # noqa: BLE001
+                            cat, action = R.CAT_ERROR, R.ACT_SKIP
+                            reason = "计算哈希失败：%s" % e
+                            lhash_edge = True
+                    if not lhash_edge:
+                        cat = R.classify(left_side, right_side, None, mode=mode,
+                                         tolerance=tol, content_equal=content_equal)
+                        if R.needs_hash_check(cat, left_side, right_side):
+                            try:
+                                lhash = left.hash_file(le)
+                                rhash = right.hash_file(re_)
+                                cat = R.hash_equal_refines(cat, lhash == rhash)
+                            except Exception as e:      # noqa: BLE001
+                                cat = R.CAT_ERROR
+                                reason = "计算哈希失败：%s" % e
+                                lhash = rhash = None
+                        action = R.action_for(variant, cat, allow_delete=allow_delete,
+                                              custom_rules=job.get("custom_rules"))
+                    dirty = True
+                if (nat is not None and cat == R.CAT_EQUAL
+                        and lhash is None and rhash is None and not reason):
+                    equal_rows.append((
+                        pair["id"], rel,
+                        l[0] if l else None, l[1] if l else None,
+                        "s" if l else None,
+                        r[0] if r else None, r[1] if r else None,
+                        "s" if r else None, None, None, bool(dirty)))
+                else:
+                    items.append(PlanItem(
+                        pair["id"], rel, cat, action, reason,
+                        l_size=l[0] if l else None,
+                        l_mtime=l[1] if l else None,
+                        l_precision="s" if l else None,
+                        r_size=r[0] if r else None,
+                        r_mtime=r[1] if r else None,
+                        r_precision="s" if r else None,
+                        l_file_id=None, r_file_id=None,
+                        l_hash=lhash, r_hash=rhash, baseline_dirty=dirty))
+                if progress is not None and (start + i + 1) % 1000 == 0:
+                    progress({"phase": "classify", "pair": 0,
+                              "files": start + i + 1})
+        l_dirs = set(lscan.get("dirs") or ())
+        r_dirs = set(rscan.get("dirs") or ())
+        dirs_to_create = []
+        if job["sync_empty_dirs"]:
+            ancestors = set()
+            for rel in lmap:
+                parts = rel.split("/")
+                for i in range(1, len(parts)):
+                    ancestors.add("/".join(parts[:i]))
+            for d in sorted(l_dirs):
+                if d not in ancestors and d not in r_dirs:
+                    dirs_to_create.append(d)
+        dirs_to_delete = []
+        if variant in ("mirror", "two-way") and allow_delete:
+            dirs_to_delete = sorted((d for d in r_dirs if d not in l_dirs),
+                                    key=lambda d: d.count("/"), reverse=True)
+        return items, dirs_to_create, [], dirs_to_delete, equal_rows
 
     def _build_pair_items(self, job, pair, left, right, baseline, lres, rres,
                           stop_event, progress, equal_rows=None, fill_ids=True):
