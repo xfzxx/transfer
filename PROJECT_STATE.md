@@ -334,6 +334,9 @@
 >
 > **【baseline raw · 2026-12-26 · v2.7.32】**：time_size/size + backup/mirror/update/two-way 有 baseline
 > 也走 raw 内存分类；4.4M UNC baseline 88.56s（FFS 190.15s）；custom/content 仍未覆盖。
+>
+> **【原生扫描进度 · 2026-12-26 · v2.7.33】**：C++ scan_status + Python 0.2s 轮询，扫描中实时更新文件数/字节；
+> 扫描 worker threads*2（上限 8）。复制路径未改。
 
 ### 0.2 铁规（**判据真在守它，不是口号**）
 

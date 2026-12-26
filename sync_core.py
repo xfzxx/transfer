@@ -766,7 +766,7 @@ class LocalEndpoint(object):
 
     def _scan_native(self, flt, stop_event, progress, workers):
         raw = sync_native.scan_local(
-            self.root, max(1, min(int(workers or 1), 4)),
+            self.root, max(1, min(int(workers or 1), 8)),
             config.SYNC_VERSION_DIR, config.SYNC_TMP_TAG, config.SYNC_PART_SUFFIX)
         files, dirs, reserved, links, errors, _count = raw
         res = ScanResult()
@@ -792,16 +792,40 @@ class LocalEndpoint(object):
             raise SyncCancelled("已停止")
         return res
 
-    def scan_stream_file(self, workers=1, collect_limit=0):
+    def scan_stream_file(self, workers=1, collect_limit=0, progress=None):
         """原生扫描到临时二进制文件（供大计划流式落 SQLite；小计划再读回）。"""
         fd, path = tempfile.mkstemp(prefix=".sync_scan_", suffix=".bin",
                                     dir=config.DATA_DIR)
         os.close(fd)
         try:
-            raw = sync_native.scan_local(
-                self.root, max(1, min(int(workers or 1), 4)),
-                config.SYNC_VERSION_DIR, config.SYNC_TMP_TAG,
-                config.SYNC_PART_SUFFIX, path, int(collect_limit or 0))
+            def _run():
+                try:
+                    box["raw"] = sync_native.scan_local(
+                        self.root, max(1, min(int(workers or 1), 8)),
+                        config.SYNC_VERSION_DIR, config.SYNC_TMP_TAG,
+                        config.SYNC_PART_SUFFIX, path, int(collect_limit or 0))
+                except BaseException as exc:      # noqa: BLE001
+                    box["err"] = exc
+            box = {}
+            if progress is not None and hasattr(sync_native, "scan_status"):
+                th = threading.Thread(target=_run, daemon=True)
+                th.start()
+                while th.is_alive():
+                    th.join(0.2)
+                    if th.is_alive():
+                        try:
+                            files_n, bytes_n = sync_native.scan_status()
+                            progress({"files": int(files_n), "bytes": int(bytes_n)})
+                        except Exception:
+                            pass
+                if "err" in box:
+                    raise box["err"]
+                raw = box["raw"]
+            else:
+                _run()
+                if "err" in box:
+                    raise box["err"]
+                raw = box["raw"]
         except Exception:
             try:
                 os.remove(path)
@@ -809,6 +833,12 @@ class LocalEndpoint(object):
                 pass
             raise
         files, dirs, reserved, links, errors, count = raw
+        if progress is not None and hasattr(sync_native, "scan_status"):
+            try:
+                files_n, bytes_n = sync_native.scan_status()
+                progress({"files": int(files_n), "bytes": int(bytes_n)})
+            except Exception:
+                pass
         return {"path": path, "dirs": dirs, "reserved": reserved,
                 "links": links, "errors": errors, "count": count,
                 "files": files, "spilled": bool(count) and not files}
@@ -1767,7 +1797,7 @@ class SyncEngine(object):
                 if progress is not None:
                     progress({"phase": "scan", "pair": _idx, "side": "right", **d})
 
-            scan_workers = max(1, min(int(job.get("threads") or 1), 4))
+            scan_workers = max(1, min(int(job.get("threads") or 1) * 2, 8))
             lres = left.scan(flt, stop_event, _lprog, workers=scan_workers)
             rres = right.scan(flt, stop_event, _rprog, workers=scan_workers)
             if lres.errors or rres.errors:
@@ -1810,7 +1840,7 @@ class SyncEngine(object):
             if progress is not None:
                 progress({"phase": "scan", "pair": _idx, "side": "right", **d})
 
-        scan_workers = max(1, min(int(job.get("threads") or 1), 4))
+        scan_workers = max(1, min(int(job.get("threads") or 1) * 2, 8))
         has_base = bool(self._db is not None
                         and self._db.has_sync_state(pair["id"]))
         raw_ok = (job.get("compare") in ("time_size", "size")
@@ -1818,9 +1848,9 @@ class SyncEngine(object):
                   and sync_native is not None)
         scan_limit = (_MEDIUM_SCAN_LIMIT if raw_ok
                       else _MEDIUM_BASELINE_PLAN_FILES // 2)
-        lscan = left.scan_stream_file(scan_workers, scan_limit)
+        lscan = left.scan_stream_file(scan_workers, scan_limit, progress=_lprog)
         try:
-            rscan = right.scan_stream_file(scan_workers, scan_limit)
+            rscan = right.scan_stream_file(scan_workers, scan_limit, progress=_rprog)
         except Exception:
             try:
                 os.remove(lscan["path"])

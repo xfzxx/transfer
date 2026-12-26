@@ -1519,3 +1519,15 @@ web_kit 替身层限制：仍用 Listbox，不引入 Treeview）：
 - 4.4M 真实文件、回环 UNC/SMB、已有 baseline：build_plan **88.56s**（v2.7.31 大路径 95.70s），
   FFS 同数据 190.15s；**未覆盖 9.2M 真实数据与 custom/content，目标未完成**。
 - 全量 `pytest` → 278 passed；ruff 通过；本机已装 v2.7.32。
+
+---
+
+## 48. 原生扫描实时进度 + 默认扫描线程翻倍（2026-12-26，v2.7.33）
+
+- C++ `scan_local` 增加全局原子计数 `scan_status()`（文件数/字节）；worker 每扫一批目录更新。
+- Python `scan_stream_file(..., progress=)`：有 progress 时在后台线程调 native，主线程每 0.2s 读
+  `scan_status()` 并调用 progress；扫描结束再补一次最终计数。
+- `_plan_pair_local_stream` 把 `_lprog/_rprog` 传给原生扫描，所以界面在原生扫描期间显示
+  “扫描中：左/右端已发现 N 个文件（M MB）”，不再固定 0 文件。
+- 扫描 worker：默认 `threads*2`、上限 8（原为 threads、上限 4）；复制 worker 仍按 threads。
+- 验证：2.2M 文件 UNC 扫描 1.20s，收到 5 次进度事件；全量测试 278 passed。

@@ -25,6 +25,8 @@ namespace py = pybind11;
 
 static const long long NO_SIZE = -1;
 static const long long NO_TIME = LLONG_MIN / 4;
+static std::atomic<long long> g_scan_files{0};
+static std::atomic<long long> g_scan_bytes{0};
 
 enum Cat {
     C_EQUAL = 0, C_LEFT_ONLY = 1, C_RIGHT_ONLY = 2,
@@ -359,6 +361,10 @@ scan_local(const std::string& root_s, int workers,
                 reserved += lreserved;
                 links += llinks;
                 file_count += (long long)lfiles.size();
+                long long lbytes = 0;
+                for (auto& t : lfiles) lbytes += std::get<1>(t);
+                g_scan_files.fetch_add((long long)lfiles.size());
+                g_scan_bytes.fetch_add(lbytes);
                 bool collect_ok = out_path.empty() ||
                     (collect_limit > 0 && !spilled &&
                      file_count <= (long long)collect_limit);
@@ -408,6 +414,8 @@ scan_local(const std::string& root_s, int workers,
         }
     };
     int nth = std::max(1, std::min(workers, 8));
+    g_scan_files.store(0);
+    g_scan_bytes.store(0);
     std::vector<std::thread> ths;
     {
         // 原生扫描可能跑几秒到几分钟；释放 GIL，主线程才能刷新界面/响应停止按钮。
@@ -524,6 +532,9 @@ PYBIND11_MODULE(sync_native, m) {
           py::arg("tmp_tag"), py::arg("part_suffix"),
           py::arg("out_path") = std::string(),
           py::arg("collect_limit") = (size_t)0);
+    m.def("scan_status", []() {
+        return std::make_tuple(g_scan_files.load(), g_scan_bytes.load());
+    }, "current native scan progress (files, bytes)");
     m.def("copy_new_files", &copy_new_files,
           "batch copy new local files (no overwrite, no versioning)");
 #endif
