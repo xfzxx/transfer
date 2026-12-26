@@ -902,3 +902,26 @@ def test_equal_rows_spill_to_sqlite_and_page(tmp_path):
     assert pe["total"] == 20 and len(pe["rows"]) == 5
     assert plan._items_cache is None
     plan.close()
+
+
+def test_large_plan_streaming_path(tmp_path, monkeypatch):
+    """强制走 _LARGE_PLAN_FILES 分支：二进制扫描→SQLite→分类→执行。"""
+    monkeypatch.setattr(sync_core, "_LARGE_PLAN_FILES", 0)
+    env = Env(tmp_path)
+    write(env.left / "a.dcm", b"AAAA", 1000)
+    write(env.left / "sub" / "b.dcm", b"BB", 2000)
+    job = env.job()
+    plan, res = env.run(job)
+    assert res.status == "done" and res.copied == 2
+    assert plan.counts == {R.CAT_LEFT_ONLY: 2}
+    assert (env.right / "a.dcm").read_bytes() == b"AAAA"
+    assert (env.right / "sub" / "b.dcm").read_bytes() == b"BB"
+    # 再对比 → 相等项走流式 equal sink
+    plan2 = env.plan(job)
+    assert plan2.counts == {R.CAT_EQUAL: 2}
+    assert plan2.total() == 2
+    # 左改一个 → 大路径差异项 + 覆盖
+    write(env.left / "a.dcm", b"AAAAAA", 3000)
+    plan3, res3 = env.run(job)
+    assert res3.copied == 1
+    assert env.right.joinpath("a.dcm").read_bytes() == b"AAAAAA"

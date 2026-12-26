@@ -1146,3 +1146,37 @@ web_kit 替身层限制：仍用 Listbox，不引入 Treeview）：
 - 新增 `test_equal_rows_spill_to_sqlite_and_page`：20 行、threshold=3 触发溢出；`len/iter/slice`、
   `page(category=equal)`、`page(hide_equal=False)` 均正确，`_items_cache is None`。
 - 全量 `pytest` → 276 passed；ruff 通过。
+
+---
+
+## 28. 大计划扫描/基线流式化（2026-12-26，v2.7.13）
+
+### 28.1 改动
+
+- `sync_native.scan_local(..., out_path)` 新增二进制输出模式：
+  每个文件写 `uint32 rel 长度 + rel + int64 size + int64 mtime`；不再在 C++/Python 间传 4.4M 元组列表。
+- 本地↔本地（含 UNC）扫描改走 `scan_stream_file`：
+  - 扫描总数 ≤ 20 万：读回临时文件成 `ScanResult`，走原来的内存分类路径；
+  - > 20 万（`_LARGE_PLAN_FILES`）：走 `_build_pair_items_large`，不建 `lres/rres.files` 字典、不 `load_sync_state`：
+    - 扫描二进制逐条写临时 SQLite 的 `l` / `r` 表；
+    - `ATTACH` 状态库，`sync_state` 直接在 SQL 里 JOIN（不再把 4.4M 基线读成 dict）；
+    - 按 `(rel)` 逐行分类，仅差异项建 `PlanItem`；equal 行进 `_EqualRows`（超 20 万再溢盘）；
+    - 重命名检测只用差异项 + 差异项基线行，保留原语义，不扫全表；
+    - 目录创建/删除、基线消失、case 冲突（SQL `lower()` 近似，ASCII 覆盖）都在 SQL/差异集上完成。
+- 大计划执行时：工作队列仍只有差异项；equal skipped 计数和 baseline 写回逐条读 `_EqualRows`（磁盘/列表），**没有跳过 baseline**。
+- 小计划（≤20 万）也走二进制扫描再读回；实测 6000 文件扫描写文件+读回的开销可接受。
+
+### 28.2 实测（本机 6000 文件 / 60 目录，强制 `_LARGE_PLAN_FILES=0` 走大路径）
+
+- 大路径首次 build_plan：**0.81s**（小路径约 0.14s；大路径慢在 SQLite 建表/JOIN，但内存不再随文件数增长）
+- 大路径有基线重复对比（全 equal）：**0.45s**
+- 强制大路径执行 6000 拷贝：8.73s（与之前一致）
+- 全量本地测试（48 例）在强制大路径下通过（含大小写冲突、重命名、覆盖、双向）
+
+### 28.3 验证与边界
+
+- `pytest -q` → **277 passed**；ruff 通过
+- 本机无 4.4M 真实数据；20 万阈值以上的大路径只验证了 6000 文件强制分支与小阈值 spill 单测。
+- 大路径分类仍是 Python 逐行（未用 C++ classify），4.4M 的耗时可能数分钟；但内存不再因 scan dict/baseline dict 线性爆炸。
+- `case_errors` 大路径用 SQLite `lower()`（ASCII），非 ASCII 大小写冲突检测可能弱于内存版 `casefold()`。
+- CSV 导出 / `plan.items` 仍会全量物化 equal 行；大计划不要点导出全部（下一步可改流式 CSV）。

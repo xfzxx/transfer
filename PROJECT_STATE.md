@@ -270,6 +270,10 @@
 >
 > **【equal 行磁盘溢出 · 2026-12-26 · v2.7.12】**：`_EqualRows` 超过 20 万行后写临时 SQLite，
 > 分页/执行从磁盘读；`SyncPlan.close` 清理。扫描结果与 baseline 仍是内存 dict（下一阶段）。
+>
+> **【大计划流式扫描/基线 · 2026-12-26 · v2.7.13】**：原生扫描支持二进制落盘；本地↔本地 >20 万走
+> SQLite `l/r` + ATTACH `sync_state` JOIN，逐行分类，不建 scan/baseline dict；重命名只看差异项。
+> 6000 强制大路径 build 0.81s / repeat 0.45s；无 4.4M 真实环境测试。大路径分类仍是 Python。
 
 ### 0.2 铁规（**判据真在守它，不是口号**）
 

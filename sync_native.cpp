@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -244,14 +245,22 @@ static std::string to_utf8(const std::wstring& w) {
 // 不跟随任何 reparse point（符号链接/目录联接）；保留名跳过；返回 (rel,size,mtime) 与目录列表。
 static std::tuple<std::vector<std::tuple<std::string, long long, long long>>,
                   std::vector<std::string>, long long, long long,
-                  std::vector<std::tuple<std::string, std::string>>>
+                  std::vector<std::tuple<std::string, std::string>>, long long>
 scan_local(const std::string& root_s, int workers,
            const std::string& version_dir, const std::string& tmp_tag,
-           const std::string& part_suffix) {
+           const std::string& part_suffix, const std::string& out_path = "") {
     std::vector<std::tuple<std::string, long long, long long>> files;
     std::vector<std::string> dirs;
     std::vector<std::tuple<std::string, std::string>> errors;
-    long long reserved = 0, links = 0;
+    long long reserved = 0, links = 0, file_count = 0;
+    std::ofstream out;
+    if (!out_path.empty()) {
+        out.open(std::filesystem::path(to_wide(out_path)),
+                 std::ios::binary | std::ios::trunc);
+        if (!out.is_open()) {
+            errors.emplace_back(".", "无法创建扫描临时文件");
+        }
+    }
     std::wstring root = to_wide(root_s);
     while (root.size() > 1 &&
            (root.back() == L'\\' || root.back() == L'/') &&
@@ -260,7 +269,7 @@ scan_local(const std::string& root_s, int workers,
     }
     if (root.empty()) {
         errors.emplace_back(".", "本地路径为空");
-        return std::make_tuple(files, dirs, reserved, links, errors);
+        return std::make_tuple(files, dirs, reserved, links, errors, file_count);
     }
     std::wstring w_ver = to_wide(version_dir), w_tmp = to_wide(tmp_tag),
                  w_part = to_wide(part_suffix);
@@ -347,7 +356,20 @@ scan_local(const std::string& root_s, int workers,
                 std::lock_guard<std::mutex> lk(om);
                 reserved += lreserved;
                 links += llinks;
-                files.insert(files.end(), lfiles.begin(), lfiles.end());
+                file_count += (long long)lfiles.size();
+                if (!out_path.empty()) {
+                    for (auto& t : lfiles) {
+                        const std::string& rel = std::get<0>(t);
+                        uint32_t n = (uint32_t)rel.size();
+                        long long sz = std::get<1>(t), mt = std::get<2>(t);
+                        out.write(reinterpret_cast<const char*>(&n), sizeof(n));
+                        out.write(rel.data(), (std::streamsize)rel.size());
+                        out.write(reinterpret_cast<const char*>(&sz), sizeof(sz));
+                        out.write(reinterpret_cast<const char*>(&mt), sizeof(mt));
+                    }
+                } else {
+                    files.insert(files.end(), lfiles.begin(), lfiles.end());
+                }
                 dirs.insert(dirs.end(), ldirs.begin(), ldirs.end());
                 errors.insert(errors.end(), lerrors.begin(), lerrors.end());
             }
@@ -364,7 +386,8 @@ scan_local(const std::string& root_s, int workers,
     std::vector<std::thread> ths;
     for (int t = 0; t < nth; ++t) ths.emplace_back(worker);
     for (auto& t : ths) t.join();
-    return std::make_tuple(files, dirs, reserved, links, errors);
+    if (out.is_open()) out.close();
+    return std::make_tuple(files, dirs, reserved, links, errors, file_count);
 }
 
 // 仅处理「目标原本不存在」的本地新文件复制；覆盖/删除/版本目录仍走 Python 通用路径。
@@ -463,7 +486,10 @@ PYBIND11_MODULE(sync_native, m) {
     m.attr("NO_SIZE") = NO_SIZE;
     m.attr("NO_TIME") = NO_TIME;
 #ifdef _WIN32
-    m.def("scan_local", &scan_local, "native local/UNC directory scan");
+    m.def("scan_local", &scan_local, "native local/UNC directory scan",
+          py::arg("root"), py::arg("workers"), py::arg("version_dir"),
+          py::arg("tmp_tag"), py::arg("part_suffix"),
+          py::arg("out_path") = std::string());
     m.def("copy_new_files", &copy_new_files,
           "batch copy new local files (no overwrite, no versioning)");
 #endif

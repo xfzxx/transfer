@@ -23,6 +23,7 @@ import os
 import shutil
 import sqlite3
 import stat
+import struct
 import tempfile
 import threading
 import time
@@ -56,6 +57,7 @@ _NATIVE_NO_TIME = sync_native.NO_TIME if sync_native is not None else -1
 
 _MAX_HASH_READ = 1024 * 1024
 _SCAN_PROGRESS_EVERY = 200
+_LARGE_PLAN_FILES = 200000
 
 
 class SyncError(Exception):
@@ -111,6 +113,26 @@ def _is_network_path(path):
     except Exception:
         pass
     return False
+
+
+def _iter_scan_bin(path):
+    """读取原生扫描写出的二进制记录：uint32 rel 长度 + rel + int64 size + int64 mtime。"""
+    with open(path, "rb") as f:
+        while True:
+            hdr = f.read(4)
+            if not hdr:
+                return
+            if len(hdr) != 4:
+                raise SyncError("扫描临时文件损坏")
+            n = struct.unpack("<I", hdr)[0]
+            raw = f.read(n)
+            if len(raw) != n:
+                raise SyncError("扫描临时文件损坏")
+            tail = f.read(16)
+            if len(tail) != 16:
+                raise SyncError("扫描临时文件损坏")
+            size, mtime = struct.unpack("<qq", tail)
+            yield raw.decode("utf-8", "replace"), size, mtime
 
 
 class ScanResult(object):
@@ -687,7 +709,7 @@ class LocalEndpoint(object):
         raw = sync_native.scan_local(
             self.root, max(1, min(int(workers or 1), 4)),
             config.SYNC_VERSION_DIR, config.SYNC_TMP_TAG, config.SYNC_PART_SUFFIX)
-        files, dirs, reserved, links, errors = raw
+        files, dirs, reserved, links, errors, _count = raw
         res = ScanResult()
         res.reserved = int(reserved)
         res.links = int(links)
@@ -709,6 +731,57 @@ class LocalEndpoint(object):
                       "dirs": len(res.dirs)})
         if stop_event is not None and stop_event.is_set():
             raise SyncCancelled("已停止")
+        return res
+
+    def scan_stream_file(self, workers=1):
+        """原生扫描到临时二进制文件（供大计划流式落 SQLite；小计划再读回）。"""
+        fd, path = tempfile.mkstemp(prefix=".sync_scan_", suffix=".bin",
+                                    dir=config.DATA_DIR)
+        os.close(fd)
+        try:
+            raw = sync_native.scan_local(
+                self.root, max(1, min(int(workers or 1), 4)),
+                config.SYNC_VERSION_DIR, config.SYNC_TMP_TAG,
+                config.SYNC_PART_SUFFIX, path)
+        except Exception:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            raise
+        _files, dirs, reserved, links, errors, count = raw
+        return {"path": path, "dirs": dirs, "reserved": reserved,
+                "links": links, "errors": errors, "count": count}
+
+    def load_stream_file(self, scan, flt, stop_event, progress):
+        """把流式扫描文件读成 ScanResult（过滤、建 Entry、进度），并删除临时文件。"""
+        res = ScanResult()
+        res.dirs.update(scan.get("dirs") or ())
+        res.reserved = int(scan.get("reserved") or 0)
+        res.links = int(scan.get("links") or 0)
+        for rel, msg in scan.get("errors") or ():
+            res.errors.append((rel, msg))
+        count = 0
+        try:
+            for rel, size, mtime in _iter_scan_bin(scan["path"]):
+                if stop_event is not None and stop_event.is_set():
+                    raise SyncCancelled("已停止")
+                if flt is not None and not R.passes_filter(rel, size, mtime, flt):
+                    continue
+                res.files[rel] = Entry(rel, size, mtime, "s")
+                res.total_bytes += int(size)
+                count += 1
+                if progress is not None and count % _SCAN_PROGRESS_EVERY == 0:
+                    progress({"files": count, "bytes": res.total_bytes,
+                              "dirs": len(res.dirs)})
+        finally:
+            try:
+                os.remove(scan["path"])
+            except OSError:
+                pass
+        if progress is not None:
+            progress({"files": count, "bytes": res.total_bytes,
+                      "dirs": len(res.dirs)})
         return res
 
     def hash_file(self, entry):
@@ -1589,6 +1662,12 @@ class SyncEngine(object):
         try:
             left.validate()
             right.validate()
+            if (left.kind == "local" and right.kind == "local"
+                    and sync_native is not None
+                    and hasattr(sync_native, "scan_local")):
+                return self._plan_pair_local_stream(
+                    job, pair, idx, left, right, stop_event, progress,
+                    equal_rows=equal_rows)
             try:
                 baseline = self._db.load_sync_state(pair["id"]) if self._db else {}
             except Exception as e:
@@ -1632,6 +1711,369 @@ class SyncEngine(object):
         finally:
             left.close()
             right.close()
+
+    def _plan_pair_local_stream(self, job, pair, idx, left, right,
+                                stop_event, progress, equal_rows=None):
+        """本地↔本地：先流式扫描到临时文件；小计划读回旧路径，大计划走 SQLite 流式分类。"""
+        flt = R.build_filter(job)
+
+        def _lprog(d, _idx=idx):
+            if progress is not None:
+                progress({"phase": "scan", "pair": _idx, "side": "left", **d})
+
+        def _rprog(d, _idx=idx):
+            if progress is not None:
+                progress({"phase": "scan", "pair": _idx, "side": "right", **d})
+
+        scan_workers = max(1, min(int(job.get("threads") or 1), 4))
+        lscan = left.scan_stream_file(scan_workers)
+        try:
+            rscan = right.scan_stream_file(scan_workers)
+        except Exception:
+            try:
+                os.remove(lscan["path"])
+            except OSError:
+                pass
+            raise
+        try:
+            if lscan["errors"] or rscan["errors"]:
+                msg = _format_scan_errors(lscan["errors"], "左端") + \
+                    _format_scan_errors(rscan["errors"], "右端")
+                raise SyncError("扫描不完整，本次不生成计划（避免误删）：" + msg)
+            nleft = int(lscan.get("count") or 0)
+            nright = int(rscan.get("count") or 0)
+            self._log("对比 [%s] %s ↔ %s：左 %d 个文件 / 右 %d 个文件" % (
+                pair["id"], left.describe(), right.describe(), nleft, nright))
+            if nleft + nright <= _LARGE_PLAN_FILES:
+                lres = left.load_stream_file(lscan, flt, stop_event, _lprog)
+                rres = right.load_stream_file(rscan, flt, stop_event, _rprog)
+                try:
+                    baseline = self._db.load_sync_state(pair["id"]) if self._db else {}
+                except Exception as e:
+                    raise SyncError("读取同步基线失败：%s" % e) from e
+                (pair_items, pair_dirs, gone, pair_dirs_del,
+                 pair_equal) = self._build_pair_items(
+                    job, pair, left, right, baseline, lres, rres, stop_event,
+                    progress, equal_rows=equal_rows)
+                return {
+                    "items": pair_items, "dirs": pair_dirs, "gone": gone,
+                    "dirs_delete": pair_dirs_del, "equal_rows": pair_equal,
+                    "info": {
+                        "pair_id": pair["id"],
+                        "left": pair["left"], "right": pair["right"],
+                        "files_left": len(lres.files),
+                        "files_right": len(rres.files),
+                        "baseline_rows": len(baseline),
+                        "dirs_to_create": len(pair_dirs),
+                    },
+                }
+            # 大计划：流式写 SQLite，按 (pair, rel) 与 baseline 合并分类
+            (pair_items, pair_dirs, gone, pair_dirs_del,
+             baseline_rows) = self._build_pair_items_large(
+                job, pair, left, right, lscan, rscan, flt, stop_event,
+                _lprog, _rprog, progress=progress, equal_rows=equal_rows)
+            return {
+                "items": pair_items, "dirs": pair_dirs, "gone": gone,
+                "dirs_delete": pair_dirs_del, "equal_rows": equal_rows,
+                "info": {
+                    "pair_id": pair["id"],
+                    "left": pair["left"], "right": pair["right"],
+                    "files_left": nleft, "files_right": nright,
+                    "baseline_rows": baseline_rows,
+                    "dirs_to_create": len(pair_dirs),
+                },
+            }
+        finally:
+            for s in (lscan, rscan):
+                try:
+                    os.remove(s["path"])
+                except OSError:
+                    pass
+
+    def _build_pair_items_large(self, job, pair, left, right, lscan, rscan,
+                                flt, stop_event, lprog, rprog, progress=None,
+                                equal_rows=None):
+        """大计划流式分类：扫描二进制 → 临时 SQLite → 与基线 JOIN，逐行建 PlanItem/equal 行。"""
+        mode = job["compare"]
+        tol = job["mtime_tolerance_s"]
+        variant = job["variant"]
+        allow_delete = job["allow_delete"]
+        equal_rows = [] if equal_rows is None else equal_rows
+        fd, work_path = tempfile.mkstemp(prefix=".sync_large_", suffix=".sqlite",
+                                         dir=config.DATA_DIR)
+        os.close(fd)
+        conn = sqlite3.connect(work_path)
+        conn.execute("PRAGMA journal_mode=OFF")
+        conn.execute("PRAGMA synchronous=OFF")
+        conn.execute("PRAGMA temp_store=FILE")
+        conn.execute("PRAGMA cache_size=-65536")
+        items = []
+        base_rows_for_item = {}
+        try:
+            conn.execute(
+                "CREATE TABLE l (rel TEXT PRIMARY KEY, size INTEGER, "
+                "mtime INTEGER, precision TEXT, file_id TEXT)")
+            conn.execute(
+                "CREATE TABLE r (rel TEXT PRIMARY KEY, size INTEGER, "
+                "mtime INTEGER, precision TEXT, file_id TEXT)")
+            for table, scan, prog in (("l", lscan, lprog), ("r", rscan, rprog)):
+                rows = []
+                inserted = 0
+                total_bytes = 0
+                for rel, size, mtime in _iter_scan_bin(scan["path"]):
+                    if stop_event is not None and stop_event.is_set():
+                        raise SyncCancelled("已停止")
+                    if flt is not None and not R.passes_filter(rel, size, mtime, flt):
+                        continue
+                    rows.append((rel, size, mtime, "s", None))
+                    total_bytes += int(size)
+                    inserted += 1
+                    if len(rows) >= 2000:
+                        conn.executemany(
+                            "INSERT OR REPLACE INTO %s (rel,size,mtime,precision,file_id) "
+                            "VALUES (?,?,?,?,?)" % table, rows)
+                        rows = []
+                    if prog is not None and inserted % 2000 == 0:
+                        prog({"files": inserted, "bytes": total_bytes,
+                              "dirs": len(scan.get("dirs") or ())})
+                if rows:
+                    conn.executemany(
+                        "INSERT OR REPLACE INTO %s (rel,size,mtime,precision,file_id) "
+                        "VALUES (?,?,?,?,?)" % table, rows)
+                conn.commit()
+                if prog is not None:
+                    prog({"files": inserted, "bytes": total_bytes,
+                          "dirs": len(scan.get("dirs") or ())})
+            has_base = False
+            db_path = getattr(self._db, "db_path", None)
+            if db_path and os.path.exists(db_path):
+                try:
+                    conn.execute("ATTACH DATABASE ? AS base", (db_path,))
+                    conn.execute("SELECT 1 FROM base.sync_state LIMIT 1")
+                    has_base = True
+                except sqlite3.Error:
+                    has_base = False
+            bfields = ("rel_path", "l_size", "l_mtime", "l_precision", "l_file_id",
+                       "r_size", "r_mtime", "r_precision", "r_file_id",
+                       "l_hash", "r_hash", "last_action")
+            if has_base:
+                bcols = ", ".join("b." + f for f in bfields)
+                join = ("LEFT JOIN base.sync_state b ON b.pair_id=? "
+                        "AND b.rel_path=u.rel ")
+                params = (pair["id"],)
+            else:
+                bcols = ", ".join("NULL" for _ in bfields)
+                join = ""
+                params = ()
+            # 仅大小写不同的跨端同名文件：与内存版一致，双方标错误、不自动处理。
+            case_errors = {}
+            try:
+                groups = {}
+                for k, rrel in conn.execute(
+                        "SELECT lower(rel), rel FROM "
+                        "(SELECT rel FROM l UNION SELECT rel FROM r) "
+                        "WHERE lower(rel) IN (SELECT lower(rel) FROM "
+                        "(SELECT rel FROM l UNION SELECT rel FROM r) "
+                        "GROUP BY lower(rel) HAVING COUNT(*) > 1)"):
+                    groups.setdefault(k, set()).add(rrel)
+                for rels in groups.values():
+                    lset, rset = set(), set()
+                    for rrel in rels:
+                        if conn.execute("SELECT 1 FROM l WHERE rel=?",
+                                        (rrel,)).fetchone():
+                            lset.add(rrel)
+                        if conn.execute("SELECT 1 FROM r WHERE rel=?",
+                                        (rrel,)).fetchone():
+                            rset.add(rrel)
+                    for rel in lset:
+                        if rel in rset:
+                            continue
+                        for other in rset:
+                            if other != rel:
+                                reason = ("仅大小写不同（左 %s / 右 %s），"
+                                          "不自动处理" % (rel, other))
+                                case_errors[rel] = reason
+                                case_errors[other] = reason
+            except sqlite3.Error:
+                case_errors = {}
+            sql = (
+                "SELECT u.rel, l.size, l.mtime, l.precision, l.file_id, "
+                "r.size, r.mtime, r.precision, r.file_id, " + bcols +
+                " FROM (SELECT rel FROM l UNION SELECT rel FROM r) u "
+                "LEFT JOIN l ON l.rel=u.rel LEFT JOIN r ON r.rel=u.rel " +
+                join + "ORDER BY u.rel")
+            cur = conn.execute(sql, params)
+            n = 0
+            for row in cur:
+                if stop_event is not None and stop_event.is_set():
+                    raise SyncCancelled("已停止")
+                rel = row[0]
+                le = (Entry(rel, row[1], row[2], row[3] or "s", row[4])
+                      if row[1] is not None else None)
+                re_ = (Entry(rel, row[5], row[6], row[7] or "s", row[8])
+                       if row[5] is not None else None)
+                base_row = None
+                if row[9] is not None:
+                    base_row = dict(zip(bfields, row[9:], strict=True))
+                    if (le is not None and base_row.get("l_file_id")
+                            and base_row.get("l_size") == le.size
+                            and base_row.get("l_mtime") == le.mtime):
+                        le.file_id = base_row["l_file_id"]
+                    if (re_ is not None and base_row.get("r_file_id")
+                            and base_row.get("r_size") == re_.size
+                            and base_row.get("r_mtime") == re_.mtime):
+                        re_.file_id = base_row["r_file_id"]
+                left_side = le.side() if le is not None else None
+                right_side = re_.side() if re_ is not None else None
+                lhash = rhash = None
+                reason = ""
+                if rel in case_errors:
+                    cat, action = R.CAT_ERROR, R.ACT_SKIP
+                    reason = case_errors[rel]
+                    base_row = None
+                    dirty = True
+                elif mode == "content" and le is not None and re_ is not None:
+                    try:
+                        lhash = left.hash_file(le)
+                        rhash = right.hash_file(re_)
+                        content_equal = lhash == rhash
+                    except Exception as e:      # noqa: BLE001
+                        content_equal = False
+                        reason = "计算哈希失败：%s" % e
+                        items.append(PlanItem(
+                            pair["id"], rel, R.CAT_ERROR, R.ACT_SKIP, reason,
+                            l_size=le.size if le else None,
+                            l_mtime=le.mtime if le else None,
+                            l_precision=le.precision if le else None,
+                            r_size=re_.size if re_ else None,
+                            r_mtime=re_.mtime if re_ else None,
+                            r_precision=re_.precision if re_ else None,
+                            l_file_id=le.file_id if le else None,
+                            r_file_id=re_.file_id if re_ else None,
+                            baseline_dirty=True))
+                        if base_row is not None:
+                            base_rows_for_item[rel] = base_row
+                        n += 1
+                        continue
+                    cat = R.classify(left_side, right_side, base_row, mode=mode,
+                                     tolerance=tol, content_equal=content_equal)
+                else:
+                    cat = R.classify(left_side, right_side, base_row,
+                                     mode=mode, tolerance=tol)
+                    if R.needs_hash_check(cat, left_side, right_side):
+                        try:
+                            lhash = left.hash_file(le)
+                            rhash = right.hash_file(re_)
+                            cat = R.hash_equal_refines(cat, lhash == rhash)
+                        except Exception as e:      # noqa: BLE001
+                            cat = R.CAT_ERROR
+                            reason = "计算哈希失败：%s" % e
+                if rel not in case_errors:
+                    action = R.action_for(variant, cat, allow_delete=allow_delete,
+                                          custom_rules=job.get("custom_rules"))
+                    dirty = _baseline_dirty(base_row, left_side, right_side, tol)
+                if (cat == R.CAT_EQUAL and lhash is None and rhash is None
+                        and not reason):
+                    equal_rows.append((
+                        pair["id"], rel,
+                        le.size if le is not None else None,
+                        le.mtime if le is not None else None,
+                        le.precision if le is not None else None,
+                        re_.size if re_ is not None else None,
+                        re_.mtime if re_ is not None else None,
+                        re_.precision if re_ is not None else None,
+                        le.file_id if le is not None else None,
+                        re_.file_id if re_ is not None else None,
+                        bool(dirty)))
+                else:
+                    # 差异项才补 file id（4.4M 相同项不做逐文件 stat）
+                    if le is not None and le.file_id is None and \
+                            not getattr(left, "fs_remote", False) and \
+                            hasattr(left, "fill_file_id"):
+                        try:
+                            left.fill_file_id(le)
+                        except Exception:
+                            pass
+                    if re_ is not None and re_.file_id is None and \
+                            not getattr(right, "fs_remote", False) and \
+                            hasattr(right, "fill_file_id"):
+                        try:
+                            right.fill_file_id(re_)
+                        except Exception:
+                            pass
+                    items.append(PlanItem(
+                        pair["id"], rel, cat, action, reason,
+                        l_size=le.size if le is not None else None,
+                        l_mtime=le.mtime if le is not None else None,
+                        l_precision=le.precision if le is not None else None,
+                        r_size=re_.size if re_ is not None else None,
+                        r_mtime=re_.mtime if re_ is not None else None,
+                        r_precision=re_.precision if re_ is not None else None,
+                        l_file_id=le.file_id if le is not None else None,
+                        r_file_id=re_.file_id if re_ is not None else None,
+                        l_hash=lhash, r_hash=rhash, baseline_dirty=dirty))
+                    if base_row is not None:
+                        base_rows_for_item[rel] = base_row
+                n += 1
+                if progress is not None and n % 1000 == 0:
+                    progress({"phase": "classify", "pair": 0, "files": n})
+            cur.close()
+            # 目录创建/删除（与内存版同逻辑）
+            l_dirs = set(lscan.get("dirs") or ())
+            r_dirs = set(rscan.get("dirs") or ())
+            dirs_to_create = []
+            if job["sync_empty_dirs"]:
+                ancestors = set()
+                for (r,) in conn.execute("SELECT rel FROM l"):
+                    parts = r.split("/")
+                    for i in range(1, len(parts)):
+                        ancestors.add("/".join(parts[:i]))
+                for d in sorted(l_dirs):
+                    if d not in ancestors and d not in r_dirs:
+                        dirs_to_create.append(d)
+            gone = []
+            if has_base:
+                gone = [r[0] for r in conn.execute(
+                    "SELECT rel_path FROM base.sync_state b WHERE pair_id=? "
+                    "AND NOT EXISTS (SELECT 1 FROM l WHERE l.rel=b.rel_path) "
+                    "AND NOT EXISTS (SELECT 1 FROM r WHERE r.rel=b.rel_path) "
+                    "ORDER BY rel_path", (pair["id"],))]
+            dirs_to_delete = []
+            if variant in ("mirror", "two-way") and allow_delete:
+                dirs_to_delete = sorted((d for d in r_dirs if d not in l_dirs),
+                                        key=lambda d: d.count("/"), reverse=True)
+            # 重命名检测只针对差异项（15k 级），不扫 4.4M 全表
+            if base_rows_for_item:
+                l_small = ScanResult()
+                r_small = ScanResult()
+                for it in items:
+                    if it.l_size is not None:
+                        l_small.files[it.rel] = Entry(
+                            it.rel, it.l_size, it.l_mtime, it.l_precision,
+                            it.l_file_id)
+                    if it.r_size is not None:
+                        r_small.files[it.rel] = Entry(
+                            it.rel, it.r_size, it.r_mtime, it.r_precision,
+                            it.r_file_id)
+                self._detect_renames(
+                    job, left, right, base_rows_for_item, l_small, r_small,
+                    items, tol, stop_event)
+            baseline_rows = 0
+            if has_base:
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM base.sync_state WHERE pair_id=?",
+                    (pair["id"],)).fetchone()
+                baseline_rows = int(row[0] if row else 0)
+            return items, dirs_to_create, gone, dirs_to_delete, baseline_rows
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            try:
+                os.remove(work_path)
+            except OSError:
+                pass
 
     def _check_variant(self, job):
         variant = job.get("variant")
