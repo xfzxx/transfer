@@ -1811,9 +1811,13 @@ class SyncEngine(object):
                 progress({"phase": "scan", "pair": _idx, "side": "right", **d})
 
         scan_workers = max(1, min(int(job.get("threads") or 1), 4))
-        lscan = left.scan_stream_file(scan_workers, _MEDIUM_SCAN_LIMIT)
+        has_base = bool(self._db is not None
+                        and self._db.has_sync_state(pair["id"]))
+        scan_limit = (_MEDIUM_BASELINE_PLAN_FILES // 2 if has_base
+                      else _MEDIUM_SCAN_LIMIT)
+        lscan = left.scan_stream_file(scan_workers, scan_limit)
         try:
-            rscan = right.scan_stream_file(scan_workers, _MEDIUM_SCAN_LIMIT)
+            rscan = right.scan_stream_file(scan_workers, scan_limit)
         except Exception:
             try:
                 os.remove(lscan["path"])
@@ -1832,8 +1836,7 @@ class SyncEngine(object):
             use_memory = (not lscan.get("spilled") and not rscan.get("spilled")
                           and nleft + nright <= _MEDIUM_PLAN_FILES)
             if (use_memory and nleft + nright > _MEDIUM_BASELINE_PLAN_FILES
-                    and self._db is not None
-                    and self._db.has_sync_state(pair["id"])):
+                    and has_base):
                 use_memory = False
             if use_memory:
                 try:

@@ -70,6 +70,7 @@
   2.7.25 无 baseline 内存 raw 路径扩到 600 万；有 baseline 仍 >60 万走 SQLite。
   2.7.26 equal 行内存阈值 250 万 + raw 行对象精简；4.4M 合成分类 42.31→14.69s。
   2.7.27 raw 路径纯小写文件名跳过 casefold 映射；4.4M 合成 14.69→13.39s。
+  2.7.28 4.4M 真实文件实测：UNC/SMB 首次同步 55.9s vs FFS 190.2s（3.4x）；已有 baseline 95.7s（2x）。
 
 ## 直接使用（exe）
 

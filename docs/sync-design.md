@@ -1428,3 +1428,39 @@ web_kit 替身层限制：仍用 Listbox，不引入 Treeview）：
   - 440 万：14.69s → **13.39s**（equal=2,200,000，store=False）
 - 300k 真实文件仍约 1.1～1.2s，FFS 1.5～1.86s；4.4M 真实文件仍未测，有 baseline 仍走 SQLite。
 - 全量 `pytest` → 278 passed；ruff 通过；本机已装 v2.7.27。
+
+---
+
+## 43. 4.4M 真实文件同机实测（本地 + UNC/SMB，2026-12-26，v2.7.28）
+
+### 43.1 数据
+
+- `D:\AI\99-temp\ffs-bench-4m`：左右各 2,200,000 个空文件（50 目录/侧），共 **4,400,000 个真实文件**。
+- 比较 = 时间+大小；两侧完全相同；FFS Mirror batch；本工具 backup + time_size。
+
+### 43.2 本地磁盘
+
+| 工具 | 耗时 |
+|---|---|
+| FreeFileSync 14.14 | **339s（5:39）**；日志找到 4,400,100 项 |
+| 本工具 v2.7.27（无 baseline） | **28.63s**（build_plan） |
+
+### 43.3 回环 UNC/SMB（`\\localhost\D$\...`）
+
+| 场景 | FFS 14.14 | 本工具 |
+|---|---|---|
+| 无 baseline build_plan | 190.15s（3:09；日志 4,400,100 项） | **18.02s**（单独测） |
+| 无 baseline plan+execute（写 2.2M baseline） | 190.15s（FFS 不写 baseline） | **55.91s**（plan 29.10 + execute 26.82） |
+| 已有 baseline build_plan | 190.15s | **95.70s** |
+
+- 首次同步端到端：本工具 **55.91s** vs FFS **190.15s** → 约 **3.4 倍快**（且本工具额外写了 220 万 baseline 行）。
+- 已有 baseline 对比：本工具 **95.70s** vs FFS **190.15s** → 约 **2 倍快**。
+- 修复：有 baseline 且文件数 >60 万时，扫描必须按 `_MEDIUM_BASELINE_PLAN_FILES/2` 的收集上限落二进制，
+  不能沿用无 baseline 的 300 万上限（否则大路径读到空二进制）；现在 `has_base` 在扫描前判断。
+
+### 43.4 边界
+
+- UNC 是回环 SMB，不是真实局域网/广域网延迟；真实网络盘需要现场数据。
+- “更大”（>4.4M）未测；无 baseline 内存 raw 路径理论上限 600 万（`_MEDIUM_PLAN_FILES`），
+  超过会回落 SQLite 大路径。
+- 4.4M 内存峰值未测。
