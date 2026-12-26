@@ -291,6 +291,9 @@
 >
 > **【baseline tuple 化 · 2026-12-26 · v2.7.18】**：大路径 equal 行不再建 baseline dict；
 > C++ 数组直接读 tuple，只有差异/错误/content 等才建 dict。20 万已有基线 9.67s；278 tests。
+>
+> **【空 baseline 裁列 · 2026-12-26 · v2.7.19】**：按 pair 查是否有 baseline；没有则不选 12 个
+> baseline 列。基准波动大（4.4M 105～168s）；FFS 基准仍未取得。
 
 ### 0.2 铁规（**判据真在守它，不是口号**）
 

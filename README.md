@@ -61,6 +61,7 @@
   2.7.16 大路径 mmap 扫描读取 + FULL OUTER JOIN + 20000 批；4.4M 合成分类 116.7s、基线 65s。
   2.7.17 大路径 raw chunk（equal 行不建 Entry）；4.4M 合成分类 105.4s、1M 23.9s。
   2.7.18 大路径 baseline 延迟建 dict（equal 行只留原始 tuple）；20 万已有基线 9.67s。
+  2.7.19 大路径空 baseline 查询裁列（不选 12 个 NULL baseline 列）；基准波动大。
 
 ## 直接使用（exe）
 

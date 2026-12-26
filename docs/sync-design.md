@@ -1291,3 +1291,21 @@ web_kit 替身层限制：仍用 Listbox，不引入 Treeview）：
   - 4.4M 空 baseline：仍为 **105.37s**（v2.7.17 同路径，本轮未重测 4.4M baseline）
 - 全量 `pytest` → 278 passed；强制大路径本地测试 49 例通过；ruff 通过。
 - FreeFileSync 同机基准仍未取得（安装程序需要交互/UAC）；目标未标记完成。
+
+---
+
+## 34. 空 baseline 查询裁列（2026-12-26，v2.7.19）
+
+- 大路径在 attach 状态库后，不再只看“表存在”，而是查
+  `SELECT 1 FROM base.sync_state WHERE pair_id=? LIMIT 1` 判断该目录对是否真有 baseline。
+- 没有 baseline 时，主查询不选 12 个 baseline 列，也不建 12 个 NULL 的 `base_vals` 元组；
+  `_native_classify_raw` / `_flush_chunk_raw` 全程按 `None` 处理 baseline。
+- 有 baseline 时行为不变（仍按 tuple 延迟建 dict）。
+- 本机基准波动较大：
+  - 20 万空 baseline：4.42～6.81s
+  - 100 万空 baseline：23.89～41.47s
+  - 440 万空 baseline：105.37～168.31s（最新一次 168.31s）
+  波动可能来自磁盘/杀软/多次压测后的系统状态，不能把最新一次当稳定收益。
+- 全量 `pytest` → 278 passed；强制大路径 49 例通过；ruff 通过。
+- FFS 安装仍受阻：14.14 使用 Inno Setup 7.1.1，innoextract 1.9 与 innounp 2.67 均不支持；
+  `/DIR` 在免费版会弹“仅商用版有效”的对话框。目标仍未完成。

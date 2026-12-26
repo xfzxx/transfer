@@ -1907,7 +1907,9 @@ class SyncEngine(object):
                 try:
                     conn.execute("ATTACH DATABASE ? AS base", (db_path,))
                     conn.execute("SELECT 1 FROM base.sync_state LIMIT 1")
-                    has_base = True
+                    has_base = bool(conn.execute(
+                        "SELECT 1 FROM base.sync_state WHERE pair_id=? LIMIT 1",
+                        (pair["id"],)).fetchone())
                 except sqlite3.Error:
                     has_base = False
             bfields = ("rel_path", "l_size", "l_mtime", "l_precision", "l_file_id",
@@ -1918,10 +1920,12 @@ class SyncEngine(object):
                 join = ("LEFT JOIN base.sync_state b ON b.pair_id=? "
                         "AND b.rel_path=u.rel ")
                 params = (pair["id"],)
+                bpart = ", " + bcols
             else:
-                bcols = ", ".join("NULL" for _ in bfields)
+                bcols = ""
                 join = ""
                 params = ()
+                bpart = ""
             # 仅大小写不同的跨端同名文件：与内存版一致，双方标错误、不自动处理。
             case_errors = {}
             try:
@@ -1937,7 +1941,7 @@ class SyncEngine(object):
                 case_errors = {}
             sql = (
                 "SELECT COALESCE(l.rel, r.rel), l.size, l.mtime, l.precision, l.file_id, "
-                "r.size, r.mtime, r.precision, r.file_id, " + bcols +
+                "r.size, r.mtime, r.precision, r.file_id" + bpart +
                 " FROM l FULL OUTER JOIN r ON l.rel=r.rel " +
                 join.replace("u.rel", "COALESCE(l.rel, r.rel)") +
                 "ORDER BY COALESCE(l.rel, r.rel)")
@@ -2116,7 +2120,8 @@ class SyncEngine(object):
                                 lhash = rhash = None
                     else:
                         base_row = (dict(zip(bfields, base_vals, strict=True))
-                                    if base_vals[0] is not None else None)
+                                    if base_vals is not None
+                                    and base_vals[0] is not None else None)
                         le = Entry(rel, ls, lm, lp or "s", lf) if ls is not None else None
                         re_ = Entry(rel, rs, rm, rp or "s", rf) if rs is not None else None
                         if mode == "content" and le is not None and re_ is not None:
@@ -2190,7 +2195,8 @@ class SyncEngine(object):
                             l_file_id=le.file_id if le is not None else None,
                             r_file_id=re_.file_id if re_ is not None else None,
                             l_hash=lhash, r_hash=rhash, baseline_dirty=dirty))
-                        if (base_vals[0] is not None and not case_err
+                        if (base_vals is not None and base_vals[0] is not None
+                                and not case_err
                                 and base_row is None):
                             base_row = dict(zip(bfields, base_vals, strict=True))
                         if base_row is not None and not case_err:
@@ -2205,8 +2211,8 @@ class SyncEngine(object):
                 rel = row[0]
                 ls, lm, lp, lf = row[1], row[2], row[3], row[4]
                 rs, rm, rp, rf = row[5], row[6], row[7], row[8]
-                base_vals = row[9:]
-                if base_vals[0] is not None:
+                base_vals = row[9:] if has_base else None
+                if base_vals is not None and base_vals[0] is not None:
                     if (ls is not None and base_vals[4]
                             and base_vals[1] == ls and base_vals[2] == lm):
                         lf = base_vals[4]
