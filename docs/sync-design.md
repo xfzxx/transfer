@@ -1464,3 +1464,18 @@ web_kit 替身层限制：仍用 Listbox，不引入 Treeview）：
 - “更大”（>4.4M）未测；无 baseline 内存 raw 路径理论上限 600 万（`_MEDIUM_PLAN_FILES`），
   超过会回落 SQLite 大路径。
 - 4.4M 内存峰值未测。
+
+---
+
+## 44. 原生扫描/复制释放 GIL（2026-12-26，v2.7.29）
+
+用户截图：v2.7.28，右端 `Z:\PACS-Data`（映射网络盘），「正在扫描两端… 0%」且窗口“未响应”。
+
+- 根因：`sync_native.scan_local` / `copy_new_files` 在 C++ 线程池等待期间一直持有 Python GIL；
+  Tk/Web 的主线程无法运行，窗口因此“未响应”，停止按钮也点不动。
+- 修复：两处线程池的启动/join 用 `py::gil_scoped_release` 包住，C++ 工作线程不碰 Python 对象；
+  返回前重新持有 GIL。
+- 验证：在 Python 线程里扫描 `\\localhost\D$\...\ffs-bench-4m\left`（2,200,000 文件），主线程每 50ms
+  tick 一次：扫描 2.01s，共 40 次 tick，最大间隔 **0.064s**（修复前会被 GIL 卡住整个扫描时间）。
+- 注意：原生扫描仍没有逐目录进度回调，扫描结束前进度条可能停在 0%；Stop 也不能中断已经进入
+  `FindFirstFileExW` 的原生扫描，只能等它返回。

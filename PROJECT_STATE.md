@@ -322,6 +322,9 @@
 > **【4.4M 真实 SMB 实测 · 2026-12-26 · v2.7.28】**：4.4M 真实文件，回环 UNC/SMB：
 > FFS 190.15s；本工具无 baseline plan+execute 55.91s（3.4x），已有 baseline plan 95.70s（2x）。
 > 修复有 baseline >60 万时扫描收集上限/大路径空二进制 bug。278 tests。
+>
+> **【原生扫描释放 GIL · 2026-12-26 · v2.7.29】**：scan_local/copy_new_files 线程池等待期间
+> `py::gil_scoped_release`；修复 Z: 网络盘扫描时 Tk/Web 窗口“未响应”。验证主线程 tick 最大间隔 0.064s。
 
 ### 0.2 铁规（**判据真在守它，不是口号**）
 

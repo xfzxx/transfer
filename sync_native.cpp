@@ -409,8 +409,12 @@ scan_local(const std::string& root_s, int workers,
     };
     int nth = std::max(1, std::min(workers, 8));
     std::vector<std::thread> ths;
-    for (int t = 0; t < nth; ++t) ths.emplace_back(worker);
-    for (auto& t : ths) t.join();
+    {
+        // 原生扫描可能跑几秒到几分钟；释放 GIL，主线程才能刷新界面/响应停止按钮。
+        py::gil_scoped_release release;
+        for (int t = 0; t < nth; ++t) ths.emplace_back(worker);
+        for (auto& t : ths) t.join();
+    }
     if (out.is_open()) out.close();
     return std::make_tuple(files, dirs, reserved, links, errors, file_count);
 }
@@ -499,8 +503,12 @@ static std::vector<std::tuple<int, long long, long long, std::string>> copy_new_
         }
     };
     std::vector<std::thread> ths;
-    for (int t = 0; t < nth; ++t) ths.emplace_back(run);
-    for (auto& t : ths) t.join();
+    {
+        // 批量复制同样可能跑很久；释放 GIL，避免主界面显示“未响应”。
+        py::gil_scoped_release release;
+        for (int t = 0; t < nth; ++t) ths.emplace_back(run);
+        for (auto& t : ths) t.join();
+    }
     return out;
 }
 #endif
