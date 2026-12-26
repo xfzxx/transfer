@@ -982,6 +982,12 @@ class SyncTab(object):
             return "扫描中：%s已发现 %d 个文件（%.1f MB）" % (
                 side, int(progress.get("files", 0)),
                 float(progress.get("bytes", 0)) / (1024.0 * 1024.0))
+        if status == "comparing" and progress.get("phase") == "classify":
+            total = int(progress.get("total", 0) or 0)
+            if total > 0:
+                return "正在生成计划：已处理 %d / %d 个文件" % (
+                    min(int(progress.get("files", 0)), total), total)
+            return "正在生成计划：已处理 %d 个文件" % int(progress.get("files", 0))
         if status in ("running", "stopping") and progress.get("total"):
             base = "同步中：%d / %d（复制 %d，删除 %d，失败 %d）" % (
                 int(progress.get("done", 0)), int(progress.get("total", 0)),
@@ -2414,6 +2420,9 @@ class SyncTab(object):
                         1, int(prog["bytes_total"]))
             elif prog.get("phase") == "cleanup" and prog.get("total"):
                 pct = 100.0 * float(prog.get("done", 0)) / max(1, int(prog["total"]))
+            elif status == "comparing" and prog.get("phase") == "classify" and prog.get("total"):
+                pct = 100.0 * min(float(prog.get("files", 0)),
+                                  float(prog["total"])) / max(1.0, float(prog["total"]))
             try:
                 self.sync_progress.configure(value=pct)
             except Exception:

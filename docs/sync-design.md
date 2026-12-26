@@ -1479,3 +1479,19 @@ web_kit 替身层限制：仍用 Listbox，不引入 Treeview）：
   tick 一次：扫描 2.01s，共 40 次 tick，最大间隔 **0.064s**（修复前会被 GIL 卡住整个扫描时间）。
 - 注意：原生扫描仍没有逐目录进度回调，扫描结束前进度条可能停在 0%；Stop 也不能中断已经进入
   `FindFirstFileExW` 的原生扫描，只能等它返回。
+
+---
+
+## 45. 大计划分类阶段状态与百分比（2026-12-26，v2.7.30）
+
+用户截图：右端已发现 4,397,781 个文件（2,327,735.8 MB），「扫描中」和 0% 不再变化。
+
+- 这不是扫描还在跑：大路径先把二进制扫描结果插入 SQLite 的 l/r 表，`_rprog` 的最终计数就是
+  4,397,781；之后进入 FULL OUTER JOIN + 分类，旧 `_status_text` 只识别 `phase="scan"`，
+  分类阶段回落到固定 message，所以画面一直显示“扫描中：右端已发现 ...”，进度条也永远 0%。
+- 修复：
+  - `_build_pair_items_large` 分类开始立即发 `phase="classify"`，并带 `total=max(左,右计数)`；
+  - 每 1000 行发已处理数量；内存 raw 路径也带 total；
+  - `_status_text` 对 classify 显示“正在生成计划：已处理 x / y 个文件”；
+  - Tk 进度条在 comparing/classify 阶段按 files/total 计算百分比。
+- 大路径本身没有变慢；4.4M 有 baseline 的 UNC 实测仍需约 96s，期间界面现在能看到分类进度。

@@ -2012,6 +2012,11 @@ class SyncEngine(object):
                 "ORDER BY COALESCE(l.rel, r.rel)")
             cur = conn.execute(sql, params)
             n = 0
+            progress_total = max(int(lscan.get("count") or 0),
+                                 int(rscan.get("count") or 0), 1)
+            if progress is not None:
+                progress({"phase": "classify", "pair": 0, "files": 0,
+                          "total": progress_total})
             chunk = []
             use_native = (sync_native is not None
                           and mode in ("time_size", "size")
@@ -2141,7 +2146,8 @@ class SyncEngine(object):
                             base_rows_for_item[rel] = base_row
                     n += 1
                     if progress is not None and n % 1000 == 0:
-                        progress({"phase": "classify", "pair": 0, "files": n})
+                        progress({"phase": "classify", "pair": 0, "files": n,
+                                  "total": progress_total})
 
             def _flush_chunk_raw(rows):
                 nonlocal n
@@ -2268,7 +2274,8 @@ class SyncEngine(object):
                             base_rows_for_item[rel] = base_row
                     n += 1
                     if progress is not None and n % 1000 == 0:
-                        progress({"phase": "classify", "pair": 0, "files": n})
+                        progress({"phase": "classify", "pair": 0, "files": n,
+                                  "total": progress_total})
 
             for row in cur:
                 if stop_event is not None and stop_event.is_set():
@@ -2401,6 +2408,7 @@ class SyncEngine(object):
                         case_errors[other] = reason
         items = []
         n = len(rels)
+        mem_total = max(n, 1)
         for start in range(0, n, 20000):
             chunk = rels[start:start + 20000]
             rows = []
@@ -2491,7 +2499,7 @@ class SyncEngine(object):
                         l_hash=lhash, r_hash=rhash, baseline_dirty=dirty))
                 if progress is not None and (start + i + 1) % 1000 == 0:
                     progress({"phase": "classify", "pair": 0,
-                              "files": start + i + 1})
+                              "files": start + i + 1, "total": mem_total})
         l_dirs = set(lscan.get("dirs") or ())
         r_dirs = set(rscan.get("dirs") or ())
         dirs_to_create = []
