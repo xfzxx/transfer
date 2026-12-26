@@ -753,6 +753,7 @@ class TransferStateDB:
         conn = self._short_conn()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            rows = []
             for d in upserts:
                 if not d.get("rel_path"):
                     continue
@@ -762,12 +763,60 @@ class TransferStateDB:
                         row.append(d.get(c) or config._now_text())
                     else:
                         row.append(d.get(c))
-                conn.execute(sql, row)
-            for rel in deletes:
-                conn.execute("DELETE FROM sync_state WHERE pair_id=? AND rel_path=?",
-                             (str(pair_id), rel))
+                rows.append(row)
+            if rows:
+                conn.executemany(sql, rows)
+            if deletes:
+                conn.executemany(
+                    "DELETE FROM sync_state WHERE pair_id=? AND rel_path=?",
+                    [(str(pair_id), rel) for rel in deletes])
             conn.execute("COMMIT")
             return len(upserts) + len(deletes)
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def upsert_sync_equal_rows(self, rows, batch_size=5000):
+        """大计划 equal 行的基线批量写回（紧凑 tuple，不先转 dict）。
+
+        rows 的格式与 sync_core._row_from_equal 的 tuple 一致：
+        (pair_id, rel, l_size, l_mtime, l_precision, r_size, r_mtime,
+         r_precision, l_file_id, r_file_id, baseline_dirty)。
+        只写 baseline_dirty=True 的行；每 batch_size 条一次 executemany。
+        """
+        cols = ("pair_id",) + _SYNC_STATE_COLS
+        sql = (
+            "INSERT INTO sync_state (%s) VALUES (%s) "
+            "ON CONFLICT(pair_id, rel_path) DO UPDATE SET %s"
+            % (", ".join(cols), ", ".join("?" * len(cols)),
+               ", ".join("%s=excluded.%s" % (c, c)
+                         for c in _SYNC_STATE_COLS if c != "rel_path")))
+        conn = self._short_conn()
+        now = config._now_text()
+        pending = []
+        written = 0
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            for t in rows:
+                if not t[10]:
+                    continue
+                pending.append((
+                    str(t[0]), t[1], t[2], t[3], t[4], t[5], t[6], t[7],
+                    None, None, "equal", now, t[8], t[9]))
+                if len(pending) >= batch_size:
+                    conn.executemany(sql, pending)
+                    written += len(pending)
+                    pending = []
+            if pending:
+                conn.executemany(sql, pending)
+                written += len(pending)
+            conn.execute("COMMIT")
+            return written
         except Exception:
             try:
                 conn.execute("ROLLBACK")

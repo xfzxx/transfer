@@ -1180,3 +1180,32 @@ web_kit 替身层限制：仍用 Listbox，不引入 Treeview）：
 - 大路径分类仍是 Python 逐行（未用 C++ classify），4.4M 的耗时可能数分钟；但内存不再因 scan dict/baseline dict 线性爆炸。
 - `case_errors` 大路径用 SQLite `lower()`（ASCII），非 ASCII 大小写冲突检测可能弱于内存版 `casefold()`。
 - CSV 导出 / `plan.items` 仍会全量物化 equal 行；大计划不要点导出全部（下一步可改流式 CSV）。
+
+---
+
+## 29. 大路径 C++ 分类 + 首次 baseline 批量写入（2026-12-26，v2.7.14）
+
+### 29.1 C++ 分块分类
+
+- `_build_pair_items_large` 不再逐行调用 Python `R.classify`：每 5000 行组成一个 chunk，调用
+  `_native_classify`（复用 `sync_native.classify_batch`），只有 `needs_hash`/content 模式或 native 不可用时
+  才逐行走 Python；结果与内存路径一致（大小写冲突仍覆盖为 error）。
+- 大路径仍是流式 SQLite 读取，只把 5000 行临时放进 `ScanResult`；不会重新建全量 dict。
+
+### 29.2 首次 440 万 baseline 写入
+
+- 没有跳过任何 equal 行的基线；改为专用批量路径：
+  - `state_db.upsert_sync_equal_rows(rows)`：直接消费紧凑 equal tuple，不再每行构造 dict；
+    每 5000 行一次 `executemany`，单事务提交；
+  - `_EqualRows.iter_dirty()` / `_EqualSQLite.iter_dirty()` 只取 `baseline_dirty=1` 的磁盘行；
+  - `execute` 在 equal 行 > 10 万时先 flush 其他基线操作，再流式调用上述方法；
+  - `apply_sync_state_ops` 也从逐行 `conn.execute` 改为 `executemany`（通用基线写入也更快）。
+- 大路径 equal 行仍逐条写（4.4M 行会真实写入，不会丢），但少了 Python dict 物化/逐句 SQL 执行。
+
+### 29.3 验证
+
+- `test_equal_baseline_bulk_path`：强制 `_EQUAL_BASELINE_BULK=0`，左右各 2 个 equal 文件、无基线首次同步，
+  验证基线 2 行 `last_action=equal`，随后删除左端文件能识别为 `right_after_left_delete`（说明基线确实写进去了）。
+- 全部本地测试（48 例）在 `_LARGE_PLAN_FILES=0` 强制大路径下通过；全量 `pytest` → **278 passed**；ruff 通过。
+- 6000 文件强制大路径：build_plan **0.81s→0.69s**；有基线重复对比 **0.43s**；执行 6000 拷贝 7.59s。
+- 仍未在 440 万真实数据上验证；大路径 `case_errors` 仍用 SQLite `lower()`（ASCII 近似）。

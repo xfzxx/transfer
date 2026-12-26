@@ -925,3 +925,24 @@ def test_large_plan_streaming_path(tmp_path, monkeypatch):
     plan3, res3 = env.run(job)
     assert res3.copied == 1
     assert env.right.joinpath("a.dcm").read_bytes() == b"AAAAAA"
+
+
+def test_equal_baseline_bulk_path(tmp_path, monkeypatch):
+    """强制走 upsert_sync_equal_rows：首次同步全是 equal，也要把基线写进去。"""
+    monkeypatch.setattr(sync_core, "_EQUAL_BASELINE_BULK", 0)
+    env = Env(tmp_path)
+    write(env.left / "a.dcm", b"AAAA", 1000)
+    write(env.right / "a.dcm", b"AAAA", 1000)
+    write(env.left / "b.dcm", b"BB", 2000)
+    write(env.right / "b.dcm", b"BB", 2000)
+    job = env.job()
+    plan, res = env.run(job)
+    assert res.copied == 0 and res.status == "done"
+    st = env.db.load_sync_state("p-1")
+    assert set(st) == {"a.dcm", "b.dcm"}
+    assert st["a.dcm"]["last_action"] == "equal"
+    # 基线确实可用于后续分类（删左端文件 → 右端 after-left-delete，而不是普通 right_only）
+    (env.left / "a.dcm").unlink()
+    plan2, res2 = env.run(job)
+    assert plan2.counts.get(R.CAT_RIGHT_AFTER_LEFT_DELETE, 0) == 1
+    assert res2.copied == 0

@@ -274,6 +274,10 @@
 > **【大计划流式扫描/基线 · 2026-12-26 · v2.7.13】**：原生扫描支持二进制落盘；本地↔本地 >20 万走
 > SQLite `l/r` + ATTACH `sync_state` JOIN，逐行分类，不建 scan/baseline dict；重命名只看差异项。
 > 6000 强制大路径 build 0.81s / repeat 0.45s；无 4.4M 真实环境测试。大路径分类仍是 Python。
+>
+> **【大路径 C++ 分类 + baseline 批量 · 2026-12-26 · v2.7.14】**：5000 行 chunk 调 C++ classify；
+> `upsert_sync_equal_rows` 以紧凑 tuple + executemany 批量写 equal 基线（不跳过）；`apply_sync_state_ops`
+> 也改 executemany。6000 强制大路径 build 0.69s；278 tests。
 
 ### 0.2 铁规（**判据真在守它，不是口号**）
 
