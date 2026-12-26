@@ -61,8 +61,8 @@ _SCAN_PROGRESS_EVERY = 200
 _LARGE_PLAN_FILES = 200000
 _EQUAL_BASELINE_BULK = 100000
 _LARGE_SQLITE_MEMORY = 500000   # 300k～50 万左右用内存 SQLite，省磁盘临时库
-_MEDIUM_SCAN_LIMIT = 3000000     # 每侧最多收 300 万条到内存；超过则落二进制
-_MEDIUM_PLAN_FILES = 6000000     # 无 baseline 时两侧合计 ≤600 万走内存 raw 分类
+_MEDIUM_SCAN_LIMIT = 5000000     # 每侧最多收 500 万条到内存；超过则落二进制
+_MEDIUM_PLAN_FILES = 12000000    # 无 baseline 时两侧合计 ≤1200 万走内存 raw 分类
 _MEDIUM_BASELINE_PLAN_FILES = 600000  # 有 baseline 时只对 ≤60 万用内存路径
 
 
@@ -342,7 +342,7 @@ class _EqualSQLite(object):
 class _EqualRows(object):
     """list 兼容的 equal 行容器：超过 threshold 后把已有行溢到 SQLite，后续直接落盘。"""
 
-    def __init__(self, threshold=2500000):
+    def __init__(self, threshold=5000000):
         self._threshold = max(1, int(threshold))
         self._list = []
         self._store = None

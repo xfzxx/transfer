@@ -1495,3 +1495,14 @@ web_kit 替身层限制：仍用 Listbox，不引入 Treeview）：
   - `_status_text` 对 classify 显示“正在生成计划：已处理 x / y 个文件”；
   - Tk 进度条在 comparing/classify 阶段按 files/total 计算百分比。
 - 大路径本身没有变慢；4.4M 有 baseline 的 UNC 实测仍需约 96s，期间界面现在能看到分类进度。
+
+---
+
+## 46. 900 万级测试构建（2026-12-26，v2.7.31）
+
+- `_MEDIUM_SCAN_LIMIT` 300 万→**500 万/侧**；`_MEDIUM_PLAN_FILES` 600 万→**1200 万**（仅无 baseline）。
+- `_EqualRows` 溢盘阈值 250 万→**500 万**：8.8M（两侧各 440 万）合成 raw 分类的 440 万 equal 行不再落 SQLite。
+- 8.8M 合成元数据（无 baseline，time_size，全 equal，不含真实扫描）：
+  - v2.7.30 路径会落 SQLite；改后 **28.87s**（equal=4,400,000，store=False）。
+- 这是让用户先在那台 PACS 电脑上试的测试构建：只覆盖无 baseline 的 time_size/size raw 内存路径；
+  有 baseline、custom/content 仍是 SQLite/Python 路径，**目标未完成**。
