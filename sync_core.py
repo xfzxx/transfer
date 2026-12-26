@@ -2064,30 +2064,147 @@ class SyncEngine(object):
                     if progress is not None and n % 1000 == 0:
                         progress({"phase": "classify", "pair": 0, "files": n})
 
+            def _flush_chunk_raw(rows):
+                nonlocal n
+                if not rows:
+                    return
+                nat = (self._native_classify_raw(job, rows)
+                       if use_native else None)
+                raw_meta = []
+                for rel, ls, lm, lp, lf, rs, rm, rp, rf, base_row in rows:
+                    raw_meta.append((rel, ls, lm, lp, lf, rs, rm, rp, rf, base_row))
+                for i, (rel, ls, lm, lp, lf, rs, rm, rp, rf, base_row) in enumerate(raw_meta):
+                    left_side = (ls, lm, lp) if ls is not None else None
+                    right_side = (rs, rm, rp) if rs is not None else None
+                    lhash = rhash = None
+                    reason = ""
+                    case_err = rel in case_errors
+                    le = re_ = None
+                    if case_err:
+                        cat, action = R.CAT_ERROR, R.ACT_SKIP
+                        reason = case_errors[rel]
+                        dirty = True
+                        le = Entry(rel, ls, lm, lp or "s", lf) if ls is not None else None
+                        re_ = Entry(rel, rs, rm, rp or "s", rf) if rs is not None else None
+                    elif nat is not None:
+                        cat_id, act_id, dirty, needs_hash = nat[i]
+                        cat = _NATIVE_CATS[cat_id]
+                        action = _NATIVE_ACTS[act_id]
+                        dirty = bool(dirty)
+                        if needs_hash:
+                            le = Entry(rel, ls, lm, lp or "s", lf) if ls is not None else None
+                            re_ = Entry(rel, rs, rm, rp or "s", rf) if rs is not None else None
+                            try:
+                                lhash = left.hash_file(le)
+                                rhash = right.hash_file(re_)
+                                if lhash == rhash:
+                                    cat, action = R.CAT_EQUAL, R.ACT_NONE
+                            except Exception as e:      # noqa: BLE001
+                                cat, action = R.CAT_ERROR, R.ACT_SKIP
+                                reason = "计算哈希失败：%s" % e
+                                lhash = rhash = None
+                    else:
+                        le = Entry(rel, ls, lm, lp or "s", lf) if ls is not None else None
+                        re_ = Entry(rel, rs, rm, rp or "s", rf) if rs is not None else None
+                        if mode == "content" and le is not None and re_ is not None:
+                            try:
+                                lhash = left.hash_file(le)
+                                rhash = right.hash_file(re_)
+                                content_equal = lhash == rhash
+                                cat = R.classify(left_side, right_side, base_row,
+                                                 mode=mode, tolerance=tol,
+                                                 content_equal=content_equal)
+                            except Exception as e:      # noqa: BLE001
+                                cat, action = R.CAT_ERROR, R.ACT_SKIP
+                                reason = "计算哈希失败：%s" % e
+                                lhash = rhash = None
+                                dirty = True
+                            if not reason:
+                                action = R.action_for(
+                                    variant, cat, allow_delete=allow_delete,
+                                    custom_rules=job.get("custom_rules"))
+                                dirty = _baseline_dirty(base_row, left_side,
+                                                        right_side, tol)
+                        else:
+                            cat = R.classify(left_side, right_side, base_row,
+                                             mode=mode, tolerance=tol)
+                            if R.needs_hash_check(cat, left_side, right_side):
+                                try:
+                                    lhash = left.hash_file(le)
+                                    rhash = right.hash_file(re_)
+                                    cat = R.hash_equal_refines(cat, lhash == rhash)
+                                except Exception as e:      # noqa: BLE001
+                                    cat = R.CAT_ERROR
+                                    reason = "计算哈希失败：%s" % e
+                                    lhash = rhash = None
+                            action = R.action_for(
+                                variant, cat, allow_delete=allow_delete,
+                                custom_rules=job.get("custom_rules"))
+                            dirty = _baseline_dirty(base_row, left_side,
+                                                    right_side, tol)
+                    if (nat is not None and cat == R.CAT_EQUAL
+                            and lhash is None and rhash is None and not reason):
+                        equal_rows.append((
+                            pair["id"], rel, ls, lm, lp, rs, rm, rp, lf, rf,
+                            bool(dirty)))
+                    else:
+                        if le is None and ls is not None:
+                            le = Entry(rel, ls, lm, lp or "s", lf)
+                        if re_ is None and rs is not None:
+                            re_ = Entry(rel, rs, rm, rp or "s", rf)
+                        if le is not None and le.file_id is None and \
+                                not getattr(left, "fs_remote", False) and \
+                                hasattr(left, "fill_file_id"):
+                            try:
+                                left.fill_file_id(le)
+                            except Exception:
+                                pass
+                        if re_ is not None and re_.file_id is None and \
+                                not getattr(right, "fs_remote", False) and \
+                                hasattr(right, "fill_file_id"):
+                            try:
+                                right.fill_file_id(re_)
+                            except Exception:
+                                pass
+                        items.append(PlanItem(
+                            pair["id"], rel, cat, action, reason,
+                            l_size=le.size if le is not None else None,
+                            l_mtime=le.mtime if le is not None else None,
+                            l_precision=le.precision if le is not None else None,
+                            r_size=re_.size if re_ is not None else None,
+                            r_mtime=re_.mtime if re_ is not None else None,
+                            r_precision=re_.precision if re_ is not None else None,
+                            l_file_id=le.file_id if le is not None else None,
+                            r_file_id=re_.file_id if re_ is not None else None,
+                            l_hash=lhash, r_hash=rhash, baseline_dirty=dirty))
+                        if base_row is not None and not case_err:
+                            base_rows_for_item[rel] = base_row
+                    n += 1
+                    if progress is not None and n % 1000 == 0:
+                        progress({"phase": "classify", "pair": 0, "files": n})
+
             for row in cur:
                 if stop_event is not None and stop_event.is_set():
                     raise SyncCancelled("已停止")
                 rel = row[0]
-                le = (Entry(rel, row[1], row[2], row[3] or "s", row[4])
-                      if row[1] is not None else None)
-                re_ = (Entry(rel, row[5], row[6], row[7] or "s", row[8])
-                       if row[5] is not None else None)
+                ls, lm, lp, lf = row[1], row[2], row[3], row[4]
+                rs, rm, rp, rf = row[5], row[6], row[7], row[8]
                 base_row = None
                 if row[9] is not None:
                     base_row = dict(zip(bfields, row[9:], strict=True))
-                    if (le is not None and base_row.get("l_file_id")
-                            and base_row.get("l_size") == le.size
-                            and base_row.get("l_mtime") == le.mtime):
-                        le.file_id = base_row["l_file_id"]
-                    if (re_ is not None and base_row.get("r_file_id")
-                            and base_row.get("r_size") == re_.size
-                            and base_row.get("r_mtime") == re_.mtime):
-                        re_.file_id = base_row["r_file_id"]
-                chunk.append((rel, le, re_, base_row))
+                    if (ls is not None and base_row.get("l_file_id")
+                            and base_row.get("l_size") == ls
+                            and base_row.get("l_mtime") == lm):
+                        lf = base_row["l_file_id"]
+                    if (rs is not None and base_row.get("r_file_id")
+                            and base_row.get("r_size") == rs
+                            and base_row.get("r_mtime") == rm):
+                        rf = base_row["r_file_id"]
+                chunk.append((rel, ls, lm, lp, lf, rs, rm, rp, rf, base_row))
                 if len(chunk) >= 20000:
-                    _flush_chunk(chunk)
+                    _flush_chunk_raw(chunk)
                     chunk = []
-            _flush_chunk(chunk)
+            _flush_chunk_raw(chunk)
             cur.close()
             # 目录创建/删除（与内存版同逻辑）
             l_dirs = set(lscan.get("dirs") or ())
@@ -2344,6 +2461,49 @@ class SyncEngine(object):
                 l_size, l_time, l_prec, r_size, r_time, r_prec,
                 b_has, b_l_size, b_l_time, b_l_prec, b_r_size, b_r_time,
                 b_r_prec, variant, mode, float(job.get("mtime_tolerance_s", 2)),
+                bool(job.get("allow_delete")))
+        except Exception:
+            return None
+
+    @staticmethod
+    def _native_classify_raw(job, rows):
+        """大路径：直接用原始行 (rel,l_size,l_mtime,l_prec,l_fid,r_...,base) 调 C++，
+        避免为 4.4M 个 equal 行先创建 Entry 对象。"""
+        if sync_native is None:
+            return None
+        mode = job.get("compare")
+        variant = job.get("variant")
+        if mode not in ("time_size", "size"):
+            return None
+        if variant not in ("backup", "mirror", "update", "two-way"):
+            return None
+        ns = -1
+        notime = _NATIVE_NO_TIME
+        l_size, l_time, l_prec = [], [], []
+        r_size, r_time, r_prec = [], [], []
+        b_has, b_ls, b_lt, b_lp, b_rs, b_rt, b_rp = [], [], [], [], [], [], []
+        for row in rows:
+            ls, lm, lp = row[1], row[2], row[3]
+            rs, rm, rp = row[5], row[6], row[7]
+            b = row[9]
+            l_size.append(ls if ls is not None else ns)
+            l_time.append(lm if ls is not None and lm is not None else notime)
+            l_prec.append(_NATIVE_PREC.get(lp if ls is not None else None, 0))
+            r_size.append(rs if rs is not None else ns)
+            r_time.append(rm if rs is not None and rm is not None else notime)
+            r_prec.append(_NATIVE_PREC.get(rp if rs is not None else None, 0))
+            b_has.append(1 if b is not None else 0)
+            b_ls.append(b.get("l_size") if b is not None and b.get("l_size") is not None else ns)
+            b_lt.append(b.get("l_mtime") if b is not None and b.get("l_mtime") is not None else notime)
+            b_lp.append(_NATIVE_PREC.get(b.get("l_precision") if b is not None else None, 0))
+            b_rs.append(b.get("r_size") if b is not None and b.get("r_size") is not None else ns)
+            b_rt.append(b.get("r_mtime") if b is not None and b.get("r_mtime") is not None else notime)
+            b_rp.append(_NATIVE_PREC.get(b.get("r_precision") if b is not None else None, 0))
+        try:
+            return sync_native.classify_batch(
+                l_size, l_time, l_prec, r_size, r_time, r_prec,
+                b_has, b_ls, b_lt, b_lp, b_rs, b_rt, b_rp,
+                variant, mode, float(job.get("mtime_tolerance_s", 2)),
                 bool(job.get("allow_delete")))
         except Exception:
             return None

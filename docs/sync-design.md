@@ -1260,3 +1260,18 @@ web_kit 替身层限制：仍用 Listbox，不引入 Treeview）：
 - 4.4M equal baseline 批量写入：67.88s → **64.99s**（batch 20000）。
 - 仍是合成元数据；真实磁盘/网络扫描、复制未含。
 - 全量 `pytest` → 278 passed；强制大路径本地测试 49 例通过；ruff 通过。
+
+---
+
+## 32. 大路径 raw chunk 分类（不建 equal Entry）（2026-12-26，v2.7.17）
+
+- `_build_pair_items_large` 的 chunk 不再为每个 equal 行创建 `Entry`：
+  - 主查询后只保存原始 `(rel, l_size,l_mtime,l_prec,l_fid, r_..., base_row)`；
+  - 新增 `_native_classify_raw`：直接由原始行构建 C++ 数组，不建 `ScanResult`/Entry；
+  - 只有 `needs_hash`、大小写错误、非 equal 差异项或 content/custom 回退时才创建 Entry。
+- 4.4M 全 equal 合成压测（同 §30 脚本）：
+  - 20 万：8.88s → **4.54s**
+  - 100 万：35.11s → **23.89s**
+  - 440 万：116.70s → **105.37s**
+- 仍未取得 FreeFileSync 同场景实测（安装程序需要交互/UAC，未能本机安装）；
+  `pytest` 278 passed、强制大路径 49 例通过、ruff 通过。
