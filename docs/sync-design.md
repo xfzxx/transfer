@@ -1375,3 +1375,15 @@ web_kit 替身层限制：仍用 Listbox，不引入 Treeview）：
 - 300k 文件实测 build_plan：**1.81～1.87s**（v2.7.22 为 2.58～2.78s）；FFS 14.14 同数据 1.52～1.65s。
   **仍慢约 1.1～1.2 倍，目标未达成。**
 - 全量 `pytest` → 276 passed / 2 skipped；ruff 通过；本机已装 v2.7.23。
+
+---
+
+## 39. raw 内存分类去掉重复 dict 查找（2026-12-26，v2.7.24）
+
+- `_build_pair_items_mem` 的 chunk 先存 `(rel, l, r)`，分类循环不再二次 `lmap.get/rmap.get`；
+  30 万行省约 60 万次 dict 查找。
+- 300k 文件实测（多次）：本工具 build_plan **1.11～1.20s**；
+  FFS 14.14 同数据近期多次 **1.52～1.86s**（机器负载有波动）。
+  **这一场景（本地↔本地、无 baseline、time_size、全相同、300k）本工具已快于 FFS 约 20%～35%。**
+- 但 4.4M 级仍走 SQLite 大路径（v2.7.17 合成 105s，未在 4.4M 真实文件上对比 FFS），目标仍未完成。
+- 全量 `pytest` → 278 passed；ruff 通过；本机已装 v2.7.24。

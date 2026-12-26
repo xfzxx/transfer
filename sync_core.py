@@ -2390,18 +2390,18 @@ class SyncEngine(object):
         for start in range(0, n, 20000):
             chunk = rels[start:start + 20000]
             rows = []
+            cdata = []
             for rel in chunk:
                 l = lmap.get(rel)  # noqa: E741
                 r = rmap.get(rel)
+                cdata.append((rel, l, r))
                 rows.append((rel,
                              l[0] if l else None, l[1] if l else None,
                              "s" if l else None, None,
                              r[0] if r else None, r[1] if r else None,
                              "s" if r else None, None, None))
             nat = self._native_classify_raw(job, rows, has_base=False)
-            for i, rel in enumerate(chunk):
-                l = lmap.get(rel)  # noqa: E741
-                r = rmap.get(rel)
+            for i, (rel, l, r) in enumerate(cdata):  # noqa: E741
                 left_side = (l[0], l[1], "s") if l else None
                 right_side = (r[0], r[1], "s") if r else None
                 lhash = rhash = None
