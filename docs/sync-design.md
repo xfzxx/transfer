@@ -1275,3 +1275,19 @@ web_kit 替身层限制：仍用 Listbox，不引入 Treeview）：
   - 440 万：116.70s → **105.37s**
 - 仍未取得 FreeFileSync 同场景实测（安装程序需要交互/UAC，未能本机安装）；
   `pytest` 278 passed、强制大路径 49 例通过、ruff 通过。
+
+---
+
+## 33. 大路径 baseline 延迟建 dict（2026-12-26，v2.7.18）
+
+- 主查询后不再为每一行把 `sync_state` 的 12 列 `dict(zip(...))`；chunk 保存原始 tuple：
+  - `_native_classify_raw` 直接从 tuple 构造 C++ 基线数组；
+  - 只有 `nat is None`（content/custom）、大小写错误、非 equal 差异项或重命名检测需要时才建基线 dict；
+  - 基线 file id 复用（l/r size+mtime 一致）也从 tuple 下标判断。
+- 这样有 4.4M baseline 的常见场景不再为全部 equal 行分配 440 万个 dict。
+- 合成压测：
+  - 20 万空 baseline：约 7.3s（本机稳态；之前一次性 4.54s 受缓存影响）
+  - 20 万已有 baseline：**9.67s**（items=0，equal=200000；含 JOIN 与 tuple 解析）
+  - 4.4M 空 baseline：仍为 **105.37s**（v2.7.17 同路径，本轮未重测 4.4M baseline）
+- 全量 `pytest` → 278 passed；强制大路径本地测试 49 例通过；ruff 通过。
+- FreeFileSync 同机基准仍未取得（安装程序需要交互/UAC）；目标未标记完成。

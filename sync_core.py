@@ -356,8 +356,18 @@ class _EqualRows(object):
             self._list = []
 
     def extend(self, rows):
-        for t in rows:
-            self.append(t)
+        rows = list(rows)
+        if not rows:
+            return
+        self._count += len(rows)
+        if self._store is not None:
+            self._store.add_many(rows)
+            return
+        self._list.extend(rows)
+        if len(self._list) >= self._threshold:
+            self._store = _EqualSQLite()
+            self._store.add_many(self._list)
+            self._list = []
 
     def __len__(self):
         return self._count
@@ -2073,13 +2083,14 @@ class SyncEngine(object):
                 raw_meta = []
                 for rel, ls, lm, lp, lf, rs, rm, rp, rf, base_row in rows:
                     raw_meta.append((rel, ls, lm, lp, lf, rs, rm, rp, rf, base_row))
-                for i, (rel, ls, lm, lp, lf, rs, rm, rp, rf, base_row) in enumerate(raw_meta):
+                for i, (rel, ls, lm, lp, lf, rs, rm, rp, rf, base_vals) in enumerate(raw_meta):
                     left_side = (ls, lm, lp) if ls is not None else None
                     right_side = (rs, rm, rp) if rs is not None else None
                     lhash = rhash = None
                     reason = ""
                     case_err = rel in case_errors
                     le = re_ = None
+                    base_row = None
                     if case_err:
                         cat, action = R.CAT_ERROR, R.ACT_SKIP
                         reason = case_errors[rel]
@@ -2104,6 +2115,8 @@ class SyncEngine(object):
                                 reason = "计算哈希失败：%s" % e
                                 lhash = rhash = None
                     else:
+                        base_row = (dict(zip(bfields, base_vals, strict=True))
+                                    if base_vals[0] is not None else None)
                         le = Entry(rel, ls, lm, lp or "s", lf) if ls is not None else None
                         re_ = Entry(rel, rs, rm, rp or "s", rf) if rs is not None else None
                         if mode == "content" and le is not None and re_ is not None:
@@ -2177,6 +2190,9 @@ class SyncEngine(object):
                             l_file_id=le.file_id if le is not None else None,
                             r_file_id=re_.file_id if re_ is not None else None,
                             l_hash=lhash, r_hash=rhash, baseline_dirty=dirty))
+                        if (base_vals[0] is not None and not case_err
+                                and base_row is None):
+                            base_row = dict(zip(bfields, base_vals, strict=True))
                         if base_row is not None and not case_err:
                             base_rows_for_item[rel] = base_row
                     n += 1
@@ -2189,18 +2205,15 @@ class SyncEngine(object):
                 rel = row[0]
                 ls, lm, lp, lf = row[1], row[2], row[3], row[4]
                 rs, rm, rp, rf = row[5], row[6], row[7], row[8]
-                base_row = None
-                if row[9] is not None:
-                    base_row = dict(zip(bfields, row[9:], strict=True))
-                    if (ls is not None and base_row.get("l_file_id")
-                            and base_row.get("l_size") == ls
-                            and base_row.get("l_mtime") == lm):
-                        lf = base_row["l_file_id"]
-                    if (rs is not None and base_row.get("r_file_id")
-                            and base_row.get("r_size") == rs
-                            and base_row.get("r_mtime") == rm):
-                        rf = base_row["r_file_id"]
-                chunk.append((rel, ls, lm, lp, lf, rs, rm, rp, rf, base_row))
+                base_vals = row[9:]
+                if base_vals[0] is not None:
+                    if (ls is not None and base_vals[4]
+                            and base_vals[1] == ls and base_vals[2] == lm):
+                        lf = base_vals[4]
+                    if (rs is not None and base_vals[8]
+                            and base_vals[5] == rs and base_vals[6] == rm):
+                        rf = base_vals[8]
+                chunk.append((rel, ls, lm, lp, lf, rs, rm, rp, rf, base_vals))
                 if len(chunk) >= 20000:
                     _flush_chunk_raw(chunk)
                     chunk = []
@@ -2492,13 +2505,14 @@ class SyncEngine(object):
             r_size.append(rs if rs is not None else ns)
             r_time.append(rm if rs is not None and rm is not None else notime)
             r_prec.append(_NATIVE_PREC.get(rp if rs is not None else None, 0))
-            b_has.append(1 if b is not None else 0)
-            b_ls.append(b.get("l_size") if b is not None and b.get("l_size") is not None else ns)
-            b_lt.append(b.get("l_mtime") if b is not None and b.get("l_mtime") is not None else notime)
-            b_lp.append(_NATIVE_PREC.get(b.get("l_precision") if b is not None else None, 0))
-            b_rs.append(b.get("r_size") if b is not None and b.get("r_size") is not None else ns)
-            b_rt.append(b.get("r_mtime") if b is not None and b.get("r_mtime") is not None else notime)
-            b_rp.append(_NATIVE_PREC.get(b.get("r_precision") if b is not None else None, 0))
+            has_b = b is not None and b[0] is not None
+            b_has.append(1 if has_b else 0)
+            b_ls.append(b[1] if has_b and b[1] is not None else ns)
+            b_lt.append(b[2] if has_b and b[2] is not None else notime)
+            b_lp.append(_NATIVE_PREC.get(b[3] if has_b else None, 0))
+            b_rs.append(b[5] if has_b and b[5] is not None else ns)
+            b_rt.append(b[6] if has_b and b[6] is not None else notime)
+            b_rp.append(_NATIVE_PREC.get(b[7] if has_b else None, 0))
         try:
             return sync_native.classify_batch(
                 l_size, l_time, l_prec, r_size, r_time, r_prec,
