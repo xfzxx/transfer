@@ -1387,3 +1387,15 @@ web_kit 替身层限制：仍用 Listbox，不引入 Treeview）：
   **这一场景（本地↔本地、无 baseline、time_size、全相同、300k）本工具已快于 FFS 约 20%～35%。**
 - 但 4.4M 级仍走 SQLite 大路径（v2.7.17 合成 105s，未在 4.4M 真实文件上对比 FFS），目标仍未完成。
 - 全量 `pytest` → 278 passed；ruff 通过；本机已装 v2.7.24。
+
+---
+
+## 40. 把无 baseline 内存 raw 路径扩到 600 万（2026-12-26，v2.7.25）
+
+- `_MEDIUM_SCAN_LIMIT` 300k→**300 万/侧**；`_MEDIUM_PLAN_FILES` 60 万→**600 万**（无 baseline 时）。
+- 有 baseline 时仍只对 ≤60 万用内存路径；超过则走 SQLite 大路径，避免把 4.4M baseline 读成 dict。
+  新增 `state_db.has_sync_state(pair_id)`（`SELECT 1 LIMIT 1`）用于快速判断。
+- 300k 实测仍为 **1.23s** 左右，FFS 同数据近期 1.5～1.86s；该场景保持快于 FFS。
+- **4.4M 无 baseline 现在会走内存 raw 路径**（如果两侧均未溢出）；但本机没有 4.4M 真实文件，
+  未做实际测速/内存峰值验证。有 baseline 的 4.4M 仍走 SQLite 大路径，仍是短板。
+- 全量 `pytest` → 278 passed；ruff 通过；本机已装 v2.7.25。

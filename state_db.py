@@ -733,6 +733,16 @@ class TransferStateDB:
                 out[d["rel_path"]] = d
         return out
 
+    def has_sync_state(self, pair_id):
+        """该目录对是否有任何 baseline 行（避免为了判断存在性读全表）。"""
+        try:
+            with self._read() as conn:
+                return conn.execute(
+                    "SELECT 1 FROM sync_state WHERE pair_id=? LIMIT 1",
+                    (str(pair_id),)).fetchone() is not None
+        except Exception:
+            return False
+
     def apply_sync_state_ops(self, pair_id, upserts=(), deletes=()):
         """在一个事务里写/删一批基线行。返回处理的条数（upsert + delete）。
 
