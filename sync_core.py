@@ -342,7 +342,7 @@ class _EqualSQLite(object):
 class _EqualRows(object):
     """list 兼容的 equal 行容器：超过 threshold 后把已有行溢到 SQLite，后续直接落盘。"""
 
-    def __init__(self, threshold=200000):
+    def __init__(self, threshold=2500000):
         self._threshold = max(1, int(threshold))
         self._list = []
         self._store = None
@@ -2407,8 +2407,6 @@ class SyncEngine(object):
                              "s" if r else None, None, None))
             nat = self._native_classify_raw(job, rows, has_base=False)
             for i, (rel, l, r) in enumerate(cdata):  # noqa: E741
-                left_side = (l[0], l[1], "s") if l else None
-                right_side = (r[0], r[1], "s") if r else None
                 lhash = rhash = None
                 reason = ""
                 lhash_edge = False
@@ -2434,6 +2432,8 @@ class SyncEngine(object):
                             reason = "计算哈希失败：%s" % e
                             lhash = rhash = None
                 else:
+                    left_side = (l[0], l[1], "s") if l else None
+                    right_side = (r[0], r[1], "s") if r else None
                     le = Entry(rel, l[0], l[1], "s") if l else None
                     re_ = Entry(rel, r[0], r[1], "s") if r else None
                     content_equal = None

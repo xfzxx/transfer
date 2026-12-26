@@ -1399,3 +1399,18 @@ web_kit 替身层限制：仍用 Listbox，不引入 Treeview）：
 - **4.4M 无 baseline 现在会走内存 raw 路径**（如果两侧均未溢出）；但本机没有 4.4M 真实文件，
   未做实际测速/内存峰值验证。有 baseline 的 4.4M 仍走 SQLite 大路径，仍是短板。
 - 全量 `pytest` → 278 passed；ruff 通过；本机已装 v2.7.25。
+
+---
+
+## 41. 4.4M raw 分类：equal 行内存阈值 + 减少逐行对象（2026-12-26，v2.7.26）
+
+- `_EqualRows` 默认溢盘阈值 20 万→**250 万**：4.4M（两侧各 220 万）无 baseline 的 equal 行
+  留在内存，不再为 220 万行反复 SQLite insert/commit。
+- `_build_pair_items_mem` 不再为每行先建 `left_side/right_side` 元组；只有 Python 回退分支需要时才建。
+- 合成元数据（两侧各一半，无 baseline，time_size，全 equal；**不含真实扫描**）：
+  - 100 万：8.20s → **3.01s**
+  - 440 万：42.31s → **14.69s**（equal=2,200,000，`store=False`）
+- 300k 真实文件实测仍约 1.2s，FFS 同数据 1.5～1.86s。
+- 注意：4.4M 是合成元数据，不含真实扫描/IO；FFS 4.4M 真实文件也未测（只测了 300k）。
+  4.4M 有 baseline 仍走 SQLite 大路径；目标仍未完成。
+- 全量 `pytest` → 278 passed；ruff 通过；本机已装 v2.7.26。
