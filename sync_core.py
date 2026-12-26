@@ -60,6 +60,7 @@ _MAX_HASH_READ = 1024 * 1024
 _SCAN_PROGRESS_EVERY = 200
 _LARGE_PLAN_FILES = 200000
 _EQUAL_BASELINE_BULK = 100000
+_LARGE_SQLITE_MEMORY = 500000   # 300k～50 万左右用内存 SQLite，省磁盘临时库
 
 
 class SyncError(Exception):
@@ -1854,10 +1855,14 @@ class SyncEngine(object):
         variant = job["variant"]
         allow_delete = job["allow_delete"]
         equal_rows = [] if equal_rows is None else equal_rows
-        fd, work_path = tempfile.mkstemp(prefix=".sync_large_", suffix=".sqlite",
-                                         dir=config.DATA_DIR)
-        os.close(fd)
-        conn = sqlite3.connect(work_path)
+        if int(lscan.get("count") or 0) + int(rscan.get("count") or 0) <= _LARGE_SQLITE_MEMORY:
+            work_path = None
+            conn = sqlite3.connect(":memory:")
+        else:
+            fd, work_path = tempfile.mkstemp(prefix=".sync_large_", suffix=".sqlite",
+                                             dir=config.DATA_DIR)
+            os.close(fd)
+            conn = sqlite3.connect(work_path)
         conn.execute("PRAGMA journal_mode=OFF")
         conn.execute("PRAGMA synchronous=OFF")
         conn.execute("PRAGMA temp_store=FILE")
@@ -2277,10 +2282,11 @@ class SyncEngine(object):
                 conn.close()
             except Exception:
                 pass
-            try:
-                os.remove(work_path)
-            except OSError:
-                pass
+            if work_path:
+                try:
+                    os.remove(work_path)
+                except OSError:
+                    pass
 
     def _check_variant(self, job):
         variant = job.get("variant")

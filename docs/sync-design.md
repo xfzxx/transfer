@@ -1337,3 +1337,14 @@ web_kit 替身层限制：仍用 Listbox，不引入 Treeview）：
   C++ `classify_batch` 支持 `base_has` 为空（全按无 baseline 处理）。
 - 这是为缩小差距做的局部优化；基准波动大，尚未证明它单独能改变上述结论。
 - 全量 `pytest` → 278 passed；ruff 通过。
+
+---
+
+## 36. 50 万以内大路径改用内存 SQLite（2026-12-26，v2.7.21）
+
+- `_build_pair_items_large` 在总文件数 ≤ 50 万时用 `sqlite3.connect(":memory:")` 做 l/r 表与 JOIN，
+  不再落磁盘临时库；>50 万仍用临时 SQLite 文件（保证 4.4M 级内存可控）。
+- 300k 文件（150k 两侧）实测本工具 build_plan：**2.75～2.89s**；FFS 14.14 同数据 **1.52～1.65s**。
+  仍比 FFS 慢约 1.7～1.9x，目标未达成。
+- 无 baseline 时 C++ `classify_batch` 接受空 `base_has` 向量，Python 不再构造 7 个空基线数组。
+- 全量 `pytest` → 278 passed；ruff 通过；本机已装 v2.7.21。
