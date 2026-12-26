@@ -1843,9 +1843,7 @@ class SyncEngine(object):
         scan_workers = max(1, min(int(job.get("threads") or 1) * 2, 8))
         has_base = bool(self._db is not None
                         and self._db.has_sync_state(pair["id"]))
-        raw_ok = (job.get("compare") in ("time_size", "size")
-                  and job.get("variant") in ("backup", "mirror", "update", "two-way")
-                  and sync_native is not None)
+        raw_ok = True   # 所有模式共用；content/custom 在 _build_pair_items_mem 走 Python 分支
         scan_limit = (_MEDIUM_SCAN_LIMIT if raw_ok
                       else _MEDIUM_BASELINE_PLAN_FILES // 2)
         lscan = left.scan_stream_file(scan_workers, scan_limit, progress=_lprog)
@@ -1876,12 +1874,7 @@ class SyncEngine(object):
                     baseline = self._db.load_sync_state(pair["id"]) if self._db else {}
                 except Exception as e:
                     raise SyncError("读取同步基线失败：%s" % e) from e
-                if (nleft + nright > _LARGE_PLAN_FILES
-                        and raw_ok
-                        and job.get("compare") in ("time_size", "size")
-                        and job.get("variant") in ("backup", "mirror",
-                                                   "update", "two-way")
-                        and sync_native is not None):
+                if nleft + nright > _LARGE_PLAN_FILES and raw_ok:
                     (pair_items, pair_dirs, gone, pair_dirs_del,
                      pair_equal) = self._build_pair_items_mem(
                         job, pair, left, right, lscan, rscan, flt, stop_event,
@@ -2519,8 +2512,7 @@ class SyncEngine(object):
                         action = R.action_for(variant, cat, allow_delete=allow_delete,
                                               custom_rules=job.get("custom_rules"))
                     dirty = _baseline_dirty(b, left_side, right_side, tol)
-                if (nat is not None and cat == R.CAT_EQUAL
-                        and lhash is None and rhash is None and not reason):
+                if cat == R.CAT_EQUAL and not reason:
                     equal_rows.append((
                         pair["id"], rel,
                         l[0] if l else None, l[1] if l else None,

@@ -1531,3 +1531,14 @@ web_kit 替身层限制：仍用 Listbox，不引入 Treeview）：
   “扫描中：左/右端已发现 N 个文件（M MB）”，不再固定 0 文件。
 - 扫描 worker：默认 `threads*2`、上限 8（原为 threads、上限 4）；复制 worker 仍按 threads。
 - 验证：2.2M 文件 UNC 扫描 1.20s，收到 5 次进度事件；全量测试 278 passed。
+
+---
+
+## 49. 所有模式共享 raw 内存路径（2026-12-26，v2.7.34）
+
+- `raw_ok` 不再限制 compare/variant：备份、镜像、更新、双向、自定义以及 content/time_size/size 都进入
+  `_build_pair_items_mem`（本地↔本地、两侧未溢出、≤1200 万总文件）。
+- `_build_pair_items_mem` 的 Python 分支支持 content 哈希、custom 动作和 baseline；
+  equal 行条件改为 `cat == CAT_EQUAL`，content equal 的哈希结果不再把 equal 行误转成 PlanItem。
+- 仍未解决：>1200 万回退 SQLite；content/custom 会逐文件在 Python 分支（不做 C++ 分类）；
+  同步执行没有批处理加速。全量 `pytest` 278 passed；ruff 通过；目标未完成。

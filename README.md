@@ -76,6 +76,7 @@
   2.7.31 900 万级测试构建：raw 阈值扩到 1200 万、equal 内存阈值 500 万；8.8M 合成分类 28.87s。
   2.7.32 有 baseline 的 time_size/size raw 内存路径；4.4M UNC baseline 88.56s。
   2.7.33 原生扫描实时进度（scan_status）+ 扫描线程翻倍；修复“扫描中”一分钟不动。
+  2.7.34 所有模式共享 raw 内存路径（content/custom 走 Python 分支）；仍 ≤1200 万。
 
 ## 直接使用（exe）
 
