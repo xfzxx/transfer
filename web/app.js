@@ -3090,7 +3090,7 @@ function bindSync() {
       });
     });
   });
-  $("#sf-close").addEventListener("click", () => { $("#sync-filter-form").hidden = true; });
+  $("#sf-sync-close").addEventListener("click", () => { $("#sync-filter-form").hidden = true; });
   $("#sf-ok").addEventListener("click", () => { $("#sync-filter-form").hidden = true; });
 
   /* 过滤 / 搜索 / 排序 / 折叠 */

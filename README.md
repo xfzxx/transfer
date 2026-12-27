@@ -32,6 +32,21 @@
 
 ![设置页](docs/screenshots/02-settings.png)
 
+定时任务页（写入 Windows 计划任务、无头运行、日期分层增量）：
+
+![定时任务页](docs/screenshots/03-schedule.png)
+
+同步页（FreeFileSync 式：目录对卡片、对比后的差异计划表、行级状态，支持右键排除/外部程序）：
+
+![同步页](docs/screenshots/05-sync-compare.png)
+
+同步设置（同步 / 过滤 / 高级 三个页签，含版本保留、校验、VSS、ACL、长路径等选项）：
+
+![同步设置](docs/screenshots/11-sync-settings-basic.png)
+
+> 更多界面截图见 [`docs/screenshots/`](docs/screenshots/)（共 19 张）：任务管理、新建/编辑目录对、
+> 自定义规则、清理备份独有、FTP 配置、定时任务新建、失败清单、传输完成日志等。
+
 ## 能力
 
 - 多源传输：一次加好几个源，点一下「开始传输」按顺序一个接一个传
