@@ -101,14 +101,16 @@ def run_sync_job(job_name, job_override=None, record_schedule=True):
     t0 = time.time()
     sync_core.prune_sync_logs()
     if not job_name:
-        sys.stderr.write("[无头] --run-sync 没有给出同步任务名\n")
+        if sys.stderr:
+            sys.stderr.write("[无头] --run-sync 没有给出同步任务名\n")
         _emit_json({"ok": False, "status": "cannot_start", "job": "",
                     "exit_code": config.SCHEDULE_EXIT_CANNOT_START,
                     "error": "没有给出同步任务名"})
         return config.SCHEDULE_EXIT_CANNOT_START
     job = job_override if job_override is not None else _find_job(job_name)
     if job is None:
-        sys.stderr.write("[无头] 配置里没有名为 %r 的同步任务\n" % job_name)
+        if sys.stderr:
+            sys.stderr.write("[无头] 配置里没有名为 %r 的同步任务\n" % job_name)
         _log(job_name, "起不来：配置里没有这个同步任务")
         _emit_json({"ok": False, "status": "cannot_start", "job": job_name,
                     "exit_code": config.SCHEDULE_EXIT_CANNOT_START,
@@ -119,7 +121,8 @@ def run_sync_job(job_name, job_override=None, record_schedule=True):
     try:
         db.ensure_schema()
     except Exception as e:                  # noqa: BLE001
-        sys.stderr.write("[无头] 状态库不可用：%s\n" % e)
+        if sys.stderr:
+            sys.stderr.write("[无头] 状态库不可用：%s\n" % e)
         _log(job_name, "起不来：状态库不可用：%s" % e)
         _emit_json({"ok": False, "status": "cannot_start", "job": job_name,
                     "exit_code": config.SCHEDULE_EXIT_CANNOT_START,
@@ -218,7 +221,8 @@ def run_sync_file(path):
             from sync_ffs import import_ffs_batch
             job = import_ffs_batch(path)
         except Exception as e:              # noqa: BLE001
-            sys.stderr.write("[无头] 读不了 FFS 配置 %r：%s\n" % (path, e))
+            if sys.stderr:
+                sys.stderr.write("[无头] 读不了 FFS 配置 %r：%s\n" % (path, e))
             _emit_json({"ok": False, "status": "cannot_start", "job": "",
                         "exit_code": config.SCHEDULE_EXIT_CANNOT_START,
                         "error": "读不了 FFS 配置：%s" % e})
@@ -234,7 +238,8 @@ def run_sync_file(path):
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
     except Exception as e:                  # noqa: BLE001
-        sys.stderr.write("[无头] 读不了同步任务文件 %r：%s\n" % (path, e))
+        if sys.stderr:
+            sys.stderr.write("[无头] 读不了同步任务文件 %r：%s\n" % (path, e))
         _emit_json({"ok": False, "status": "cannot_start", "job": "",
                     "exit_code": config.SCHEDULE_EXIT_CANNOT_START,
                     "error": "读不了同步任务文件：%s" % e})
@@ -249,7 +254,8 @@ def run_sync_file(path):
             raw_job = jobs[0]
     job = config._clean_sync_job(raw_job)
     if job is None or not job.get("pairs"):
-        sys.stderr.write("[无头] 同步任务文件里没有有效任务/目录对：%r\n" % path)
+        if sys.stderr:
+            sys.stderr.write("[无头] 同步任务文件里没有有效任务/目录对：%r\n" % path)
         _emit_json({"ok": False, "status": "cannot_start", "job": "",
                     "exit_code": config.SCHEDULE_EXIT_CANNOT_START,
                     "error": "同步任务文件里没有有效任务/目录对"})

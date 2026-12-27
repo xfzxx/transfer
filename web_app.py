@@ -1854,7 +1854,8 @@ def run_tk():
                "该组合会导致：状态库记录文件已完成，但磁盘上可能是写入中断的半截文件，\n"
                "续传时会静默跳过这些损坏文件。\n\n"
                "请把 _ATOMIC_WRITE_ENABLED 改回 True 后重启。")
-        sys.stderr.write("[tk] 配置错误：%s\n" % msg)
+        if sys.stderr:
+            sys.stderr.write("[tk] 配置错误：%s\n" % msg)
         from tkinter import messagebox
         root = tk.Tk()
         root.withdraw()

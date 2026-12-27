@@ -1613,7 +1613,8 @@ def _run_headless(task_name, host_ns):
     "**复用**那一整套既有实现"，这个函数里多写一行都可能变成"第二套逻辑"。
     """
     if not task_name:
-        sys.stderr.write("[无头] --run-task 没有给出任务名\n")
+        if sys.stderr:
+            sys.stderr.write("[无头] --run-task 没有给出任务名\n")
         return config.SCHEDULE_EXIT_CANNOT_START
     tasks = config.load_schedules()
     task = None
@@ -1625,7 +1626,8 @@ def _run_headless(task_name, host_ns):
         # 配置里没有这条任务。**不改任何东西、不猜**：最可能的情况是用户刚把这条
         # 任务删了而系统里的计划任务还没删掉（删除顺序是先系统后配置，
         # 但失败时会留下孤儿任务 —— 见 `delete_schedule` 的注释）。
-        sys.stderr.write("[无头] 配置里没有名为 %r 的定时任务\n" % task_name)
+        if sys.stderr:
+            sys.stderr.write("[无头] 配置里没有名为 %r 的定时任务\n" % task_name)
         return config.SCHEDULE_EXIT_CANNOT_START
     if not task.get("enabled", True):
         # 停用的任务照跑会**很难解释**：用户在界面上明明关了它。

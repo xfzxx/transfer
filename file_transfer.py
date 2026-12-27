@@ -1257,7 +1257,8 @@ def run_headless(task_name):
     """
     msg = _coupling_error_text()
     if msg:
-        sys.stderr.write("[无头] 配置错误：%s\n" % msg)
+        if sys.stderr:
+            sys.stderr.write("[无头] 配置错误：%s\n" % msg)
         try:
             os.makedirs(config.SCHEDULE_LOG_DIR, exist_ok=True)
             with open(config.schedule_log_path(task_name or "unknown"),
