@@ -1,0 +1,275 @@
+import React from "react";
+import {
+  FolderOpen, FolderInput, Plus, Trash2, ArrowUp, ArrowDown, ListX, ClipboardCheck,
+  Play, Square, Pause, RotateCcw, Download, Eraser, Settings2, HardDrive,
+  ChevronDown, ChevronRight, FileWarning, Gauge, Clock, Activity,
+} from "lucide-react";
+import { Button, Check, Badge, ProgressBar, Switch } from "../ui";
+import { useApp, runSemantic, runInvoke, setVar, selectList, clickBtn, sameValue } from "../store";
+import { SEMANTIC } from "../api";
+import { wtext, selIndices, profileSelection, openActiveProfileForm, openPicker, browseSource, openFailedDrawer, exportTransferLog, addSourcePath } from "../overlays";
+import { LOG_ERR_RE } from "../utils";
+
+function useSnap() {
+  const snap = useApp((s) => s.snapshot);
+  const vars = snap?.vars || {};
+  const widgets = snap?.widgets || {};
+  return { snap, vars, widgets };
+}
+const wmodel = (widgets: any, name: string) => widgets?.[name];
+const wdis = (widgets: any, name: string) => String(wmodel(widgets, name)?.state || "").includes("disabled");
+const wtextIn = (widgets: any, name: string) => String(wmodel(widgets, name)?.text || "");
+
+/** 右键最近路径菜单（源列表 / 目标输入框共用） */
+function RecentMenu({ kind, x, y, onClose }: { kind: "source" | "dest"; x: number; y: number; onClose: () => void }) {
+  const rp = useApp((s) => s.snapshot?.recent_paths) || {};
+  const items = (rp as any)[kind] || [];
+  React.useEffect(() => {
+    const h = () => onClose();
+    setTimeout(() => document.addEventListener("click", h, { once: true }), 0);
+    return () => document.removeEventListener("click", h);
+  }, [onClose]);
+  if (!items.length) return null;
+  return (
+    <div className="menu" style={{ left: Math.min(x, window.innerWidth - 320), top: Math.min(y, window.innerHeight - 260) }}>
+      <div className="lbl" style={{ padding: "3px 9px" }}>最近用过的{kind === "source" ? "源" : "目标"}路径</div>
+      {items.map((p: string) => (
+        <button key={p} className="menu-item" title={p} onClick={async () => {
+          onClose();
+          await runInvoke({ action: "set_var", name: kind === "source" ? "source_path" : "dest_path", value: p });
+        }}><span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{p}</span></button>
+      ))}
+    </div>
+  );
+}
+
+export default function TransferPage() {
+  const { vars, widgets } = useSnap();
+  const [srcMenu, setSrcMenu] = React.useState<{ x: number; y: number } | null>(null);
+  const [dstMenu, setDstMenu] = React.useState<{ x: number; y: number } | null>(null);
+  const [logOpen, setLogOpen] = React.useState(true);
+  const [logFilter, setLogFilter] = React.useState("");
+  const [logErrOnly, setLogErrOnly] = React.useState(false);
+  const [dragOver, setDragOver] = React.useState(false);
+  const logRef = React.useRef<HTMLPreElement>(null);
+  const autoScroll = React.useRef(true);
+
+  const srcBox = wmodel(widgets, "source_listbox");
+  const items: string[] = (srcBox && srcBox.items) || useApp.getState().snapshot?.source_list || [];
+  const sel = new Set(selIndices(srcBox));
+
+  const onSourceClick = async (ev: React.MouseEvent, i: number) => {
+    const cur = selIndices(srcBox);
+    let next: number[];
+    if (ev.shiftKey && cur.length) {
+      const lo = Math.min(Math.min(...cur), i);
+      const hi = Math.max(Math.max(...cur), i);
+      next = []; for (let k = lo; k <= hi; k += 1) next.push(k);
+    } else if (ev.ctrlKey || ev.metaKey) {
+      next = cur.includes(i) ? cur.filter((k) => k !== i) : cur.concat([i]).sort((a, b) => a - b);
+    } else next = [i];
+    await runInvoke({ action: "select_list", target: "source_listbox", indices: next });
+  };
+
+  const onDropPaths = async (ev: React.DragEvent) => {
+    ev.preventDefault(); setDragOver(false);
+    const { dropPathsFromEvent } = await import("../utils");
+    const paths = dropPathsFromEvent(ev);
+    if (!paths.length) { useApp.getState().toast("浏览器拿不到文件夹完整路径；请拖路径文本，或用「浏览…」选择文件夹"); return; }
+    for (const p of paths) {
+      const res = await runSemantic(SEMANTIC.addSourceText, { path: p }, true);
+      if (!res || res.ok !== true) useApp.getState().toast((res && res.error) || "添加来源失败", "err");
+    }
+  };
+
+  const prog = wmodel(widgets, "progress") || {};
+  const po = prog.opts || {};
+  const value = Number(po.value || 0);
+  const maximum = Number(po.maximum || 0);
+  const indet = po.mode === "indeterminate";
+  const pct = indet ? 0 : (maximum ? Math.max(0, Math.min(100, (value / maximum) * 100)) : 0);
+
+  // 日志：logClearedTo 增量渲染（hooks 在 P1 已实现）
+  const fullLog = wtextIn(widgets, "log_text");
+  const clearedTo = useApp((s) => s.logClearedTo);
+  const resetLogView = useApp((s) => s.resetLogView);
+  React.useEffect(() => { if (fullLog.length < clearedTo) resetLogView(); }, [fullLog.length, clearedTo, resetLogView]);
+  let body = fullLog.slice(Math.min(clearedTo, fullLog.length));
+  if (logFilter.trim() || logErrOnly) {
+    const ql = logFilter.trim().toLowerCase();
+    body = body.split("\n")
+      .filter((line) => !ql || line.toLowerCase().includes(ql))
+      .filter((line) => !logErrOnly || LOG_ERR_RE.test(line)).join("\n");
+  }
+  React.useEffect(() => {
+    const el = logRef.current;
+    if (el && autoScroll.current) el.scrollTop = el.scrollHeight;
+  }, [body]);
+
+  const pauseLabel = wtextIn(widgets, "pause_btn") || "暂停";
+  const syncText = wtextIn(widgets, "sync_label");
+  const speedText = wtextIn(widgets, "speed_label");
+  const modeCopy = String(vars.transfer_mode || "copy") === "copy";
+
+  return (
+    <div className="page transfer-grid">
+      {/* 左列 */}
+      <div className="transfer-main">
+        <section className="card">
+          <div className="card-head">
+            <span className="card-title"><FolderOpen size={14} className="ico" />源文件 / 文件夹（可多个）</span>
+            <div className="head-actions">
+              <select className="select" style={{ width: 82, height: 28, fontSize: 12 }} value={String(vars.source_type || "local")}
+                onChange={(e) => setVar("source_type", e.target.value)}>
+                <option value="local">本地</option><option value="ftp">FTP</option><option value="share">共享</option>
+              </select>
+              <Button size="sm" onClick={browseSource}>浏览…</Button>
+              <Button size="sm" onClick={() => runSemantic(SEMANTIC.removeSource)} title="移除选中源"><Trash2 size={12} />移除</Button>
+              <Button size="sm" onClick={() => runSemantic(SEMANTIC.sourceMoveUp)} title="上移"><ArrowUp size={12} /></Button>
+              <Button size="sm" onClick={() => runSemantic(SEMANTIC.sourceMoveDown)} title="下移"><ArrowDown size={12} /></Button>
+              <Button size="sm" onClick={() => runSemantic(SEMANTIC.sourceDedupe)} title="去掉重复项"><ListX size={12} />去重</Button>
+              <Button size="sm" onClick={openFailedDrawer}><FileWarning size={12} />失败清单</Button>
+              <button className="icon-btn" title="FTP 设置（当前激活配置）" onClick={openActiveProfileForm}><Settings2 size={15} /></button>
+            </div>
+          </div>
+          <ul
+            className="inset-list scroll"
+            style={{ maxHeight: 190, outline: dragOver ? "2px dashed var(--blue)" : "none", outlineOffset: 2 }}
+            onClick={() => setSrcMenu(null)}
+            onContextMenu={(e) => { e.preventDefault(); setSrcMenu({ x: e.clientX, y: e.clientY }); }}
+            onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
+            onDragLeave={() => setDragOver(false)}
+            onDrop={onDropPaths}
+          >
+            {items.length === 0 && <li className="empty-row">还没有源：点「浏览…」添加文件或文件夹，或把路径拖到这里</li>}
+            {items.map((it, i) => (
+              <li key={i + it} className={sel.has(i) ? "is-sel" : ""} title={it} onClick={(e) => onSourceClick(e, i)}>
+                <FolderOpen size={14} color={it.startsWith("ftp://") ? "#5856d6" : it.startsWith("\\\\") ? "#FF9500" : "#007AFF"} />
+                <span className="it-text">{it}</span>
+                {sel.has(i) && <Badge color="blue">已选</Badge>}
+              </li>
+            ))}
+          </ul>
+          <p className="hint">单击选中；Ctrl 点加/减；Shift 点选一片（多源按列表顺序串行执行）。支持把路径文本拖入列表。</p>
+        </section>
+
+        <section className="card">
+          <div className="card-head"><span className="card-title"><FolderInput size={14} className="ico" />目标文件夹</span></div>
+          <div className="row">
+            <input className="input grow" list="recent-dest" value={String(vars.dest_path ?? "")}
+              onChange={(e) => setVar("dest_path", e.target.value)} onContextMenu={(e) => { e.preventDefault(); setDstMenu({ x: e.clientX, y: e.clientY }); }} />
+            <datalist id="recent-dest">{(useApp.getState().snapshot?.recent_paths?.dest || []).map((p) => <option key={p} value={p} />)}</datalist>
+            <select className="select" style={{ width: 84 }} value={String(vars.dest_type || "local")} onChange={(e) => setVar("dest_type", e.target.value)}>
+              <option value="local">本地</option><option value="ftp">FTP</option>
+            </select>
+            <Button onClick={() => { const t = String(vars.dest_type || "local"); if (t === "ftp") { import("../overlays").then((m) => m.openOverlay("ftpPicker", { mode: "dest" })); } else openPicker("dest"); }}>浏览…</Button>
+            <button className="icon-btn" title="FTP 设置" onClick={openActiveProfileForm}><Settings2 size={15} /></button>
+          </div>
+          <div className="row" style={{ marginTop: 10 }}>
+            <Switch checked={!!vars.multi_dest} onChange={(v) => setVar("multi_dest", v)} label="同时复制到第二个目标" />
+            <input className="input grow" placeholder="第二个目标文件夹（仅本地，且仅「复制」模式）" value={String(vars.dest_path2 ?? "")}
+              onChange={(e) => setVar("dest_path2", e.target.value)} />
+            <Button onClick={() => openPicker("dest2")}>浏览…</Button>
+          </div>
+        </section>
+
+        <section className="card">
+          <div className="card-head">
+            <span className="card-title"><Gauge size={14} className="ico" />进度</span>
+            <span className="muted" style={{ fontSize: 12 }}>{syncText}</span>
+          </div>
+          <div className="row">
+            <div className="grow"><ProgressBar pct={pct} indet={indet} ok={pct >= 100} /></div>
+            <span className="mono" style={{ fontSize: 12, color: "var(--text-2)", minWidth: 96, textAlign: "right" }}>
+              {indet ? "扫描中…" : `${value} / ${maximum || 0}`}
+            </span>
+          </div>
+          <div className="row between" style={{ marginTop: 4 }}>
+            <span className="muted" style={{ fontSize: 11.5 }}>{speedText || "—"}</span>
+            <span className="muted" style={{ fontSize: 11.5 }}>{pct >= 100 ? "100%" : pct.toFixed(pct > 0 ? 1 : 0) + "%"}</span>
+          </div>
+          <div className="row wrap" style={{ marginTop: 10 }}>
+            <Button variant="primary" disabled={wdis(widgets, "start_btn")} onClick={() => clickBtn("start_btn")}
+              title={wdis(widgets, "start_btn") ? "任务进行中：要恢复请点「继续」，开始只用于新任务" : undefined}>
+              <Play size={13} />{wtextIn(widgets, "start_btn") || "开始传输"}</Button>
+            <Button disabled={wdis(widgets, "pause_btn")} onClick={() => clickBtn("pause_btn")}><Pause size={13} />{pauseLabel}</Button>
+            <Button disabled={wdis(widgets, "stop_btn")} onClick={() => clickBtn("stop_btn")}><Square size={12} />{wtextIn(widgets, "stop_btn") || "停止"}</Button>
+            <Button disabled={wdis(widgets, "retry_btn")} onClick={() => clickBtn("retry_btn")}><RotateCcw size={13} />{wtextIn(widgets, "retry_btn") || "重传失败"}</Button>
+            <Button onClick={() => runSemantic(SEMANTIC.resetSyncpoint)} title="清空本源的断点/已传记录"><RotateCcw size={13} />重置同步点</Button>
+          </div>
+        </section>
+
+        <section className="card">
+          <div className="card-head">
+            <button className="card-title" style={{ border: 0, background: "transparent", padding: 0 }} onClick={() => setLogOpen(!logOpen)}>
+              {logOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}日志
+            </button>
+            <div className="log-tools">
+              <input className="input input-sm" style={{ width: 150, height: 26 }} placeholder="筛选关键字" value={logFilter} onChange={(e) => setLogFilter(e.target.value)} />
+              <Check checked={logErrOnly} onChange={setLogErrOnly} label="只看错误" className="small" />
+              <Button size="sm" disabled={wdis(widgets, "export_log_btn")} onClick={exportTransferLog}><Download size={12} />导出日志</Button>
+              <Button size="sm" onClick={async () => { await runSemantic(SEMANTIC.clearLog); resetLogView(); }}><Eraser size={12} />清屏</Button>
+            </div>
+          </div>
+          {logOpen && (
+            <>
+              <pre ref={logRef} className="log-console drag" onScroll={(e) => {
+                const el = e.currentTarget;
+                autoScroll.current = el.scrollTop + el.clientHeight >= el.scrollHeight - 24;
+              }}>{body || "（暂无日志）"}</pre>
+              <p className="hint">可拖右下角调整高度；筛选只影响显示，导出仍是完整日志。清屏会清空后端日志区。</p>
+            </>
+          )}
+        </section>
+      </div>
+
+      {/* 右列 */}
+      <div className="transfer-side">
+        <section className="card">
+          <div className="card-head"><span className="card-title"><Activity size={14} className="ico" />本次任务概览</span>
+            <Badge color={indet ? "purple" : wdis(widgets, "start_btn") ? "blue" : ""} dot>{indet ? "扫描中" : wdis(widgets, "start_btn") ? "进行中" : "就绪"}</Badge>
+          </div>
+          <div className="kpi-grid">
+            <div className="kpi"><div className="k">总文件数</div><div className="v blue">{maximum || "—"}</div></div>
+            <div className="kpi"><div className="k">已完成</div><div className="v green">{value}</div></div>
+            <div className="kpi"><div className="k">进度</div><div className="v">{indet ? "…" : pct.toFixed(pct >= 100 || pct === 0 ? 0 : 1) + "%"}</div></div>
+            <div className="kpi"><div className="k">速度</div><div className="v" style={{ fontSize: 12.5 }}>{speedText || "—"}</div></div>
+            <div className="kpi"><div className="k">并发线程</div><div className="v">{String(vars.thread_count ?? "—")}</div></div>
+            <div className="kpi"><div className="k">模式</div><div className="v" style={{ fontSize: 12.5 }}>{modeCopy ? "复制" : "移动"}</div></div>
+          </div>
+          <p className="hint">总大小 / 失败数 / 剩余时间以传输引擎实际上报为准；当前快照未提供对应字段时显示「—」，不做估算。</p>
+        </section>
+
+        <section className="card">
+          <div className="card-head"><span className="card-title"><Clock size={14} className="ico" />传输选项</span></div>
+          <div className="row wrap">
+            <span className="lbl">传输模式</span>
+            <Check radio checked={modeCopy} onChange={() => setVar("transfer_mode", "copy")} label="复制" />
+            <Check radio checked={!modeCopy} onChange={() => setVar("transfer_mode", "move")} label="移动" />
+            <span className="lbl" style={{ marginLeft: 8 }}>并发线程数</span>
+            <input className="input input-num" type="number" min={1} max={16} value={Number(vars.thread_count ?? 1)}
+              onChange={(e) => setVar("thread_count", e.target.value)} />
+          </div>
+          <div className="row">
+            <span className="lbl">文件类型过滤</span>
+            <input className="input grow" placeholder="如 .txt,.jpg" value={String(vars.file_filter ?? "")} onChange={(e) => setVar("file_filter", e.target.value)} />
+          </div>
+          <div className="row wrap">
+            <Check checked={!!vars.flatten} onChange={(v) => setVar("flatten", v)} label="扁平化传输（不保留目录结构）" />
+          </div>
+          <p className="hint">移动盘 / 机械盘建议 1 线程；多线程仅本地传输有效。第二目标只支持本地目录且仅「复制」模式。</p>
+        </section>
+
+        <section className="card">
+          <div className="card-head"><span className="card-title"><Plus size={14} className="ico" />第二目标与提示</span></div>
+          <div className="row"><Badge color={vars.multi_dest ? "green" : ""} dot>{vars.multi_dest ? "第二目标：开启" : "第二目标：关闭"}</Badge>
+            <span className="muted" style={{ fontSize: 11.5, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{String(vars.dest_path2 || "未填写第二目标路径")}</span></div>
+          <p className="hint">源类型：本地 / FTP / 共享（UNC）。共享口令由 Windows 管理，本工具不代填、不代存。所有路径记忆与右侧路径输入均支持右键选择最近路径。</p>
+        </section>
+      </div>
+
+      {srcMenu && <RecentMenu kind="source" x={srcMenu.x} y={srcMenu.y} onClose={() => setSrcMenu(null)} />}
+      {dstMenu && <RecentMenu kind="dest" x={dstMenu.x} y={dstMenu.y} onClose={() => setDstMenu(null)} />}
+    </div>
+  );
+}

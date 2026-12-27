@@ -45,10 +45,23 @@ import web_kit
 # 【打包用的一手】：单文件 exe 下 `.spec` 把 `web\` 作为 datas 打进来，运行时被
 #   bootloader 解包到 `sys._MEIPASS\web\`。所以冻结态必须从 `_MEIPASS` 起算，
 #   否则会去找 exe 旁边的 `web\`（那里什么都没有）⇒ 白屏。
+# 前端静态目录选择（仅静态文件落点，不涉及任何 API/业务逻辑）：
+#   1. 环境变量 TRANSFER_WEB_DIR 指定目录（调试/灰度）；
+#   2. TRANSFER_WEB_FRONTEND=legacy → 旧 web/ 原样回滚（一键回滚，见 docs/rollback.md）；
+#   3. 默认：若 web/dist/index.html 存在（新 React 前端构建产物）用 web/dist，否则退回旧 web/。
+#   冻结态同样适用：spec 把整个 web/（含 dist/）打进 _MEIPASS/web。
 if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
-    WEB_DIR = os.path.join(sys._MEIPASS, "web")
+    _WEB_BASE = os.path.join(sys._MEIPASS, "web")
 else:
-    WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
+    _WEB_BASE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
+_WEB_DIST = os.path.join(_WEB_BASE, "dist")
+if os.environ.get("TRANSFER_WEB_DIR") and os.path.isdir(os.environ["TRANSFER_WEB_DIR"]):
+    WEB_DIR = os.environ["TRANSFER_WEB_DIR"]
+elif (os.environ.get("TRANSFER_WEB_FRONTEND", "").strip().lower() == "legacy"
+      or not os.path.isfile(os.path.join(_WEB_DIST, "index.html"))):
+    WEB_DIR = _WEB_BASE
+else:
+    WEB_DIR = _WEB_DIST
 
 # 默认端口：`host_probe` 自检通过后由 C4 使用。**只听 127.0.0.1**（钉死的纪律）。
 DEFAULT_PORT = 8765

@@ -156,6 +156,26 @@ python web_app.py --port 8123 --no-browser   # 指定端口 / 不起浏览器
 > **Tk 界面已于 2026-12-27 封存**：最后一代含 Tk 的完整代码在分支 `legacy/tk-v2.8.0`（标签 `v2.8.0`），
 > 更早的纯 Tk 老代码在 `tk-only`（标签 `v0.9-tk`），两者**只作存档、不再维护**。
 
+### 前端（`web-next/`，React 19 + TypeScript + Vite + Tailwind + Radix + zustand + lucide）
+
+- **运行时不需要 Node/npm**：构建产物 `web-next/dist` 与复制到 `web/dist` 的产物都已入库，
+  PyInstaller/安装包直接打包 `web/`；`clone` 后无需联网即可打包。
+- **只有改前端源码才需要**（一次性联网装依赖）：
+  ```bash
+  cd web-next
+  npm install          # 或 npm ci；registry 用官方源或 npmmirror 均可
+  npm run build        # 输出 web-next/dist
+  # 把 web-next/dist 同步到 web/dist（或开发期设 TRANSFER_WEB_DIR=.../web-next/dist 直接指向）
+  ```
+- **静态目录选择**（`web_app.py`，不涉及 API/业务逻辑）：
+  1. 环境变量 `TRANSFER_WEB_DIR=<目录>` 优先；
+  2. `TRANSFER_WEB_FRONTEND=legacy` → 强制旧 `web/`（**一键回滚**，旧前端一字未动）；
+  3. 默认：`web/dist/index.html` 存在则用新前端（`web/dist`），否则退回旧 `web/`。
+- 旧前端（`web/index.html`、`app.js`、`app.css`）保留在仓库中至少 1–2 个版本，契约见
+  [`docs/frontend-contract.md`](docs/frontend-contract.md)；回滚与重打包步骤见 [`docs/rollback.md`](docs/rollback.md)。
+- 冒烟脚本在 `web-next/e2e/`（Python Playwright + 便携 Chromium，隔离演示数据 `D:\AI\99-temp\shot-data`）：
+  `smoke_p0_legacy.py`、`smoke_p1.py`、`smoke_p2_p6.py`、`smoke_layout.py`、`shoot_screenshots.py`。
+
 ## 开发约定：改一处还是改两处
 
 **Tk 封存后，新功能与界面改动只做 Web 一处**：不再改 Tk 装配、不再给 `web_host` / `web_kit`
@@ -182,7 +202,9 @@ python web_app.py --port 8123 --no-browser   # 指定端口 / 不起浏览器
 
 | 文件 | 职责 |
 |---|---|
-| `web_app.py` | **打包入口**。自动选壳：C3 WebView2 / C4 系统浏览器 / `--portable` 便携 Chromium；HTTP 服务与桥 |
+| `web_app.py` | **打包入口**。自动选壳：C3 WebView2 / C4 系统浏览器 / `--portable` 便携 Chromium；HTTP 服务与桥；静态目录选择（新 `web/dist` / 旧 `web/` 回滚） |
+| `web-next/` | **新前端源码**（React+TS+Vite+Tailwind+Radix+zustand+lucide），`web-next/dist/` 为构建产物，`e2e/` 为 Playwright 冒烟与截图脚本 |
+| `web/dist/` | 新前端运行产物（`web-next/dist` 的副本，被 PyInstaller/安装包打包）；旧 `web/index.html`、`app.js`、`app.css` 原样保留作回滚 |
 | `app_bootstrapper.py` | 启动装配、命令行参数、无头模式 |
 | `file_transfer.py` | 主窗口与交互 |
 | `transfer_core.py` | 传输核心：复制 / 移动 / 断点 / 失败清单 |
@@ -236,6 +258,8 @@ Edge / Chrome / Firefox 等现代浏览器 ⇒ C4；否则目录里有随包便�
 - `PROJECT_STATE.md` — 开发者文档（设计决策、失败过的方案、契约）
 - `docs/sync-design.md` — 同步引擎设计与各版本实现记录
 - `docs/ffs-parity.md` — FreeFileSync 功能对齐清单与剩余缺口
+- `docs/frontend-contract.md` — 旧前端契约与隐性行为清单（P0 冻结）
+- `docs/decisions.md` / `docs/blockers.md` / `docs/progress.md` / `docs/acceptance.md` / `docs/rollback.md` — 前端重构记录
 - `docs/用户安装与首次使用指南.md` — 面向最终用户的安装与首次使用指南
 - `installer/` — NSIS 安装包脚本（`build.py` 完整版 / `--lite` 轻量版）
 - `SUMMARY.md` — 早期阶段小结

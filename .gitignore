@@ -34,3 +34,7 @@ __pycache__/
 
 # ============ 交付包（二进制成品，按版本另存）============
 /delivery/
+
+# ============ 新前端（React + Vite）开发依赖与 TS 缓存（构建产物 web-next/dist 与 web/dist 入库）============
+/web-next/node_modules/
+*.tsbuildinfo
