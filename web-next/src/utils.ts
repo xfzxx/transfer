@@ -1,6 +1,63 @@
 /* 纯函数与小工具（与旧 app.js 的显示口径保持一致） */
 export const LOG_ERR_RE = /失败|错误|异常|警告|error|fail|exception/i;
 
+/** 解析后端 `speed_label` 文本（ui_channel._speed_text 的四种形态），不改后端字段：
+ *  已暂停 · 已传 M 个文件 / 扫描中… / 已发现 N 个 / 1.2 MB/s · 剩余 3 分 20 秒
+ *  / 1.2 MB/s · 已传 M 个文件 / 空串。 */
+export function parseSpeedText(text: string): {
+  speed: string; eta: string; foundFiles: number; foundSize: string;
+  paused: boolean; scanning: boolean; raw: string;
+} {
+  const raw = String(text || "").trim();
+  const out = { speed: "", eta: "", foundFiles: 0, foundSize: "", paused: false, scanning: false, raw };
+  if (!raw) return out;
+  if (raw.startsWith("已暂停")) { out.paused = true; return out; }
+  const mFound = raw.match(/已发现\s*(\d+)\s*个(?:\s*\/\s*([\d.]+\s*[KMGT]?B))?/);
+  if (mFound) {
+    out.foundFiles = Number(mFound[1]) || 0;
+    out.foundSize = mFound[2] || "";
+    out.scanning = true;
+    return out;
+  }
+  if (raw.startsWith("扫描中")) { out.scanning = true; return out; }
+  const parts = raw.split(" · ");
+  const first = (parts[0] || "").trim();
+  // 只有形如 "1.2 MB/s" 才当速度；终态文本「完成」等不算速度
+  out.speed = /^[\d.]+\s*[KMGT]?B\/s$/i.test(first) ? first : "";
+  const rest = parts.slice(1).join(" · ");
+  const mEta = rest.match(/剩余\s*(.+)$/);
+  if (mEta) out.eta = mEta[1].trim();
+  if (/^已发现/.test(first)) { out.foundFiles = Number((first.match(/\d+/) || ["0"])[0]) || 0; }
+  return out;
+}
+
+/** 从传输日志里取最后一条完成汇总。
+ *  多源队列：`全部完成：N 个源，共复制 X 个，跳过 Y 个，失败 Z 个`
+ *  单源模式：`传输完成：复制 X 个，跳过 Y 个（遍历 M 个文件夹）`（不含失败数 → failed=null） */
+export function parseTransferSummary(log: string): {
+  sources: number; copied: number; skipped: number; failed: number | null; total: number;
+} | null {
+  const text = String(log || "");
+  type Hit = { at: number; sources: number; copied: number; skipped: number; failed: number | null };
+  let best: Hit | null = null;
+  const multi = /全部完成：(\d+) 个源，共复制 (\d+) 个，跳过 (\d+) 个，失败 (\d+) 个/g;
+  let m: RegExpExecArray | null;
+  while ((m = multi.exec(text)) !== null) {
+    const hit = { at: m.index, sources: Number(m[1]) || 0, copied: Number(m[2]) || 0,
+      skipped: Number(m[3]) || 0, failed: Number(m[4]) || 0 };
+    if (!best || hit.at > best.at) best = hit;
+  }
+  const single = /传输完成：复制 (\d+) 个，跳过 (\d+) 个/g;
+  while ((m = single.exec(text)) !== null) {
+    const hit = { at: m.index, sources: 1, copied: Number(m[1]) || 0,
+      skipped: Number(m[2]) || 0, failed: null };
+    if (!best || hit.at > best.at) best = hit;
+  }
+  if (!best) return null;
+  return { sources: best.sources, copied: best.copied, skipped: best.skipped,
+    failed: best.failed, total: best.copied + best.skipped + (best.failed || 0) };
+}
+
 export function fmtBytes(n: any): string {
   if (n === null || n === undefined || n === "") return "";
   const v = Number(n);

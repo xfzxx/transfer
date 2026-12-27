@@ -44,6 +44,35 @@ def build(root=r"D:\AI\99-temp\shot-data", reset=True):
     w(os.path.join(left2, "2026-12-26", "CT-0001", "IMG0001.dcm"), 210_000, now - 1 * day)
     w(os.path.join(left2, "2026-12-26", "CT-0002", "IMG0001.dcm"), 190_000, now - 1 * day)
     w(os.path.join(left2, "2026-12-27", "CT-0003", "IMG0001.dcm"), 230_000, now - 3 * 3600)
+    # 缩略图验证用图片（左端新增）
+    try:
+        from PIL import Image
+        os.makedirs(os.path.join(left, "study-003"), exist_ok=True)
+        os.makedirs(os.path.join(right, "study-003"), exist_ok=True)
+        img = Image.new("RGB", (320, 240), (0, 122, 255))
+        for x in range(320):
+            for y in range(240):
+                img.putpixel((x, y), (x % 256, y % 256, 180))
+        img_path = os.path.join(left, "study-003", "preview.png")
+        img.save(img_path, "PNG")
+        os.utime(img_path, (now - 2 * day, now - 2 * day))
+        img2 = Image.new("RGB", (320, 240), (52, 199, 89))
+        for x in range(0, 320, 4):
+            for y in range(0, 240, 4):
+                img2.putpixel((x, y), (255, 149, 0))
+        jpg_path = os.path.join(left, "study-002", "photo.jpg")
+        os.makedirs(os.path.dirname(jpg_path), exist_ok=True)
+        img2.save(jpg_path, "JPEG")
+        os.utime(jpg_path, (now - 2 * day, now - 2 * day))
+    except Exception as e:  # Pillow 不可用时跳过（缩略图用例随之跳过）
+        print("skip demo images:", e)
+
+    # 双向冲突验证用：左右同名、同 mtime、不同大小
+    conflict_rel = os.path.join(left2, "2026-12-27", "conflict-case.dcm")
+    w(conflict_rel, 200_000, now - 3600)
+    conflict_r = os.path.join(right2, "2026-12-27", "conflict-case.dcm")
+    w(conflict_r, 260_000, now - 3600)
+
     w(os.path.join(right2, "2026-12-26", "CT-0001", "IMG0001.dcm"), 210_000, now - 1 * day)
     w(os.path.join(right2, "2026-12-27", "CT-0003", "IMG0001.dcm"), 230_000, now - 3 * 3600)
 

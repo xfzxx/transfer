@@ -496,6 +496,14 @@ class _HostSchedSink(object):
         return self._app.source_path
 
     @property
+    def source_type(self):
+        return self._app.source_type
+
+    @property
+    def dest_type(self):
+        return self._app.dest_type
+
+    @property
     def thread_count(self):
         return self._app.thread_count
 

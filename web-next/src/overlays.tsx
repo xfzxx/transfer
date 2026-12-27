@@ -33,7 +33,12 @@ export function selIndices(box: any): number[] {
   return Number.isFinite(n) ? [n] : [];
 }
 const wmodel = (name: string) => snap()?.widgets?.[name];
-export const wtext = (name: string): string => (wmodel(name)?.text as string) || "";
+export const wtext = (name: string): string => {
+  const m = wmodel(name);
+  if (!m) return "";
+  if (m.kind === "text") return (m.text as string) || "";
+  return (m.opts?.text as string) || "";
+};
 
 export function openProfileForm(mode: "new" | "edit", rowIdx?: number) {
   const rows = snap()?.ftp_profiles || [];

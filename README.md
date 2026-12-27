@@ -44,7 +44,7 @@
 
 ![同步设置](docs/screenshots/11-sync-settings-basic.png)
 
-> 更多界面截图见 [`docs/screenshots/`](docs/screenshots/)（共 19 张）：任务管理、新建/编辑目录对、
+> 更多界面截图见 [`docs/screenshots/`](docs/screenshots/)（共 21 张：19 张界面 + C3/便携真实窗口 2 张）：任务管理、新建/编辑目录对、
 > 自定义规则、清理备份独有、FTP 配置、定时任务新建、失败清单、传输完成日志等。
 
 ## 能力
@@ -174,7 +174,7 @@ python web_app.py --port 8123 --no-browser   # 指定端口 / 不起浏览器
 - 旧前端（`web/index.html`、`app.js`、`app.css`）保留在仓库中至少 1–2 个版本，契约见
   [`docs/frontend-contract.md`](docs/frontend-contract.md)；回滚与重打包步骤见 [`docs/rollback.md`](docs/rollback.md)。
 - 冒烟脚本在 `web-next/e2e/`（Python Playwright + 便携 Chromium，隔离演示数据 `D:\AI\99-temp\shot-data`）：
-  `smoke_p0_legacy.py`、`smoke_p1.py`、`smoke_p2_p6.py`、`smoke_layout.py`、`shoot_screenshots.py`。
+  `smoke_p0_legacy.py`、`smoke_p1.py`、`smoke_p2_p6.py`、`smoke_layout.py`、`smoke_extra.py`、`smoke_firefox.py`、`smoke_sched_real.py`、`shoot_screenshots.py`、`capture_windows.py`。
 
 ## 开发约定：改一处还是改两处
 

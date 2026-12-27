@@ -6,9 +6,9 @@ import {
 } from "lucide-react";
 import { Button, Check, Badge, ProgressBar, Switch } from "../ui";
 import { useApp, runSemantic, runInvoke, setVar, selectList, clickBtn, sameValue } from "../store";
-import { SEMANTIC } from "../api";
+import { SEMANTIC, fetchFailed } from "../api";
 import { wtext, selIndices, profileSelection, openActiveProfileForm, openPicker, browseSource, openFailedDrawer, exportTransferLog, addSourcePath } from "../overlays";
-import { LOG_ERR_RE } from "../utils";
+import { LOG_ERR_RE, parseSpeedText, parseTransferSummary } from "../utils";
 
 function useSnap() {
   const snap = useApp((s) => s.snapshot);
@@ -18,7 +18,13 @@ function useSnap() {
 }
 const wmodel = (widgets: any, name: string) => widgets?.[name];
 const wdis = (widgets: any, name: string) => String(wmodel(widgets, name)?.state || "").includes("disabled");
-const wtextIn = (widgets: any, name: string) => String(wmodel(widgets, name)?.text || "");
+/** 与旧 app.js 的 wtext 同口径：Text 控件读 text，Label/Button 等读 opts.text。 */
+const wtextIn = (widgets: any, name: string) => {
+  const m = wmodel(widgets, name);
+  if (!m) return "";
+  if (m.kind === "text") return String(m.text || "");
+  return String(m.opts?.text || "");
+};
 
 /** 右键最近路径菜单（源列表 / 目标输入框共用） */
 function RecentMenu({ kind, x, y, onClose }: { kind: "source" | "dest"; x: number; y: number; onClose: () => void }) {
@@ -51,8 +57,23 @@ export default function TransferPage() {
   const [logFilter, setLogFilter] = React.useState("");
   const [logErrOnly, setLogErrOnly] = React.useState(false);
   const [dragOver, setDragOver] = React.useState(false);
+  const [failedCount, setFailedCount] = React.useState<number | null>(null);
   const logRef = React.useRef<HTMLPreElement>(null);
   const autoScroll = React.useRef(true);
+
+  // 失败数：复用已有只读端点 /api/failed（状态库最近失败记录，跨任务；最多取 1000 条）
+  React.useEffect(() => {
+    let alive = true;
+    const load = async () => {
+      try {
+        const j = await fetchFailed(1000);
+        if (alive && j && j.ok !== false) setFailedCount((j.items || []).length);
+      } catch { /* 忽略：失败数显示保持上一次值 */ }
+    };
+    void load();
+    const timer = window.setInterval(load, 5000);
+    return () => { alive = false; window.clearInterval(timer); };
+  }, []);
 
   const srcBox = wmodel(widgets, "source_listbox");
   const items: string[] = (srcBox && srcBox.items) || useApp.getState().snapshot?.source_list || [];
@@ -109,6 +130,18 @@ export default function TransferPage() {
   const pauseLabel = wtextIn(widgets, "pause_btn") || "暂停";
   const syncText = wtextIn(widgets, "sync_label");
   const speedText = wtextIn(widgets, "speed_label");
+  const sp = parseSpeedText(speedText);
+  const isActive = wdis(widgets, "start_btn");       // 任务进行中时后端把「开始」置灰
+  const summary = parseTransferSummary(fullLog);     // 最近一次「全部完成」汇总
+  // 总文件数优先级：进行中且扫描结束（确定态）取进度上限；扫描中取已发现数；结束后取日志汇总
+  const totalFiles = (isActive && !indet && maximum > 0 ? maximum : 0)
+    || sp.foundFiles
+    || (summary ? summary.total : 0);
+  const copiedShown = isActive ? value : (summary ? summary.copied : value);
+  const failedShown = summary && summary.failed !== null ? summary.failed : failedCount;
+  const failedText = failedShown === null || failedShown === undefined
+    ? "—" : (failedShown >= 1000 ? "1000+" : String(failedShown));
+  const etaText = sp.eta || (sp.paused ? "已暂停" : sp.scanning ? "扫描中" : "");
   const modeCopy = String(vars.transfer_mode || "copy") === "copy";
 
   return (
@@ -230,14 +263,17 @@ export default function TransferPage() {
             <Badge color={indet ? "purple" : wdis(widgets, "start_btn") ? "blue" : ""} dot>{indet ? "扫描中" : wdis(widgets, "start_btn") ? "进行中" : "就绪"}</Badge>
           </div>
           <div className="kpi-grid">
-            <div className="kpi"><div className="k">总文件数</div><div className="v blue">{maximum || "—"}</div></div>
-            <div className="kpi"><div className="k">已完成</div><div className="v green">{value}</div></div>
+            <div className="kpi"><div className="k">总文件数</div><div className="v blue">{totalFiles || "—"}</div></div>
+            <div className="kpi"><div className="k">总大小</div><div className="v" style={{ fontSize: 12.5 }}>{sp.foundSize || "—"}</div></div>
+            <div className="kpi"><div className="k">已复制</div><div className="v green">{copiedShown}</div></div>
+            <div className="kpi"><div className="k">失败</div><div className="v" style={{ color: failedShown ? "var(--red)" : undefined }}>{failedText}</div></div>
+            <div className="kpi"><div className="k">速度</div><div className="v" style={{ fontSize: 12.5 }}>{sp.speed || "—"}</div></div>
+            <div className="kpi"><div className="k">剩余时间</div><div className="v" style={{ fontSize: 12.5 }}>{etaText || "—"}</div></div>
             <div className="kpi"><div className="k">进度</div><div className="v">{indet ? "…" : pct.toFixed(pct >= 100 || pct === 0 ? 0 : 1) + "%"}</div></div>
-            <div className="kpi"><div className="k">速度</div><div className="v" style={{ fontSize: 12.5 }}>{speedText || "—"}</div></div>
             <div className="kpi"><div className="k">并发线程</div><div className="v">{String(vars.thread_count ?? "—")}</div></div>
             <div className="kpi"><div className="k">模式</div><div className="v" style={{ fontSize: 12.5 }}>{modeCopy ? "复制" : "移动"}</div></div>
           </div>
-          <p className="hint">总大小 / 失败数 / 剩余时间以传输引擎实际上报为准；当前快照未提供对应字段时显示「—」，不做估算。</p>
+          <p className="hint">速度 / 剩余时间 / 扫描体积取自 `speed_label`；运行中文件数取进度上限，结束后取日志「全部完成」汇总；失败数优先取最近一次汇总，还没跑过时取 `/api/failed` 最近失败记录。引擎未上报的字段显示「—」，不做估算。</p>
         </section>
 
         <section className="card">

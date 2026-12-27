@@ -11,8 +11,22 @@
 | **P6 弹窗浮层统一** | ✅ 完成 | Radix Modal 统一（FTP 配置、定时任务、同步任务管理、目录对、远程目录浏览、同步设置、自定义规则、清理、自绘 picker、FTP picker、后端问答 BackendDialogHost、AskHost askText/askConfirm）；右侧失败 Drawer；右键菜单（计划行/最近路径/源浏览菜单）；ToastHost/NoticeBar | `smoke_p2_p6.py` 各弹窗开关/预填/保存；无未捕获 pageerror |
 | **P7 验收打包** | ✅ 完成 | `web-next/dist` → `web/dist` 入库；`.gitignore` 忽略 node_modules/tsbuildinfo；`web_app.py` 静态目录选择（默认新前端/legacy 回滚）；PyInstaller 重打 exe（`dist\文件传输工具.exe`）；NSIS 三档安装包重打并更新 `delivery\文件传输工具-v2.8.0\` 与 SHA256SUMS；19 张新截图；README 更新；`decisions/blockers/progress/acceptance/rollback` | `smoke_layout.py` **12/12**（1280/1366/1024 × 4 页无横向溢出）；pytest **358 passed / 4 skipped / 1 既有环境失败**；打包 exe `--c4` 实测返回新前端 HTML 与 200 资源；三安装包 sha256sum -c OK |
 
-## 未完成 / 待人工现场验收
-- C3（WebView2 真窗口）与 `--portable` 真机启动新前端的肉眼走查（内核同上，已用打包 exe 的 `--c4` 验证静态加载；便携 Chromium 已通过 Playwright 同二进制验收）。
-- Firefox 基本可用手工验收。
-- 定时任务在真机上的“保存/删除注册到 Windows 计划任务”人工触发一次（脚本刻意未触发，避免污染本机计划任务）。
-- 旧 `web/` 保留可回滚，Tk 删除/退役未做（按计划仅封存）。
+## P8 补完（原 P7「未做/降级」逐项处理）
+
+| 项 | 状态 | 完成内容 | 验证 |
+|---|---|---|---|
+| 传输 KPI 用真实数据补齐 | ✅ 完成 | `parseSpeedText` 解析 `speed_label`（速度/剩余/扫描已发现体积）；`parseTransferSummary` 解析日志完成汇总（多源「全部完成」/单源「传输完成」）；失败数无汇总时取 `/api/failed`；总文件数/已复制/失败/速度/剩余时间/总大小（扫描时）落到 6+3 张卡 | `smoke_extra.py` 真实复制 3 文件：总文件数 3 / 已复制 3 / 失败 0 |
+| `wtext` 文案读取修复 | ✅ 完成 | label/button 的 `opts.text` 与 text 控件 `.text` 分流，恢复速度标签/暂停→继续/任务详情/命令预览等动态文案 | 截图 03 显示详情与 `schtasks` 命令；`smoke_extra` KPI 依赖通过 |
+| 定时任务真实注册/删除 | ✅ 完成 | 修复 `_HostSchedSink` 缺 `source_type/dest_type`（D22）+ 单测；真实 `schtasks` 新建→查询→删除闭环 | `smoke_sched_real.py` **12/12**；`tests/test_host_sched_sink.py` 1 passed |
+| 拖放 / picker 回退 / 缩略图 / 冲突选择 / 清理确认 | ✅ 完成 | 合成拖放两种输入、拦截原生 picker 验证回退、演示数据加 PNG/JPG 缩略图与双向冲突样例、清理真实删除 | `smoke_extra.py` **21/21** |
+| Firefox 基本可用 | ✅ 完成 | Playwright Firefox 实机跑四页签/布局/草稿/对比搜索右键/弹窗/维护按钮 | `smoke_firefox.py` **11/11** |
+| C3 / 便携真窗口 | ✅ 完成 | 真窗口启动抓图（PrintWindow），含 WebView2 窗口与便携 Chromium 标识、新前端加载 | `docs/screenshots/20/21`；`capture_windows.py`/`capture_printwindow.py` |
+| 19 张截图 | ✅ 重拍 | 新前端+新演示数据重拍 1280×800 截图；额外保留 20/21 窗口证据 | `shoot_screenshots.py` 重跑成功 |
+| 打包与交付 | ✅ 完成 | `web-next/dist` → `web/dist`；PyInstaller exe 重打；三档 NSIS 重打；delivery 与 SHA256SUMS 更新 | 三档 `sha256sum -c` OK；exe `--c4` 实测新前端 + 新逻辑关键字 |
+
+## 仍未做 / 非范围（如实保留）
+- Tk 代码仅封存（`legacy/tk-v2.8.0`），未删除/退役。
+- C3 / 便携壳内鼠标级点击未另做自动化（同一前端交互已由 Playwright Chromium 验收；两壳已抓图确认加载与渲染）。
+- 原生 `/api/pick` 系统对话框未自动化点击（同旧版实现未改；只验证了回退）。
+- Firefox 只做基本可用（按决策 5 不要求像素级一致）。
+- 安装包本次只校验 SHA256 与布局沿用，未再次走真实安装/卸载；真实服务器（无 WebView2/Server 2016）与真实 FTP/SFTP/VSS/ACL 现场验收不在自动化范围。
