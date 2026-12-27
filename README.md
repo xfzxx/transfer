@@ -3,11 +3,16 @@
 本地硬盘 ↔ FTP 服务器之间批量传文件的 Windows 桌面工具。整个文件夹递归传，复制或移动，
 支持断点续传——几百 TB 传到一半断了，接着往下跑，不用从头再来。
 
+另有第四页「同步」：FreeFileSync 风格的多对目录同步（备份 / 镜像 / 更新 / 双向 / 自定义），
+支持本地、FTP/FTPS、SFTP，含版本目录、FFS `.ffs_batch` XML 导入导出、复制后校验、VSS、ACL、长路径等。
+
 三档壳，**同一套传输内核**：`--tk` 真 Tk 窗口 / `--c3` WebView2 窗口壳 / `--c4` 系统浏览器。
 不带参数时由 `host_probe` 自检挑一档（只会挑 C3 或 C4）。
 
 > 本文只是入口页。**使用者请读 [`README_FINAL.md`](README_FINAL.md)**（写给不懂编程的人），
-> **开发者请读 [`PROJECT_STATE.md`](PROJECT_STATE.md)**（319 KB，设计与踩坑全在里面）。
+> **开发者请读 [`PROJECT_STATE.md`](PROJECT_STATE.md)**（约 360 KB，设计与踩坑全在里面），
+> 同步引擎设计见 [`docs/sync-design.md`](docs/sync-design.md)，FFS 功能对齐清单见
+> [`docs/ffs-parity.md`](docs/ffs-parity.md)。
 
 ---
 
@@ -79,6 +84,29 @@
   2.7.33 原生扫描实时进度（scan_status）+ 扫描线程翻倍；修复“扫描中”一分钟不动。
   2.7.34 所有模式共享 raw 内存路径（content/custom 走 Python 分支）；仍 ≤1200 万。
   2.7.35 复制 worker 翻倍（threads*2，上限 8）；覆盖/删除/版本仍未改。
+  2.7.36 无上限流式重构（大计划不再受文件数阈值限制）；2.7.37 写基线修复；2.7.38 运行日志与停止后续跑；
+  2.7.39 对比收尾与网络复制并发；2.7.40 并行扫描/排序、差异项 file-id 跳过；2.7.41 对比后列表 10 秒空白修复、Z: 盘拓扑判定；
+  2.7.42 复制并发自动探测；2.7.43 Web 初始只加载 5,000 行；2.7.44 Tk 计划表上限 3,000 行、进度不互相覆盖；
+  2.7.45 软件内定时同步表单；2.7.46 版本命名三种方式（时间戳文件/文件夹、替换）；2.7.47 路径宏与卷标；
+  2.7.48 CLI JSON 输出、file ID 改名同时改内容；2.7.49 删除去向（版本目录/回收站/永久删除）；2.7.50 SFTP 压缩选项；
+  2.7.51 每目录对本地过滤；2.7.52–2.7.53 复制后二进制校验；2.7.54 重命名检测 file ID 基线；2.7.55 符号链接 Follow；
+  2.7.56 后台优先级；2.7.57 自定义版本目录名；2.7.58 FTP/SFTP 连接测试按钮；2.7.59 批处理错误策略；
+  2.7.60 版本目录日期宏；2.7.61–2.7.63 符号链接 As link；2.7.64 同步期间锁目录；2.7.65 原传输页 FTP 定时任务 source_type 修复；
+  2.7.66 自定义规则按数据库变化检测；2.7.67 过滤语法补齐；2.7.68 版本目录嵌套相对路径；2.7.69–2.7.71 include/exclude 空目录规则；
+  2.7.72 `--run-sync-file` 任务文件 CLI；2.7.73 原传输页 FTPS tls_mode 丢失修复；2.7.74 原传输页本地续传线程日志修复；2.7.75 失败清单回退 data 目录；
+  2.7.76 VSS 卷影复制；2.7.78–2.7.80 FFS `.ffs_batch`/`.ffs_gui` XML 导入导出；2.7.81 ACL/DACL 复制；2.7.82–2.7.85 版本按天/按份数保留、长路径；
+  2.7.86–2.7.92 FFS XML 远程 FTP/SFTP URL、Tk/Web 导入导出按钮、SFTP keyfile/agent、timeout=、每对 Compare/Synchronize 覆盖；
+  2.7.93 `ftp|ssl` 证书策略对齐；2.7.94 高级 UI（拖入 / 右键排除 / 外部程序与宏 / 缩略图）；2.8.0 版本号定为 2.8.0；
+  2.8.0 同步临时文件治理：`.sync_*` 带 PID 标记，启动时自动清理死进程遗留的孤儿文件。
+- FreeFileSync 对齐（2.7.36–2.8.0）：`.ffs_batch` / `.ffs_gui` XML 导入导出（含 FTP/SFTP 远程 URL）；
+  每目录对可覆盖 Compare / Synchronize 设置；版本目录命名（时间戳文件 / 文件夹 / 替换）、
+  `MaxAge` / `MaxCount` / `MinCount` 保留策略与自定义目录名/日期宏；复制后二进制校验；
+  删除去向（版本目录 / 回收站 / 永久删除）；VSS 卷影复制；ACL/DACL 权限复制；超 260 字符长路径；
+  符号链接 Follow / As link；同步期间锁目录；自定义规则按数据库变化检测；路径宏与卷标；
+  批处理错误策略；SFTP keyfile/agent 与压缩；`copy_permissions`、`long_paths` 等在 Tk/Web 可勾选。
+- 高级 UI（2.8.0）：拖入文件/文件夹、计划行右键排除、外部程序与宏菜单（`%file%` `%dir%` `%name%`
+  `%rel%` `%side%` `%pair%`）、Web 行内缩略图预览、Tk 选中行预览。
+- 无头 CLI：`--run-sync <任务名>` / `--run-sync-file <文件>` / `--export-sync <任务名> <xml>`，输出 JSON，退出码即结果。
 
 ## 直接使用（exe）
 
@@ -143,7 +171,12 @@ python web_app.py --port 8123 --no-browser   # 指定端口 / 不起浏览器
 | `web_host.py` / `web_kit.py` / `web/` | Web 档宿主替身层、工具层、前端三件套 |
 | `host_probe.py` | 开机自检，决定起哪一档 |
 | `sync_rules.py` | 同步纯规则：分类 / 动作表 / 容差 / 版本路径 / 过滤（无 IO） |
-| `sync_core.py` | 同步引擎：本地/FTP 端点、扫描、计划、执行、版本目录、基线、任务锁 |
+| `sync_core.py` | 同步引擎：本地/FTP/SFTP 端点、扫描、计划、执行、版本目录、基线、任务锁 |
+| `sync_native.cpp` | C++ 原生扩展（pybind11）：原生扫描 / 分类 / 批量复制，随 exe 打包 |
+| `sync_ffs.py` | FreeFileSync `.ffs_batch` / `.ffs_gui` XML 导入导出（含远程 URL） |
+| `sync_tmp.py` | 同步临时文件 PID 命名与启动时孤儿清理 |
+| `sync_cli.py` | 无头同步 CLI：`--run-sync` / `--run-sync-file` / `--export-sync` |
+| `sync_realtime.py` / `notify_win.py` / `ui_dnd.py` | 实时监控（watchdog）/ Windows 通知 / 可选拖放（tkinterdnd2） |
 | `sync_tab.py` | 第四页「同步」的 Tk 界面与后台线程调度（Web 档走替身 + 快照） |
 
 ## 数据落点
@@ -164,10 +197,18 @@ pyinstaller 文件传输工具.spec
 
 必须用 spec，不能手敲 `pyinstaller -F web_app.py`——手敲出来的包会缺模块，一点开就崩。
 
+出来 `dist\文件传输工具.exe` 后，用 `installer/build.py` 生成 NSIS 安装包（`NSIS_MAKENSIS` 指向
+`makensis.exe`，或用 `--lite` 出不含 WebView2 的轻量版）；产物在 `installer/out/`，交付时把
+安装包、轻量版和 `SHA256SUMS.txt` 一起放进 `delivery\文件传输工具-<版本>\`。
+
 ## 文档与归档
 
 - `README_FINAL.md` — 使用者说明（版本历史、界面变化、打包步骤）
 - `PROJECT_STATE.md` — 开发者文档（设计决策、失败过的方案、契约）
+- `docs/sync-design.md` — 同步引擎设计与各版本实现记录
+- `docs/ffs-parity.md` — FreeFileSync 功能对齐清单与剩余缺口
+- `docs/用户安装与首次使用指南.md` — 面向最终用户的安装与首次使用指南
+- `installer/` — NSIS 安装包脚本（`build.py` 完整版 / `--lite` 轻量版）
 - `SUMMARY.md` — 早期阶段小结
 - 旧版 exe 不进仓库，单独归档保存
 
