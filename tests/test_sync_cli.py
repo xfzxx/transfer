@@ -1,8 +1,12 @@
 # -*- coding: utf-8 -*-
 """同步无头命令行（--run-sync）与同步计划任务记录的判据。"""
+import datetime
+import json
+
 import config
 import state_db
 import sync_cli
+import sync_ffs
 
 
 def _write(path, data=b"x"):
@@ -36,6 +40,14 @@ def test_parse_run_sync_arg():
     assert sync_cli.parse_run_sync_arg(["--run-sync"]) is None
 
 
+def test_parse_run_sync_file_arg():
+    assert sync_cli.parse_run_sync_file_arg(["--run-sync-file", "job.json"]) \
+        == "job.json"
+    assert sync_cli.parse_run_sync_file_arg(["--run-sync-file=job.json"]) \
+        == "job.json"
+    assert sync_cli.parse_run_sync_file_arg(["--run-sync", "X"]) is None
+
+
 def test_run_sync_job_success(tmp_path, monkeypatch):
     left, right = _prepare(tmp_path, monkeypatch)
     _write(left / "a.dcm", b"AAAA")
@@ -47,6 +59,49 @@ def test_run_sync_job_success(tmp_path, monkeypatch):
     # 日志写到了
     logs = list((tmp_path / "logs").glob("sync-*.log"))
     assert logs and "结束" in logs[0].read_text(encoding="utf-8")
+
+
+def test_run_sync_job_prints_json_result(tmp_path, monkeypatch, capsys):
+    left, right = _prepare(tmp_path, monkeypatch)
+    _write(left / "a.dcm", b"AAAA")
+    rc = sync_cli.run_sync_job("每日同步")
+    assert rc == config.SCHEDULE_EXIT_OK
+    lines = [x for x in capsys.readouterr().out.splitlines()
+             if x.strip().startswith("{")]
+    assert lines
+    payload = json.loads(lines[-1])
+    assert payload["ok"] is True and payload["status"] == "done"
+    assert payload["copied"] == 1 and payload["exit_code"] == 0
+    assert payload["duration_s"] >= 0
+
+
+def test_run_sync_file_single_job(tmp_path, monkeypatch, capsys):
+    left, right = _prepare(tmp_path, monkeypatch)
+    _write(left / "a.dcm", b"AAAA")
+    job = config.load_sync_jobs()["jobs"][0]
+    path = tmp_path / "single-job.json"
+    path.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
+    rc = sync_cli.run_sync_file(str(path))
+    assert rc == config.SCHEDULE_EXIT_OK
+    assert (right / "a.dcm").read_bytes() == b"AAAA"
+    payload = json.loads([x for x in capsys.readouterr().out.splitlines()
+                          if x.startswith("{")][-1])
+    assert payload["ok"] is True and payload["copied"] == 1
+
+
+def test_export_sync_job_xml(tmp_path, monkeypatch, capsys):
+    left, right = _prepare(tmp_path, monkeypatch)
+    _write(left / "a.dcm", b"AAAA")
+    out = tmp_path / "export.ffs_batch"
+    rc = sync_cli.export_sync_job("每日同步", str(out))
+    assert rc == config.SCHEDULE_EXIT_OK and out.exists()
+    job = sync_ffs.import_ffs_batch(str(out))
+    assert job["compare"] == "time_size"
+    assert job["pairs"][0]["left"]["path"] == str(left)
+    assert job["pairs"][0]["right"]["path"] == str(right)
+    payload = json.loads([x for x in capsys.readouterr().out.splitlines()
+                          if x.startswith("{")][-1])
+    assert payload["ok"] is True and payload["status"] == "exported"
 
 
 def test_run_sync_job_missing_name(tmp_path, monkeypatch):
@@ -101,3 +156,21 @@ def test_sync_schedule_requires_job():
         "trigger": {"type": "daily", "time": "02:30"},
         "kind": "sync"})
     assert rec is None
+
+
+def test_once_schedule_converts_date_to_windows_locale_format():
+    rec = config._clean_schedule({
+        "name": "单次同步", "enabled": True,
+        "trigger": {"type": "once", "time": "23:59", "date": "09/20/2026"},
+        "kind": "sync", "job": "每日同步"})
+    assert rec["trigger"]["date"] == "09/20/2026"   # 配置/界面仍固定 MM/DD/YYYY
+    args = config.schtasks_create_args("C:\\app\\tool.exe", rec)
+    got = args[args.index("/SD") + 1]
+    parsed = None
+    for fmt in ("%Y/%m/%d", "%m/%d/%Y", "%d/%m/%Y"):
+        try:
+            parsed = datetime.datetime.strptime(got, fmt).date()
+            break
+        except ValueError:
+            pass
+    assert parsed == datetime.date(2026, 9, 20), got

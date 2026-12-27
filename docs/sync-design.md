@@ -73,6 +73,8 @@
 说明：
 - `backup` 是本项目预设（FreeFileSync 内置只有 Two way / Mirror / Update / Custom），
   它 =「镜像的复制行为 + 永不删除目标端独有文件 + 目标端缺失自动补回」。
+  **右端比左端新时不覆盖右端**：保留右端原文件，把左端内容另存为
+  `原名_YYYYMMDD.扩展名`（同日不同内容依次 `_1`、`_2`；同日已存在同内容副本则跳过）。
 - FreeFileSync 的 Update 语义按官方手册：源删备份留；备份删了也不再复制回去（我们按同一口径）。
 - 镜像关闭 `allow_delete` 时退化为备份型；备份型永远不删。
 
@@ -118,7 +120,7 @@
 | 仅右端（新） | 保留 | allow_delete ? 删R : 保留 | 保留 | R→L |
 | 仅右端（左端曾删除） | 保留 | allow_delete ? 删R : 保留 | 保留 | 左端删 → 删R（需 allow_delete）；右端也改过 → 冲突 |
 | 左端较新 | L→R | L→R | L→R | L→R |
-| 右端较新 | L→R（源为准） | L→R（源为准） | 跳过（不覆盖较新右端） | R→L |
+| 右端较新 | **另存日期副本**（保留右端原文件） | L→R（源为准） | 跳过（不覆盖较新右端） | R→L |
 | 冲突 | L→R（源为准） | L→R（源为准） | 跳过并报 | 必须人工选（见下） |
 | 时间不可用 | L→R | L→R | 跳过并报 | 当冲突，人工 |
 | 错误 | 跳过并报 | 跳过并报 | 跳过并报 | 跳过并报 |
@@ -1550,3 +1552,1167 @@ web_kit 替身层限制：仍用 Listbox，不引入 Treeview）：
 - 本地批量复制（新文件原生 `copy_new_files`）worker 从 `threads`（上限 8）改为 `threads*2`（上限 8）；
 - 覆盖/删除/版本仍走通用 Python 路径；只提高新文件复制并发，不改变语义。
 - 全量 `pytest` 278 passed；ruff 通过；目标未完成。
+
+---
+
+## 51. 无上限流式重构（2026-12-26，v2.7.36，内部验证版；未做用户现场验收）
+
+### 51.1 架构
+
+- **本地/UNC 对比只剩一条热路径**：原生扫描 → 外部排序（每块最多 50 万条，块数随总量增长，
+  内存不随文件数线性增长）→ 原生三路归并（两侧已排序扫描流 + SQLite baseline 顺序流）→
+  C++ 分类 → equal / diff / gone 紧凑二进制计划文件。扫描与合并不按模式或文件数切换路径。
+- **所有五种模式共用**：verdict/action 表由 Python 按 `sync_rules.action_for` 生成后传给原生合并，
+  因此 backup / mirror / update / two-way / custom 与 time_size / size / content 都走同一流式合并；
+  content 模式只在规则确实需要时由 C++ 计算两端 SHA-256（baseline 证明两端未变时不重读文件）。
+- **删除固定阈值**：本地路径不再有 `_MEDIUM_SCAN_LIMIT`、`_MEDIUM_PLAN_FILES`、
+  `_MEDIUM_BASELINE_PLAN_FILES`、`_LARGE_PLAN_FILES` 或 `_LARGE_SQLITE_MEMORY` 的文件数/模式分支；
+  非 Windows / 无原生扩展时只有一个流式二进制 + SQLite 兜底路径。
+- **equal 行不建 Python 对象**：`_BinaryEqualRows` 只持有临时数据/索引文件；分页按索引 seek。
+  baseline 写回用原生 `write_equal_baseline`（一条事务 + 预处理语句；无 baseline 的首次写用
+  `INSERT OR REPLACE`，兼顾并发窗口），
+  不再把 460 万行元组搬进 Python。
+- **执行端批处理**：本地/UNC 的新增与覆盖走 `copy_local_batch`；覆盖先由
+  `prepare_overwrite_batch` 校验两端并按单线程移入版本目录（Windows 上并发改名严重退化），
+  再并发复制；删除走 `move_to_version_batch`（单线程移版本目录）。
+- **备份日期副本**：backup 模式右端较新时不再覆盖右端，而是保留右端原文件，把左端内容另存为
+  `原名_YYYYMMDD.扩展名`；同日同内容已存在则跳过，不同内容依次 `_1`、`_2`。
+  本地批量走 `copy_dated_batch`，其他端点走 `_copy_dated_item`。
+- **真实进度与取消**：原生扫描/排序/合并/写基线/复制/删除都提供原子计数；Python 轮询并回调
+  `phase=scan|sort|classify|baseline|run`；Tk/Web 在扫描期显示已发现数量/字节并跑马灯，
+  排序、生成计划、写基线、复制删除按真实计数显示百分比；停止按钮调用原生取消标志，
+  `CopyFileExW` 复制过程中也可取消。
+
+### 51.2 实测（本机，Windows / NTFS；PACS 真实路径不存在，以下不是用户现场验收）
+
+- **已有 4.4M 真实文件（每侧 2.2M），回环 UNC/SMB**：
+  - 无 baseline 计划：v2.7.35 16.88s → v2.7.36 **16.21s**（同机波动 11.9～16.2s）；
+  - 已有 2.2M 行 baseline 计划：v2.7.35 **82.23s** → v2.7.36 **19.79s**（同机波动 13.1～19.8s）；
+  - 有 baseline 计划+执行（全 equal）：19.59s + 0.13s = **19.71s**；
+  - 无 baseline 计划+执行（首次写 2.2M 行 baseline）：16.42s + 13.82s = **30.24s**。
+- **9.2M 合成扫描记录（两侧各 4.6M，非真实文件系统扫描；用来覆盖 920 万项目规模）**：
+  - 两侧外部排序：6.78s + 6.82s；
+  - 无 baseline 合并：backup/time_size 17.05s；五种模式 × time_size/size 共 10 组 16.71～18.59s；
+  - 4.6M 行 baseline 合并：五种模式 × time_size/size 23.13～28.29s；
+  - 有 baseline 的 content 模式（两端相对 baseline 未变，不触发哈希）：五种模式 23.13～26.08s；
+  - 首次写 4.6M 行 equal baseline（plain INSERT）：40.91s。
+  - **边界**：合成 9.2M 测的是排序/合并/分类与 baseline 流，不含真实 9.2M 文件系统扫描；
+    真实文件扫描只验证到 4.4M，不能把 9.2M 合成结果当作真实 9.2M 端到端验收。
+- **本地批量执行（1 万文件、10 目录）**：
+  - 新增复制 8.48s；覆盖+版本化 11.85s；删除（移版本目录）7.77s；
+  - 备份日期副本 1 万文件首次 19.75s，第二次同内容跳过约 16.2s（该值在跳过时不再重复写 baseline 前测得）。
+- **全量测试**：`pytest -q` → **282 passed, 1 skipped**；`ruff check .`、`compileall -q`、
+  `tools/check_bindings.py`（ERROR 0 / WARN 0）、`node --check web/app.js` 均通过。
+  `v2.7.36` exe 已重建，安装包已生成（完整版 SHA256 `28a108ec...`，轻量版 `65b522ff...`）。
+
+### 51.3 仍未覆盖 / 未完成
+
+- 用户现场 `D:\BL-PACS\PACS-Data` / `Z:\PACS-Data` 不可达；9.2M 合成不是现场真实数据。
+- FTP/SFTP 端点仍走 Python 逐条路径，未纳入原生批处理；本次目标是本地/UNC PACS 网络盘。
+- diff 行仍以 PlanItem 列表进入 Python；equal 行已不建对象，但“差异数本身达到 920 万”的极端场景
+  仍会线性占用 Python 内存，未做磁盘化 diff 存储，不能宣称所有 920 万全差异场景已达标。
+- 9.2M 无 baseline 的 content 模式需要真实文件哈希，未做 920 万规模实测；有 baseline 未变时已验证不重读。
+- 未重新打包/安装 exe，未做 Tk/Web 人工点击冒烟。
+
+---
+
+## 52. 现场反馈后的执行进度与写基线修复（2026-12-27，v2.7.37，未现场验收）
+
+### 52.1 现场反馈（v2.7.36，用户截图）
+
+- 4,745,539 项（相同 4,399,781、仅左端新 345,758），对比耗时 92.754s；
+- 同步中显示 `3690 / 345758（复制 0，删除 0，失败 0）0.0 / 172712.4 MB`、0%；
+- 用户反馈右端查询慢、期间有卡顿、同步速度慢。
+
+### 52.2 已定位并修改
+
+1. **进度假 0**：原生批处理只上报 `done`，`copied/bytes/deleted/versioned` 要等 5000 项
+   Python 批次结束才回填。现 C++ 增加 `g_batch_copied/bytes/failed/deleted/versioned`，
+   `batch_status()` 一次返回，`_run_native_batch` 实时合并到界面进度。复制成功每项即增加
+   已复制数与字节数，不再等整批结束。
+2. **同步写基线过慢**：同步执行原来沿用 `DB_BATCH_SIZE=200`，35 万项会做约 1700 次
+   小事务。现 `_BaselineBatch` 支持独立批大小，执行阶段用 **5000 条/事务**；配置/清理等
+   小操作仍用 200。100k 新增文件实测 **84.65s → 51.42s**。
+3. **复制并发**：默认 `threads=2` 时复制 worker 从 4 提到 **8**（`min(max(threads*2,8),24)`）。
+   回环 SMB 5,000×64KB 实测：4 worker 22.20s、8 worker 19.77s、16 worker 18.52s、
+   32 worker 16.95s；网络吞吐仍是主要瓶颈，不能靠继续加线程线性提速。
+4. **扫描并发回退**：曾尝试把远程扫描 worker 从 4/8 提到 8/16，结果回环 UNC 4.4M
+   计划从约 18.6s 退化到 104.46s（SMB 目录列举争用）；已恢复 `threads*2`、上限 8。
+   因此“右端比左端慢”不能靠加扫描线程解决，保持原并发。
+5. 本机复测：10k 新增 8.48s→**5.67s**；10k 覆盖+版本化 11.85s→**9.55s**；
+   10k 删除移版本 7.77s→**3.50s**；4.4M UNC 无 baseline 计划约 **18.6s**（波动 16～19s）。
+
+### 52.3 仍未解决
+
+- 现场 168GB / 34.5 万文件的实际复制吞吐受 SMB 与磁盘限制，未在本机同数据验证；
+  需用户在目标机用 v2.7.37 重跑并回传进度截图/日志。
+- 右端查询慢（92.75s）仍未达到与 FFS 同数据持平的证明；本机无法访问现场 Z:。
+- 仍未做 Tk/Web 人工点击冒烟与现场验收。
+- v2.7.37 已构建 exe / 完整安装包 / 轻量版到 `delivery\文件传输工具-v2.7.37\`
+  （完整版 SHA256 `be602ae3...`，轻量版 `d8220880...`），未在用户现场运行。
+
+---
+
+## 53. 运行日志与停止后续跑（2026-12-27，v2.7.38，未现场验收）
+
+### 53.1 运行日志
+
+- 每次对比/同步生成独立日志：`data\.ftp_transfer_logs\sync-<任务名>-<YYYYMMDD-HHMMSS>-<compare|run>.log`
+  （打包 exe 在 Program Files 不可写时落到 `%LOCALAPPDATA%\文件传输工具\data\.ftp_transfer_logs\`）。
+- 日志内容：版本、模式、比较方式、容差、线程、目录对数；扫描/排序/生成计划/写基线/执行阶段
+  每秒一条进度，带已处理数、字节、MB/s、文件/s、耗时；结束写总耗时、总字节、总速度、复制/删除/
+  失败/跳过计数；异常写 traceback。界面日志第一行显示本次日志完整路径。
+- 自动清理：每次新运行前清理 `sync-*.log`，保留规则为 **14 天、最多 80 个文件、总计最多 20MB**，
+  超出的旧日志自动删除。无头 CLI 的 `sync-<任务名>.log` 超过 2MB 自动改名归档后再写新文件。
+
+### 53.2 停止后继续
+
+- 点停止后保留同一份计划且 `_plan_valid=True`，界面提示“已停止，可点「开始同步」继续”。
+- 再次开始只处理 `pending` 项：`done`/`skipped` 直接跳过，`failed` 重置为待处理再试；
+  equal 行的 baseline 写回只做一次（`plan.equal_baseline_done`），停止时不会重复写。
+- 覆盖项若已把旧目标移入版本目录但还没复制新内容：把该侧计划属性清空，续跑时当“新增”复制，
+  不会把旧目标再次版本化。
+- 原生批处理因取消产生的 `code=5` 项保持 pending；取消发生时已由其他 worker 完成的成功项仍会
+  写回结果和 baseline，不会出现“文件已复制但计划不知道”的漏记。
+- 本机 10,000 项实测：同步约 1,277 项后停止（`status=stopped`，done=1277，pending=8723）；
+  对同一 plan 再执行一次，复制剩余 **8723** 项，最终右端 10,000 个文件，`status=done`。
+
+### 53.3 验证
+
+- `pytest -q`：**284 passed, 1 skipped**；`ruff check .` 通过。
+- 仍未做用户现场验收；日志清理按文件名/时间/大小执行，未在 920 万文件现场验证。
+- v2.7.38 已构建 exe / 完整安装包 / 轻量版到 `delivery\文件传输工具-v2.7.38\`
+  （完整版 SHA256 `bc39d65d...`，轻量版 `de5577fc...`），未安装、未现场验收。
+
+---
+
+## 54. 现场运行日志分析后的对比收尾与网络复制并发（2026-12-27，v2.7.39，未现场验收）
+
+### 54.1 现场 v2.7.38 日志
+
+- 对比日志：4,745,541 项 / 4,405,947 相同 / 339,594 仅左端新，总耗时 **96.884s**。
+  拆分：左扫描 9.2s、左排序 8.5s、右扫描约 25s、右排序 8.1s、合并分类约 12s、
+  **合并后 Python 计划收尾约 32.8s**。
+- run 日志：339,594 项；停止时 9,368 项、5,109.7 MB、240.900s；
+  平均 **21.2 MB/s**、**39 文件/s**。按 168.66GB 外推约 2.2 小时。
+- 结论：UI 实时进度已正常；同步吞吐受现场 Z: 网络/服务端能力限制，当前 8 worker 仍偏慢；
+  对比的 32.8s Python 收尾是明确可优化项。
+
+### 54.2 已修改
+
+1. **差异文件读取改 mmap 零拷贝解析**：`_read_diff_bin` 不再逐字段 `read` + 函数调用；
+   4,260,406 条差异记录（极端全差异合成）读取 **79.84s**（约 5.3 万条/s），
+   339,594 条约 6.4s；原实现同类 339,594 条现场收尾约 32.8s。空差异文件直接返回。
+2. **网络盘复制并发**：执行时若任一端点 `fs_remote`，Copy worker 默认 **24**
+   （线程数只影响本地）；回环 SMB 512KB×2000 实测：4→60.1 MB/s、8→81.2、
+   16→64.8、24→96.9 MB/s（单次波动大，但 24 最好）。本地盘仍 8～16。
+3. 进程/运行日志已确认落盘于 `D:\Program Files\文件传输工具\data\.ftp_transfer_logs\`
+   （该安装目录可写）；12/27 现场日志显示实时 `run` 进度与最终汇总均正常。
+
+### 54.3 未解决
+
+- 现场 21.2 MB/s 仍远低于千兆网络理论上限；24 worker 能否把现场流量提上去必须重测。
+- 即使提高到 40 MB/s，168GB 仍需约 72 分钟；这不是单靠线程数就能变成几分钟的任务。
+- 未获得 FFS 同数据同步耗时，不能判断 21.2 MB/s 是否已接近服务器/链路实际上限。
+- 仍未做现场验收。
+- v2.7.39 已构建到 `delivery\文件传输工具-v2.7.39\`
+  （完整版 SHA256 `aa8d6c23...`，轻量版 `3aeaa1e4...`），未现场验收。
+
+---
+
+## 55. 对比阶段并行扫描/排序与差异项 file-id 跳过（2026-12-27，v2.7.40，未现场验收）
+
+- **扫描拓扑**：只有“一侧本地盘、一侧网络盘”才并行扫描（本地/网络资源重叠）；
+  两侧同为 UNC 时串行，因为回环 UNC 4.4M 实测并行扫描从约 18s 退化到 **131s**（SMB 目录列举争用）。
+  原生扫描状态分两个槽，互不覆盖；并行仅在混合拓扑生效。
+- **排序并行**：左右排序各用独立槽位/进度，同时跑；4.4M 实际 UNC：
+  - 无 baseline 计划：**17.75s → 10.99s**；
+  - 本地左端 + UNC 右端混合：**17.82s → 10.64s**；
+  - 已有 baseline 计划：13.15～22.32s（波动较大，至少不慢于此前）。
+- **差异项 file-id 跳过**：只有存在 baseline 差异行（重命名检测候选）时才补 file ID；
+  全为“仅左端新”的 339,594 项不再逐项 `os.stat`。测试同步改为验证无候选时不取 ID。
+- 预计现场 v2.7.38 的 96.884s 对比会下降：扫描重叠约省 9s、排序并行约省 8s、
+  mmap 差异读取约省 26s；但这是按本机拆分推算，**没有现场实测，不能当验收数字**。
+- 复制端 v2.7.39 已把网络盘 worker 提到 24；v2.7.40 未改变复制算法。
+- 全量回归 284 passed / 1 skipped，ruff 通过。
+- v2.7.42 已构建到 `delivery\文件传输工具-v2.7.42\`
+  （完整版 SHA256 `7d1c432b...`，轻量版 `e76475d6...`），未现场验收。
+
+---
+
+## 58. 界面点击/对比完成卡顿（2026-12-27，v2.7.43，未现场验收）
+
+### 58.1 现场 v2.7.41 数据
+
+- 对比 **60.784s**；扫描两端已并行（右端从 1.2s 起与左端交错），排序并行，
+  合并后计划收尾约 5.6s。
+- 同步日志确认 `复制并发：24（网络/跨卷）` 已生效；2,171 项/1,158MB/56.0s =
+  **20.7 MB/s、39 文件/s**。24 worker 下仍约 20MB/s，说明当前 Z: 链路/服务端吞吐是上限。
+- 用户反馈：点击「对比」「同步」会卡一下，对比完成时也会卡几下。
+
+### 58.2 定位与修改
+
+- 对比结果表默认一次加载 **100,000 行**（Web DOM 树），对比完成时 `loadSyncPlan` 逐页拉取并
+  多次重绘 10 万行；新对比时还要先清空旧 10 万行 DOM。浏览器主线程被树渲染占用，表现为点击/
+  对比完成卡顿。
+- v2.7.43：Web 初始只加载 **5,000 行**，一次请求取回（后端单页上限已是 5000），只渲染一次；
+  需要更多时点「加载更多」，每次再加 5000 行。Tk 档原本只按 200 行分页，不受影响。
+- 状态刷新、同步日志、计划摘要的传输量未变；不再让首屏承担 10 万行 DOM。
+
+### 58.3 边界
+
+- 现场仍需验证点击响应与对比完成后的列表显示；本机无浏览器人工计时。
+- 复制 20.7 MB/s 是 24 worker 下的结果，已到链路/服务端瓶颈判断；自动探测可能选择相近档位，
+  不能突破物理带宽。
+- v2.7.43 已构建到 `delivery\文件传输工具-v2.7.43\`
+  （完整版 SHA256 `826eafdc...`，轻量版 `37b50375...`），未现场验收。
+
+---
+
+## 59. Tk 计划表 10 万行与并行排序进度互相覆盖（2026-12-27，v2.7.44，未现场验收）
+
+- 用户截图（Tk 原生窗口）显示“正在排序扫描结果：已处理 4745551 / 4745551”且进度 100%，
+  但右侧排序仍在跑、几秒后才进入 classify。原因：并行排序两个线程都回调同一个 progress，
+  单个 `_progress` 被后到者覆盖；左排序完成时显示左总数 100%，右排序还有 8s。
+  修改：并行排序维护两个 slot 的 (files,total)，对外合并成 `files=sum, total=sum` 再回调；
+  左 4,745,551 + 右 4,419,211 = 9,164,762，左完成只到约 51.8%，右完成才 100%。
+- 用户说的“点击对比/同步卡一下、对比完成那几下卡”发生在 Tk 窗口：Tk 的
+  `_load_all_plan_rows` 在“只看差异”时一次读最多 **100,000 行**并逐行 `Listbox.insert`
+  （Web 的 5,000 行修复覆盖不到 Tk）。v2.7.44 把 Tk 差异上限也改为 **3000 行**
+  （与 Tk 其他分类/提示“上限 3000”一致）；搜索/分类可进一步缩小。
+- 现场 v2.7.43 日志：对比 60.074s（原 96.884s），同步 24 worker 19.9～20.7 MB/s；
+  自动探测选 8 worker（21.6 MB/s）后整批实际 19.9 MB/s/37 文件/s，说明现场 8/24 worker
+  吞吐都在 20MB/s 左右，链路/服务端上限判断进一步成立。
+- 全量回归见下；现场 UI 响应仍待最终确认。
+- v2.7.44 已构建到 `delivery\文件传输工具-v2.7.44\`
+  （完整版 SHA256 `fff6320b...`，轻量版 `7793ed63...`），未现场验收。
+
+---
+
+## 60. FFS 范围锁定与软件内定时同步表单（2026-12-27，v2.7.45）
+
+- 用户确认范围：按 Windows 本地/UNC + FTP/FTPS/SFTP 文件同步功能对齐 FFS；Tk/Web 功能一致、Web 优先；
+  **不做实时同步**；不要求云盘/MTP/macOS/Linux。清单见 `docs/ffs-parity.md`。
+- 同步页「定时…」按钮不再只建默认 02:30 后让用户去另一个页改：
+  - Tk：打开现有 `ScheduleDialog`，初值为当前同步任务已有计划或默认每天 02:30；
+    保存调用同一套 `sched._sched_save`（立即写系统计划任务）。
+  - Web：点击走 `sched_form` 的 `sync_job` 模式，复用现有定时表单（每天/每周/每 N 小时/单次、
+    时间、启停），保存走 `sched_save`；按钮改名为「定时同步…」。
+  - `ScheduleDialog`/表单保存仍由原本地计划任务体系执行 `--run-sync <任务名>`，关窗口仍可跑；
+    用户不需要进入 Windows 任务计划程序。
+- 本轮只做软件内配置闭环，真实到点触发仍需专门端到端验收；FFS 差距清单与优先级落在
+  `docs/ffs-parity.md`，不把未做项写成完成。
+- **真实 Windows 计划任务端到端（2026-12-27 10:37 本机）**：临时任务 `FTPTransferE2E-103657`
+  在 10:37 到点调用 `transfer-e2e.exe --run-sync E2E-Sync`（临时 `FTP_TRANSFER_DATA_DIR`），
+  退出码 **0**，右端得到 `scheduled.dcm`，临时数据目录生成 `sync-E2E-Sync.log`（721 bytes），
+  测试任务随后已删除。证明“Windows 计划任务 → 打包 exe → 无头同步 → 写日志”链路可跑通。
+  测试用直接 `schtasks /Create /SC ONCE`（本机中文系统 `/SD` 需 `yyyy/mm/dd`，而定时表单的
+  单次日期仍按 `MM/DD/YYYY` 展示/清洗，单次任务的日期格式是本轮发现的待修项）。
+- 已修：`config._format_schtasks_date` 用当前用户 locale 的短日期并补零，中文系统
+  `09/20/2026` → `2026/09/20`；真实 `schtasks` 创建单次任务成功；配置/界面仍保存
+  `MM/DD/YYYY` 不改。
+- v2.7.45 已构建到 `delivery\文件传输工具-v2.7.45\`
+  （完整版 SHA256 `d4c680bc...`，轻量版 `e2f2be0b...`），未现场验收。
+
+---
+
+## 61. FFS 版本命名三种方式（2026-12-27，v2.7.46，未现场验收）
+
+- 新增 job 字段 `version_naming`：`time_folder`（默认，兼容原行为）、`time_file`、`replace`；
+  Tk 高级设置与 Web 同步设置均有「版本命名」下拉。
+- 路径规则（`sync_rules.version_rel_path` + 本地原生批次）：
+  - time_folder：`.transfer_versions/<stamp>/<rel>`
+  - time_file：`.transfer_versions/<rel> <stamp>.<ext>`（FFS 形状 `File.txt stamp.txt`）
+  - replace：`.transfer_versions/<rel>`，同路径覆盖；碰撞加 `-1`/`-2`
+- 本地原生覆盖/删除批次、FTP/SFTP 端点、保留两份、清理备份独有都接受同一 naming 参数；
+  默认仍 time_folder，旧任务与旧版本文件不需迁移。
+- `version_keep_days` 仍只自动清理 time_folder 的时间戳文件夹；time_file/replace 的清理策略
+  是后续待做（当前不会误删）。
+- 测试：路径规则、配置默认/非法回落、本地覆盖（time_file/replace）、镜像删除（time_file）
+  全部通过；未在真实 FTP/SFTP 服务器复测。
+- v2.7.46 已构建到 `delivery\文件传输工具-v2.7.46\`
+  （完整版 SHA256 `8463d9c9...`，轻量版 `814482b1...`），未现场验收。
+
+---
+
+## 62. FFS 路径宏与卷标（2026-12-27，v2.7.47，未现场验收）
+
+- `config.expand_local_path` + `LocalEndpoint.__init__` 展开本地/UNC 路径：
+  - FFS 日期/时间宏：`%Date%`、`%Time%`、`%TimeStamp%`、`%Year%`、`%Month%`、
+    `%MonthName%`、`%Day%`、`%Hour%`、`%Min%`、`%Sec%`、`%WeekDay%`、`%WeekDayName%`、`%Week%`
+  - Windows 环境变量：`%TEMP%`、`%USERPROFILE%` 等（配置保存宏原文，对比/执行时展开）
+  - `%csidl_Desktop%` / Documents / Pictures / Music / Videos / Downloads / AppData /
+    LocalAppData / Profile / ProgramFiles / Windows / Favorites
+  - `[卷标]\目录`：按 `GetVolumeInformationW` 查盘符；找不到保留原文交给校验报错
+- `\\?\Volume{GUID}\...` 路径可交给 Windows；未做专门 UI/自动化测试。
+- 测试：环境变量、日期/时间宏、未知宏保留、LocalEndpoint 根展开；全量回归见下。
+- v2.7.47 已构建到 `delivery\文件传输工具-v2.7.47\`
+  （完整版 SHA256 `66e6e22d...`，轻量版 `c47d7362...`），未现场验收。
+
+---
+
+## 63. CLI JSON 输出 + file ID 改名同时改内容（2026-12-27，v2.7.48，未现场验收）
+
+- `sync_cli.run_sync_job` 结束（以及起不来/让路/失败）向 stdout 写一行 JSON：
+  `ok/status/job/exit_code/duration_s` + `RunResult.to_dict()`（计数、字节、错误、时间）。
+  原有日志与退出码不变；计划任务仍可用。
+- 重命名检测：`_match_new` 先按 file ID 匹配，再按大小+mtime；file ID 命中时即使内容也改了
+  也认定为改名。执行 `_rename_follow` 在改名后若两端大小/时间不同，先把目标端刚改名的旧内容
+  版本化，再把源端新内容复制过去，避免基线把不同内容记成已同步。
+- 限制：原生路径的“相同”基线行通常不保存 file ID（之前为性能跳过），所以实际多数用户仍走
+  “大小/mtime + 内容哈希”回退；本机两条 file ID 测试因基线无 ID 被 skip，不能算完整验收。
+- 全量回归 290 passed / 2 skipped；JSON 测试验证了真实 stdout 输出。
+- v2.7.48 已构建到 `delivery\文件传输工具-v2.7.48\`
+  （完整版 SHA256 `a9a4ba8f...`，轻量版 `bacc3932...`），未现场验收。
+
+---
+
+## 64. FFS 删除去向：版本目录 / 回收站 / 永久删除（2026-12-27，v2.7.49）
+
+- 新增 job 字段 `delete_mode`：`version`（默认）/`recycle`/`permanent`；Tk 高级设置与 Web
+  同步设置均有「旧文件去向」下拉。
+- `version` 保持旧版/覆盖前先移入版本目录；`permanent` 直接删旧文件（不可恢复）；
+  `recycle` 在本地固定/可移动盘通过 `SHFileOperationW(FOF_ALLOWUNDO)` 送入 Windows 回收站。
+  UNC、FTP、SFTP 或回收站调用失败时**回退版本目录**（数据不丢）；永久删除同样作用于
+  UNC/FTP/SFTP 的 `delete_rel`。
+- 原生覆盖/删除批次新增 `mode` 参数（shell32 链接）；Python 端点走 `_dispose_endpoint`；
+  保留两份、清理备份独有、改名同时改内容也遵循同一去向。
+- 测试：永久删除覆盖/镜像删除、回收站覆盖（本机回收站可用时）、配置默认/非法回落、版本命名
+  仍通过；全量回归见下。**回收站仅本机实测，未在真实 UNC/FTP/SFTP 目标复测。**
+- v2.7.49 已构建到 `delivery\文件传输工具-v2.7.49\`
+  （完整版 SHA256 `38a4a2ed...`，轻量版 `6c96b0aa...`），未现场验收。
+
+---
+
+## 65. SFTP 压缩选项与多连接现状（2026-12-27，v2.7.50，未现场验收）
+
+- SFTP 配置新增 `compress`（默认 false）；`_clean_profile` 清洗、Tk `FTPSettingsDialog`
+  与 Web profile 表单均可勾选「SFTP 启用压缩（FTP 忽略）」；SftpEndpoint 连接时传
+  `paramiko.connect(..., compress=True)`。
+- 多连接：SftpEndpoint 已经是 thread-local 连接（`_tls.sftp`，`_conns` 记录并统一关闭），
+  扫描/复制 worker 各自建连接；本次没有改连接数上限。
+- 测试：配置默认/True、fake SSHClient 收到 `compress=True`、原有 SFTP/FTP/FTPS 测试全过。
+- 真实 SFTP 服务器的压缩吞吐与断线重连仍需现场验证；不能仅凭参数传递宣称提速。
+- v2.7.50 已构建到 `delivery\文件传输工具-v2.7.50\`
+  （完整版 SHA256 `061e4843...`，轻量版 `8d3a4872...`），未现场验收。
+
+---
+
+## 66. 原文件传输页本地复制端到端回归（2026-12-27，v2.7.50）
+
+- 目的：验证同步模块/共享改动没有破坏原「文件传输」页的无头执行和本地复制。
+- 临时数据目录 `D:\AI\99-temp\orig-transfer-e2e`，不碰用户现有配置；创建一个
+  `kind` 为传输（非 sync）的临时定时任务 `E2E-Orig`，参数只用原传输页白名单
+  （source_path/dest_path/transfer_mode=copy/thread_count=1 等）。
+- 用 v2.7.50 打包 exe 执行 `--run-task E2E-Orig`：
+  - 退出码 **0**
+  - 右端 `orig.dcm` 内容 = `ORIGINAL-TRANSFER-OK`
+  - 日志：`已套用 3 项任务参数`、`传输完成：复制 1 个，跳过 0 个`、`失败 0 个`
+- 结论：原传输页的无头本地复制链路可用；FTP/FTPS/SFTP、续传、失败重试仍需各自
+  的现场/定向回归，不能把这一条当成原功能全部验收。
+
+---
+
+## 67. FFS 每目录对本地过滤（2026-12-27，v2.7.51，未现场验收）
+
+- 目录对新增 `include_patterns` / `exclude_patterns`；Tk 目录对对话框和 Web 目录对表单
+  都有「本对包含 / 本对排除」。
+- 语义：全局 include 与本对 include 都必须满足（AND）；全局 exclude 或本对 exclude 任一命中
+  即排除；扩展名/大小/年龄仍用任务级设置。
+- Python 扫描用 `passes_filter` 的 pair_include/pair_exclude；原生流式合并把两组列表传给
+  `merge_plan`，C++ 同样执行 AND/OR 语义；旧的仅任务级过滤任务不受影响。
+- 测试：规则组合、配置清洗、本地原生流式同步（全局 `*.dcm` + 本对 `a*`，只复制 a.dcm）。
+- v2.7.51 已构建到 `delivery\文件传输工具-v2.7.51\`
+  （完整版 SHA256 `b32ff507...`，轻量版 `af85441a...`），未现场验收。
+
+---
+
+## 68. FFS VerifyCopiedFiles（复制后二进制校验）（2026-12-27，v2.7.52，未现场验收）
+
+- 新增 job 字段 `verify_copied_files`（默认 false）；Tk 高级设置与 Web 同步设置均有
+  「复制后二进制校验（VerifyCopiedFiles，耗时翻倍）」。
+- 标准复制/覆盖完成后：对源、目标重新读文件做 SHA-256（`left.hash_file/right.hash_file`），
+  不一致抛 `复制后二进制校验失败`，该条记失败、不写基线；本地原生批量复制与
+  Python/FTP/SFTP 复制路径均接入。
+- 代价：多读一遍源和目标（FFS 手册也说明可能翻倍复制时间），默认关闭。
+- 未接入：日期副本（copy_dated）、双向保留两份的副本校验；这些仍待后续核对/补。
+- 测试：成功复制（校验通过）、人为让目标哈希不一致（失败且 copied=0）；配置默认/True。
+- v2.7.52 已构建到 `delivery\文件传输工具-v2.7.52\`
+  （完整版 SHA256 `c3d3c494...`，轻量版 `957f23b8...`），未现场验收。
+
+### 68.1 v2.7.53 补齐日期副本/保留两份校验
+
+- `_verify_pair` 支持左右不同相对路径：日期副本按“左源 rel ↔ 右日期文件名”比对，保留两份
+  对原名与 conflict 副本分别比对；普通复制仍用同 rel。
+- 测试新增日期副本 verify 通过；v2.7.53 全量回归见下。
+- v2.7.53 已构建到 `delivery\文件传输工具-v2.7.53\`
+  （完整版 SHA256 `a4995c54...`，轻量版 `088a4c01...`），未现场验收。
+
+---
+
+## 70. FFS Detect Moved Files：file ID 基线采集（2026-12-27，v2.7.54，未现场验收）
+
+- 新增 job `detect_moves`（默认 false）；Tk 高级设置/Web 同步设置可勾选「检测移动文件
+  （保存 file ID 到基线，需下次对比才生效）」。
+- 勾选后，在本次同步写完相同行基线后，`_fill_equal_file_ids` 对本地非 UNC 的相同行补
+  l/r file ID（逐文件 os.stat；4.4M 会额外耗时，默认关闭）；file ID 保存到 sync_state。
+- 下次对比 `_match_new` 优先按 file ID 匹配；改名同时改内容时走 `_rename_follow` 的
+  版本化+复制新内容路径。FTP/SFTP/UNC 无可稳定 file ID，继续走“大小/mtime+内容哈希”回退。
+- 测试：首次同步后相同行确有 l/r file ID；改名并改内容后下一次对比识别为 rename，
+  右端得到新内容、旧内容进版本目录；配置默认/True。
+- v2.7.54 已构建到 `delivery\文件传输工具-v2.7.54\`
+  （完整版 SHA256 `65164014...`，轻量版 `a4d61e96...`），未现场验收。
+
+---
+
+## 71. FFS 符号链接 Follow（2026-12-27，v2.7.55，未现场验收）
+
+- 新增 job `symlink_mode`：`skip`（默认，保持原行为）/`follow`；Tk 高级设置与 Web 同步
+  设置均可选「跟随链接目标」。`As link` 仍缺。
+- `follow` 时本地端点 `follow_symlinks=True`：`stat/fill_file_id` 跟随目标；Python 扫描
+  处理符号链接/junction：链接到文件按目标文件、链接到目录则遍历；用 `(st_dev,st_ino)`
+  记录已访问目录防回环。
+- 本地↔本地 follow 走 Python 枚举写原生扫描二进制 → 原生排序/合并/分类仍复用；默认 skip
+  仍走 C++ 原生扫描，不影响大库性能。`_copy_local_to_local`/`_copy_explicit`/`_copy_within_endpoint`
+  的 `shutil.copy2` 也按 follow 设置。
+- 测试：junction 指向外部目录 + 回指源根的环路，follow 模式只复制目标文件且不递归；
+  默认 skip 仍跳过；本机无文件 symlink 创建权限，文件符号链接未实测。
+- v2.7.55 已构建到 `delivery\文件传输工具-v2.7.55\`
+  （完整版 SHA256 `79e4970a...`，轻量版 `59362559...`），未现场验收。
+
+---
+
+## 72. FFS RunWithBackgroundPriority（2026-12-27，v2.7.56，未现场验收）
+
+- 新增 job `background_priority`（默认 false）；Tk 高级设置/Web 同步设置可勾选
+  「后台低优先级运行（RunWithBackgroundPriority）」。
+- `build_plan`/`execute` 外层包装：勾选时调用 `SetPriorityClass(GetCurrentProcess(),
+  BELOW_NORMAL_PRIORITY_CLASS=0x4000)`，finally 恢复之前的优先级；不改变任务语义。
+- 修正 64 位下 `GetCurrentProcess` 句柄需 `restype=c_void_p`，否则伪句柄 -1 会被截断。
+- 测试：真实 Windows 优先级设置/恢复；wrapper 在 plan/execute 期间设置并恢复。
+- v2.7.56 已构建到 `delivery\文件传输工具-v2.7.56\`
+  （完整版 SHA256 `80bb80ce...`，轻量版 `2b18921e...`），未现场验收。
+
+---
+
+## 73. FFS 自定义版本目录名（2026-12-27，v2.7.57，未现场验收）
+
+- 新增 job `version_dir`（默认 `.transfer_versions`）；Tk 高级设置/Web 同步设置可填
+  「版本目录名」。校验为单层相对目录名：不含 `\ / : * ? " < > |`、不能是 `.`/`..`，
+  非法回落默认。
+- 各端 Local/FTP/SFTP 端点有独立 `version_dir`；扫描保留名检查（Python 扫描、`_scan_chunk`、
+  FTP/SFTP 扫描、原生 scan_local）都使用端点自己的版本目录，避免自定义版本目录被再次扫描。
+- Python 端点 `move_to_version`、`_purge_endpoint_versions` 与原生批次（`version_target`/
+  `version_rel`/`dispose_file`/三个 batch）都带 `version_dir` 参数；默认值保持旧行为。
+- 测试：自定义 `.my_versions` 覆盖后旧文件确实进入右端 `.my_versions`、默认版本目录为空；
+  默认/非法回落配置测试。
+- 限制：不支持嵌套/绝对路径/宏版本目录，仍是每端各一份（FFS 是 job 级版本根）；
+  后续如需完整 FFS 版本根路径需再改。
+- v2.7.57 已构建到 `delivery\文件传输工具-v2.7.57\`
+  （完整版 SHA256 `2920eee8...`，轻量版 `a68f715f...`），未现场验收。
+
+---
+
+## 74. FTP/SFTP 连接测试按钮（2026-12-27，v2.7.58，未现场验收）
+
+- 原配置对话框只有一个「测试连接」，实际只测 FTP/FTPS；SFTP 配置（端口 22）点了会按 FTP
+  去连，容易误判。现在 Tk/Web 配置表单都分成「测试 FTP」「测试 SFTP」两个按钮。
+- `WebBridge.sftp_test`：连接 SFTP、列 remote_dir，传压缩选项；Web 新增 `/api/sftp/test`。
+  Tk `FTPSettingsDialog._test_sftp` 使用同一套 SftpEndpoint。
+- 测试：fake paramiko 下 WebBridge.sftp_test 返回 ok；SFTP 压缩参数仍传递。
+- v2.7.58 已构建到 `delivery\文件传输工具-v2.7.58\`
+  （完整版 SHA256 `11382747...`，轻量版 `12768bd1...`），未现场验收。
+
+---
+
+## 75. FFS 批处理错误策略 Cancel / 忽略继续（2026-12-27，v2.7.59，未现场验收）
+
+- 新增 job `cancel_on_error`（默认 false）：false = 忽略错误继续；true = 首个错误后停止新任务。
+  Tk 高级设置/Web 同步设置可勾选「遇到第一个错误就停止（Cancel；默认忽略继续）」。
+- `execute` 的 `_fail` 在 cancel_on_error 时置 `stopped=True`；`_run_serial` 每项前检查 stopped，
+  Python 并行结果循环也停止应用后续结果；原生批量/删除循环在下一个 5000 项块前检查 stopped。
+- 限制（best-effort）：已经提交给原生批量/线程池的当前块仍可能继续执行，不能保证“引擎级瞬时
+  取消正在复制的那几个文件”；真正停止后已完成项保留、未开始项待继续。无头任务本身不弹窗。
+- 测试：两条本地复制、强制 Python serial 路径，第一条注入失败后第二条不复制；
+  配置默认/True。
+- v2.7.59 已构建到 `delivery\文件传输工具-v2.7.59\`
+  （完整版 SHA256 `02f0672b...`，轻量版 `57dcf38f...`），未现场验收。
+
+---
+
+## 76. 版本目录名支持 FFS 日期宏（2026-12-27，v2.7.60，未现场验收）
+
+- `config.expand_version_dir` 只展开 FFS 日期/时间宏（`%Date%`、`%Year%`、`%Month%`、`%Day%`
+  等），不展开环境变量/路径宏；`_plan_pair`/`execute`/清理建立端点时使用展开后的版本目录名。
+- 示例：`version_dir=Rev_%Year%` → 右端 `Rev_2026/...`；配置仍保存宏原文。
+- 限制：仍只支持单层目录名；嵌套/绝对路径/环境变量宏不展开。
+- 测试：版本目录名展开只影响日期宏、环境变量保持原文；本地覆盖后旧文件进入 `Rev_YYYY`。
+- v2.7.60 已构建到 `delivery\文件传输工具-v2.7.60\`
+  （完整版 SHA256 `9907fa6e...`，轻量版 `1e18ae87...`），未现场验收。
+
+---
+
+## 77. FFS 符号链接 As link（2026-12-27，v2.7.61，未现场验收）
+
+- `symlink_mode=as_link`（本地/UNC）：
+  - 扫描把符号链接/junction 作为 precision=`link` 的条目，size=链接目标字符串长度，
+    mtime 固定 0（避免链接对象创建时间不同导致每次重传；同长度不同目标暂识别不出）。
+  - 本地↔本地 as_link 不走原生扫描/复制：`_plan_pair` 走 Python 扫描 + `_build_pair_items`；
+    复制走 `_copy_local_to_local`，junction 用 `cmd mklink /J`，其他用 `os.symlink`。
+  - `LocalEndpoint.stat` 对链接返回 link Entry；`delete_rel` 对 as_link junction 用 os.rmdir；
+  - 默认 skip 仍走原生 C++，follow 仍走 follow 路径。
+- 测试：junction 指向外部目录，as_link 后右端是 junction（不是内容目录），目标文件可读；
+  再次对比为 equal；默认 skip/follow 原测试继续通过。
+- 限制：文件 symlink 本机无权限未实测；FTP/SFTP 无链接语义；as_link 覆盖/删除 junction
+  的版本移动、复杂冲突待补。
+- v2.7.61 已构建到 `delivery\文件传输工具-v2.7.61\`
+  （完整版 SHA256 `d7655b1e...`，轻量版 `172a4dab...`），未现场验收。
+
+### 77.1 v2.7.62 as_link 覆盖/删除链路
+
+- as_link 模式跳过原生 prepare_overwrite/move_to_version 删除批次，统一走 Python `_run_item`：
+  `_dispose_endpoint` 用 os.replace 移动 junction 到版本目录（实测可行），`_copy_payload` 再创建
+  新链接；删除 junction 走 `delete_rel` 的 os.rmdir。
+- 测试：左右不同目标 junction 覆盖后右端指向左目标、目标内容正确；镜像删除额外 junction 成功。
+- 日期副本/保留两份的 as_link 链路仍未覆盖。
+- v2.7.62 已构建到 `delivery\文件传输工具-v2.7.62\`
+  （完整版 SHA256 `5b02a33b...`，轻量版 `45d6a680...`），未现场验收。
+
+### 77.2 v2.7.63 as_link 日期副本/保留两份
+
+- `_copy_explicit` 与 `_copy_within_endpoint` 对 as_link 链接对象改为创建链接，不复制目标内容；
+  `_copy_dated_item` 加 VerifyCopiedFiles 校验。
+- 双向冲突「保留两份」已实测：左右不同目标 junction，选择 both 后右端原名指向左目标、
+  right conflict 副本指向右目标，左端也得到右目标 junction。
+- as_link 的日期副本（backup 右端较新）未覆盖；链接 mtime 固定 0，右端较新分类不会出现。
+- v2.7.63 已构建到 `delivery\文件传输工具-v2.7.63\`
+  （完整版 SHA256 `deec4125...`，轻量版 `bc5ad3ec...`），未现场验收。
+
+---
+
+## 78. FFS LockDirectoriesDuringSync（2026-12-27，v2.7.64，未现场验收）
+
+- 新增 job `lock_directories`（默认 false）；Tk 高级设置/Web 同步设置可勾选
+  「同步时锁住目录（LockDirectoriesDuringSync，仅本地/UNC 根）」。
+- `_acquire_local_locks` 对本次 endpoints 的所有本地/UNC root 排序后加 Windows
+  `msvcrt.locking(LK_NBLCK)` 锁，锁文件 `<root>/. __transfer_tmp__lock`（SCANNER 跳过前缀）；
+  第二个持有者抛 `SyncError("目录正在被另一个同步使用...")`。`finally` 中解锁关闭，
+  进程异常退出由 OS 释放。
+- 接入 `_execute_impl` 与清理备份独有（`finally` 释放）；FTP/SFTP 端点没有本地根，不加锁。
+- 测试：同一 endpoints 第二把锁抛错；释放后连续两次 `lock_directories=True` 同步成功，
+  左端锁文件存在。
+- 默认 false（FFS 默认 true）：避免首次升级在只读共享/特殊目录上改变行为；可按需勾选。
+- v2.7.64 已构建到 `delivery\文件传输工具-v2.7.64\`
+  （完整版 SHA256 `13a51e7e...`，轻量版 `0ab169bf...`），未现场验收。
+
+---
+
+## 79. 原传输页 FTP 定时任务 source_type bug 修复（2026-12-27，v2.7.65）
+
+- 现象：原「文件传输」定时任务参数没有 `source_type`/`dest_type`，无头 FTP 任务恢复后
+  source_type 仍是默认 local → 预检报“无法访问源路径 ftp://... 文件名语法不正确”。
+- 修复：`sched_tab._collect_task_params` 增加 `source_type`/`dest_type`；
+  `app_bootstrapper._apply_ux_state_dict` 白名单接受
+  source_type∈(local,ftp,share)、dest_type∈(local,ftp)。
+- 端到端验证：临时 pyftpdlib + 原无头 `--run-task E2E-OrigFTP` 下载 1 文件成功，
+  rc=0、dest a.dcm=ORIG-FTP-OK、日志“复制 1 个，跳过 0 个，失败 0 个”。
+- 测试：`test_original_transfer_params.py` 校验参数包含 source_type/dest_type。
+- 现有旧计划任务没有这两个字段时仍默认 local；需要 FTP 的旧任务需重新保存一次。
+- v2.7.65 已构建到 `delivery\文件传输工具-v2.7.65\`
+  （完整版 SHA256 `2ee2ff25...`，轻量版 `cf08ff1f...`），未现场验收。
+
+---
+
+## 80. FFS 自定义规则按数据库变化检测（2026-12-27，v2.7.66，未现场验收）
+
+- 新增 job `custom_use_changes`（默认 false）；Tk/Web 同步设置可勾选「自定义规则按数据库
+  检测到的变化（需先有基线；自定义模式生效）」。
+- `_apply_change_rules` 用基线行对比当前项：左右 created/updated/deleted；
+  - 左更新 → left_newer 桶；右更新 → right_newer 桶；
+  - 两端都变/都新建 → conflict 桶；
+  - 左新建或右删除 → left_only 桶；右新建或左删除 → right_only 桶；
+  - 沿用现有 5 桶 custom_rules 动作；删除动作仍受 allow_delete 门控。
+- 原生流式计划（`_plan_pair_native_stream`）与 Python `_plan_pair` 都调用；
+  非原生本地流式兜底未接入。
+- 测试：基线后右端内容改但 mtime 更旧（按时间会判 left_newer），custom_use_changes
+  应判右端 updated → right_newer 桶并执行 copy_r2l。
+- 限制：不能把“新建 vs 删除”拆成独立规则，仍是 5 桶；FFS 完整 change-rule 表更细。
+- v2.7.66 已构建到 `delivery\文件传输工具-v2.7.66\`
+  （完整版 SHA256 `9d96ff02...`，轻量版 `9b04697e...`），未现场验收。
+
+---
+
+## 81. FFS 过滤语法补齐（2026-12-27，v2.7.67，未现场验收）
+
+- `parse_patterns`：支持 `|` / 换行 / 逗号 / 分号分隔；前导 `/` 或 `\` 去掉；
+  结尾 `:` 去掉（仅文件，扫描时本来只过滤文件）；结尾 `/` 转成 `/*`（匹配目录下文件）。
+  `?*` 由 fnmatch/原生 wildcard 支持。
+- 例：`\SubFolder\ | *.tmp: | *temp* | \file.txt` → `subfolder/*, *.tmp, *temp*, file.txt`；
+  `*:` → `*`。
+- 原生 merge_plan 与 Python passes_filter 使用同一转换结果，所以两边一致。
+- 测试：语法解析、include/exclude 组合、本地原生流式（include `*:`、exclude `\cache\ | *.tmp:`）
+  只复制 a.dcm。
+- 限制：目录过滤未接入 `dirs_to_create`（`*:` 不保证不建空目录），FFS 的目录匹配语义仍部分。
+- v2.7.67 已构建到 `delivery\文件传输工具-v2.7.67\`
+  （完整版 SHA256 `c70c09d3...`，轻量版 `0c2c3f61...`），未现场验收。
+
+---
+
+## 82. 版本目录支持嵌套相对路径（2026-12-27，v2.7.68，未现场验收）
+
+- `version_dir` 现在可填相对路径 `Revisions/2026`（`\` 会归一 `/`），拒绝绝对路径、
+  `.`/`..`、驱动器/非法字符；默认仍是 `.transfer_versions`。
+- 端点新增 `version_skip` = version_dir 的第一段。Python 扫描/原生 scan_local/
+  `_scan_chunk` 的保留名检查都用顶层名；版本根用完整 version_dir。因此
+  `Revisions/2026` 整个 Revisions 顶层不会被扫描回来。
+- 清理版本仍按完整 version_dir 列时间戳子目录。
+- 测试：`Revisions/2026` 旧文件进入该嵌套目录；随后对比为 equal。
+- 仍不支持绝对路径/盘符/环境变量宏；日期宏仍可用。
+- v2.7.68 已构建到 `delivery\文件传输工具-v2.7.68\`
+  （完整版 SHA256 `c40276ed...`，轻量版 `ac162753...`），未现场验收。
+
+---
+
+## 56. 对比后列表 10 秒空白与 Z: 盘拓扑判定（2026-12-27，v2.7.41，未现场验收）
+
+### 56.1 现场 v2.7.40 日志
+
+- 对比 **61.788s**（原 v2.7.38 96.884s）：
+  - 左端扫描 10.2s、右端扫描约 15s、排序并行（首尾 35.5s/43.3s）、合并分类约 12.5s、
+    合并后计划收尾约 **5.9s**（原 32.8s）。对比已低于此前 FFS 的 66s 现场对照。
+- 但右端扫描仍从 19.6s 才开始，且同步 1725 项/876.7MB/45.554s = **19.2 MB/s、38 文件/s**；
+  说明 `Z:` 未被 `GetDriveTypeW==DRIVE_REMOTE` 识别为远程盘，混合扫描并行和 24 worker 没生效。
+- 对比完成后界面显示“当前显示 0 项 / 没有差异项”约 10 秒：Web `loadSyncPlan` 串行拉
+  100 次 × 1000 行，全部拉完才一次性 `syncPlan.rows = rows; renderSyncPlan()`。
+
+### 56.2 修改
+
+1. **计划列表首屏立即可见**：每次拉 5000 行；第一块到达即赋值 `rows` 并重绘，此后每
+   5000 行增量重绘；后端 `SyncPlan.page` 单页上限 1000→5000。10 万行从 100 次串行请求降为
+   20 次，且不再等全量完成才显示。
+2. **拓扑按卷判定**：除 `fs_remote` 外，左右端本地根盘符不同也视为跨卷；
+   - 扫描并行条件：不是“两侧同为 UNC”且不是“同一卷”；
+   - 复制 worker：任一 `fs_remote` 或跨卷即 **24**，否则 8～16；
+   - 同步开始写一行 `复制并发：N（网络/跨卷|本地）`，下轮日志可直接核对。
+3. 现场 `Z:` 即使在 Windows API 上是 FIXED，只要与左端 `D:` 不同卷，现在也会走并行扫描/24 worker。
+
+### 56.3 仍未确认
+
+- 计划列表首屏耗时需现场刷新页面/重对比确认；本机无浏览器人工计时。
+- `Z:` 实际链路/服务端吞吐上限仍不能从本机推断；v2.7.40 的 19.2MB/s 是 8 worker 路径的数据。
+- 仍未现场验收。
+- v2.7.41 已构建到 `delivery\文件传输工具-v2.7.41\`
+  （完整版 SHA256 `5f739909...`，轻量版 `17edfbd0...`），未现场验收。
+
+---
+
+## 57. 复制并发自动探测（2026-12-27，v2.7.42，未现场验收）
+
+- 软件不能替服务器打开 SMB Multichannel/压缩，这两项由 Windows/服务端透明生效。
+  软件能做的是：在**当前真实链路**上测不同并发档，自动选最快档。
+- `_tune_copy_workers`：从待复制项中跨步抽取最多 32 个文件（单文件≤8MB、样本总计≤16MB），
+  先顺序读一遍消除源缓存偏差，再分别用 8/16/24/32 worker（本地盘 4/8/16）复制到目标根下
+  以 `SYNC_TMP_TAG` 开头的临时探测目录；逐文件删除、逐空目录移除，不进入计划/基线。
+  样本少于 8 个或不足 8MB 时跳过探测，直接用默认并发。
+- 每次探测和最终选择写入运行日志：
+  `复制探测：24 worker 140.4 MB/s` / `复制探测选择：24 worker（140.4 MB/s）`。
+- 回环 SMB、2000×512KB 实测：8=114.4、16=82.2、24=140.4、32=93.1 MB/s，
+  自动选 24，整批执行 13.52s。
+- 不自动改用 Robocopy/rclone/FastCopy：本机同数据回环实测 Robocopy /MT:8 66.1、
+  /MT:32 42.5、/MT:32 /J 27.2 MB/s，均低于当前原生 24 worker 96.9 MB/s；
+  且 Robocopy 不能表达覆盖版本化、日期副本、逐项基线与取消语义；FastCopy 闭源不可内嵌。
+- SMB 侧仍值得现场查 `Get-SmbConnection` / `Get-SmbMultichannelConnection`：
+  多条 SMB 通道/多网卡时系统会自动聚合，自动探测会按实际吞吐选 worker；
+  单条 1GbE 时物理上限仍在，软件无法突破。
+- 全量回归 284 passed / 1 skipped，ruff 通过。
+
+---
+
+## 83. `*:` 等 file-only include 不创建空目录（2026-12-27，v2.7.69）
+
+- FFS 的 `*:` 表示匹配所有文件但不匹配文件夹。`build_filter` 检测所有 include token
+  是否都以 `:` 结尾，设置 `no_empty_dirs=True`；原生流式/Python 大型计划/`_build_pair_items`
+  的 `dirs_to_create` 在该标志下为空。
+- 仍会为实际复制文件创建必需父目录（复制路径自己 ensure parent）。
+- 测试：源端 empty 空目录 + include `*:` 后右端不出现 empty；原本 a.dcm/cache/b.dcm/x.tmp
+  过滤测试保持。
+- 限制：仅靠 exclude 目录模式（如 `\cache\`）仍未用于 dirs_to_create；会为空目录创建留边。
+- v2.7.69 已构建到 `delivery\文件传输工具-v2.7.69\`
+  （完整版 SHA256 `089a38da...`，轻量版 `67b8f59c...`），未现场验收。
+
+---
+
+## 84. exclude 目录模式用于 dirs_to_create（2026-12-27，v2.7.70）
+
+- `build_filter` 新增 `exclude_dirs`：原始 exclude token 结尾 `/` 或 `\` 的目录模式，
+  归一化为不含尾部斜杠的模式。`R.dir_excluded(rel_dir, flt)` 用 fnmatch 检查目录及其
+  祖先是否命中。
+- 原生流式计划、大型 Python 计划、内存计划的 `dirs_to_create` 都跳过被 exclude 目录模式
+  命中的目录；实际文件过滤/排除逻辑不变。
+- 测试：源端 `cache` 目录（文件被排除）+ include `*:`，同步后右端连 `cache` 空目录也不建。
+- 限制：include 目录模式对空目录的语义仍未完整对齐；只处理 exclude 的目录提示。
+- v2.7.70 已构建到 `delivery\文件传输工具-v2.7.70\`
+  （完整版 SHA256 `267ce063...`，轻量版 `896393bc...`），未现场验收。
+
+---
+
+## 85. include 目录模式限定空目录范围（2026-12-27，v2.7.71）
+
+- `build_filter` 记录 `include_dirs`（include token 结尾 `/` 或 `\` 的目录模式）；
+  `R.dir_included(rel_dir, flt)`：若存在显式 include 目录模式，只有目录及其后代命中其中
+  一个模式才允许进入 `dirs_to_create`。
+- 三种 dirs_to_create 计算都加 `R.dir_included` 检查，与 `dir_excluded` 同时生效。
+- 测试：源端 `included/empty` 空目录和 `other` 空目录，include `\included\`：
+  右端创建 included/empty，不创建 other。
+- 限制：未显式带 `:`/`/` 的宽通配符对目录的隐含匹配仍未完整模拟。
+- v2.7.71 已构建到 `delivery\文件传输工具-v2.7.71\`
+  （完整版 SHA256 `bef1d35f...`，轻量版 `8936e52d...`），未现场验收。
+
+---
+
+## 86. 真实 paramiko SFTP 临时服务器验收（2026-12-27，v2.7.71）
+
+- 为验证 SftpEndpoint（此前主要是 fake SSHClient），在 `D:\AI\99-temp\sftp-server-deps`
+  临时安装 `sftpserver 0.3`（不进正式 requirements），用 paramiko RSA 主机密钥 + `StubServer`/
+  `StubSFTPServer` 起本机真实 SFTP 服务器，测试脚本临时设置 ROOT。
+- 上传（本地→SFTP backup）：build_plan 生成 copy_l2r，execute done、copied=1、failed=0，
+  remote `backup/a.dcm` 内容 `REAL-SFTP-OK`；profile `compress=True`。
+- 下载（two-way，SFTP→本地）：copy_r2l 2 项（a.dcm、b.dcm）成功，本地内容分别为
+  `REAL-SFTP-OK` / `FROM-SFTP`。
+- 说明：临时服务器是真实 SSH/SFTP 协议栈，不是医院现场服务器；网络延迟/权限/并发限制仍
+  需要现场验证。测试依赖只在 99-temp，不影响正式安装包。
+
+---
+
+## 87. 同步任务文件 CLI `--run-sync-file`（2026-12-27，v2.7.72，未现场验收）
+
+- `sync_cli.parse_run_sync_file_arg` / `run_sync_file`：
+  - 输入 JSON 可以是单个 job 对象，也可以是命名任务库 `{jobs:[...], active:...}`（选 active，
+    没有则首个）；
+  - 先 `config._clean_sync_job` 清洗，必须有 pairs；
+  - 调 `run_sync_job(name, job_override=job, record_schedule=False)`，不写定时任务记录；
+  - 输出与 `--run-sync` 相同的 JSON 结果行和退出码。
+- `web_app.py` / `file_transfer.py` 无头入口都在 `--run-task` 之前识别 `--run-sync-file`。
+- 测试：解析参数；单 job JSON 文件实际复制 a.dcm、rc=0、JSON copied=1。
+- 说明：这是本项目 JSON 任务文件，不兼容 FFS `.ffs_batch` XML 格式；命名任务仍可用
+  `--run-sync <名字>`。
+- v2.7.72 已构建到 `delivery\文件传输工具-v2.7.72\`
+  （完整版 SHA256 `72392334...`，轻量版 `bcf67330...`），未现场验收。
+
+---
+
+## 88. 真实 FTPS 临时服务器验收（2026-12-27，v2.7.72）
+
+- 在 `D:\AI\99-temp\ftps-deps` 临时装 pyOpenSSL（不进正式依赖）；用 cryptography 生成自签
+  证书 + RSA key，pyftpdlib `TLS_FTPHandler` 起本机 FTPS（控制/数据通道均强制 TLS）。
+- profile：`tls_mode=explicit`、`allow_selfsigned=True`；测试同步上传/下载：
+  - 上传 a.dcm → done copied=1，remote 内容 REAL-FTPS-OK；
+  - two-way 下载 b.dcm → done copied=1，本地 FTPS-DOWN；a.dcm equal。
+- 说明：真实 TLS 协议栈+证书握手已验证；未覆盖 implicit FTPS 与真实医院服务器。
+
+---
+
+## 89. 原传输页 FTPS 配置丢 tls_mode bug 修复（2026-12-27，v2.7.73）
+
+- 现象：临时强制 TLS 的 FTPS 服务器下，原无头 `--run-task` 报
+  `550 SSL/TLS required on the control channel`，日志显示以明文连接。
+- 原因：`transfer_form.TransferForm._apply_active_profile` 从 profile 复制时只取
+  `host/port/user/password/remote_dir`，丢掉 `tls_mode` 和 `allow_selfsigned`；
+  `ftp_source_config` 永远没有 TLS 参数，`FTPHelper` 按 none 连接。
+- 修复：`stripped` 增加 `tls_mode`、`allow_selfsigned`。
+- 验证：临时 pyOpenSSL+pyftpdlib TLS_FTPHandler（控制/数据强制 TLS、自签证书），
+  原 `file_transfer.py --run-task E2E-OrigFTPS`：rc=0，dest a.dcm=ORIG-FTPS-OK，
+  日志复制 1/跳过 0/失败 0。新增单测检查 `_apply_active_profile` 保留 TLS 字段。
+- 说明：原传输页没有 SFTP；断点续传/失败重试仍待定向回归。
+- v2.7.73 已构建到 `delivery\文件传输工具-v2.7.73\`
+  （完整版 SHA256 `419f4463...`，轻量版 `f6d605a9...`），未现场验收。
+
+---
+
+## 90. 原传输页本地断点续传 worker 线程日志 bug 修复（2026-12-27，v2.7.74）
+
+- 现象：预置 5MB 源、2MB `.part` 和续传上下文后，无头 `--run-task` 失败：
+  `失败跳过: ... - _update_log 必须在主线程调用`，目标未生成。
+- 原因：`_atomic_write_local` 的续传分支在 worker 线程直接调 `self._ui._update_log`；
+  主线程守卫抛异常。
+- 修复：改为 `self._ui._threadsafe_log`。
+- 验证：同一现场重跑 rc=0，日志 `[续传] a.dcm 上次已写 40.0%，从断点接着写`，
+  目标 5MB 源内容一致、.part 清理；新增单测让 `_update_log` 抛错并检查 threadsafe 日志。
+- 仍缺：失败重试定向回归。
+- v2.7.74 已构建到 `delivery\文件传输工具-v2.7.74\`
+  （完整版 SHA256 `877a3a31...`，轻量版 `b5075c90...`），未现场验收。
+
+---
+
+## 91. 原传输页失败后重跑验证（2026-12-27，v2.7.74）
+
+- 临时源目录 a.dcm、b.dcm；用 Win32 CreateFileW share=0 独占锁 b.dcm，跑无头
+  `--run-task E2E-FailRetry`：rc=1、a 复制成功、b 失败（WinError 32）、失败 1。
+- 释放锁后跑同一任务：rc=0、复制 1（b.dcm=B-LOCKED）、跳过 1（a.dcm 已成功）、失败 0。
+- 说明：这是“失败后重跑”恢复，不是界面「重传失败」按钮的定向测试；UI 按钮仍待验证。
+- 测试产生的两个 transfer_failed_*.log 已从项目根清理；数据保留在 99-temp。
+
+---
+
+## 92. 打包 exe v2.7.74 最终链路抽检（2026-12-27）
+
+- 用 `dist\文件传输工具.exe`（VersionInfo 2.7.74）跑原传输页 FTPS：
+  临时强制 TLS 服务器 + `--run-task E2E-orig-ftps-exe`，rc=0，dest a.dcm=EXE-FTPS-OK。
+- 同一 exe 跑 `--run-sync-file job.json`：rc=0，JSON copied=1、bytes=13、failed=0，
+  右端 s.dcm=SYNC-FILE-EXE。
+- 说明：验证的是打包产物，不只是源码；临时 FTPS 服务器仍非医院现场。
+
+---
+
+## 93. Web 重传失败按钮定向验证（2026-12-27，v2.7.74）
+
+- 临时数据目录写 UX state（本地 src→dst，2 文件），启动 `web_app.py --port 52999 --no-browser`。
+- 独占锁 b.dcm，`/api/invoke {"action":"click","target":"start_btn"}`：
+  a.dcm 成功、b.dcm 失败。
+- 释放锁后 `/api/invoke ... retry_btn`：b.dcm 补传成功，内容 B-RETRY；a.dcm 保留。
+- Web 按钮调用的是与 Tk 相同的 Tk button command（`_retry_failed`），所以同一核心链路；
+  Tk 窗口本身未另做人工点击测试。
+
+---
+
+## 94. 失败清单写入回退 data 目录（2026-12-27，v2.7.75）
+
+- 原 `_save_failed_list` 只写 exe/源码所在目录；装在 Program Files 等不可写目录时清单保存失败。
+- 现在依次尝试 exe 同目录 → `config.DATA_DIR`（同一路径不重复），每个候选都用 `.tmp` +
+  os.replace；全部失败才记日志并返回 None。
+- 测试：monkeypatch sys.frozen=True、sys.executable 指向不存在的目录，DATA_DIR 指向临时目录；
+  `_save_failed_list` 返回 data 目录下路径且内容正确。
+- v2.7.75 已构建到 `delivery\文件传输工具-v2.7.75\`
+  （完整版 SHA256 `2c8e4302...`，轻量版 `9ecf5c12...`），未现场验收。
+
+---
+
+## 95. Volume Shadow Copy（VSS，本地源文件复制）（2026-12-27，v2.7.76）
+
+- 用户允许提权后，当前会话已是 High Mandatory Level，`vssadmin list shadows` 可读。
+- 新增 job `vss`（默认 false）；Tk/Web 高级设置勾选「使用卷影复制读取被占用的源文件（VSS，需管理员；仅本地磁盘）」。
+- `_vss_create_shadow(volume_root)`：Windows PowerShell 调 `[wmiclass]'Win32_ShadowCopy'.Create(vol,'ClientAccessible')`，
+  `Get-WmiObject` 取 `DeviceObject`；失败抛 SyncError。
+- `_attach_vss_shadows(endpoints)`：收集本地非 UNC 端点卷，建影子；给 LocalEndpoint 设
+  `shadow_root = device + 相对卷根路径`。`LocalEndpoint.read_path(rel)` 读影子，`child_path` 写原目录。
+- 复制/校验路径（`hash_file`、`_copy_local_to_local`、`_copy_local_to_ftp`、`_copy_explicit`、
+  `_copy_within_endpoint`、原生 copy/dated 任务、worker 探测）改用 read_path；目标/版本/删除仍写原路径。
+- execute 开始前 attach，finally 调 `vssadmin delete shadows /shadow=<id> /quiet`。
+- 实测（管理员）：D:\99-temp\vss-e2e 左端 a.dcm 被 CreateFileW share=0 独占锁住；
+  job vss=True，build_plan→execute：status done、copied=1、failed=0，右端=VSS-CONTENT；
+  vssadmin 显示 D: 影子数为 0（临时影子已清理）。
+- 测试：`test_sync_vss.py` 在管理员下跑同一场景，非管理员自动 skip；config 默认/true 单测。
+- content 对比：`LocalEndpoint.vss_lazy` 在 `hash_file` 读实时文件失败时临时建该卷影子、哈希后
+  立即删除；`job.vss=True` 时本地计划改用 Python 路径（原生 C++ merge_plan 自己算哈希，
+  不能走影子），因此 VSS 任务计划阶段比原生慢，但锁住源文件可做 content 对比。
+- 测试 `test_vss_content_compare_reads_locked_source`：左右同大小同 mtime、内容不同，左端
+  独占锁，compare=content、vss=True：build_plan 走 lazy 影子哈希，execute 再走 execute 影子，
+  右端变为 VSS-CONTENT。
+- 限制：UNC 不建影子；VSS 只覆盖本地盘；vss=True 本地计划走 Python 路径。
+- 打包 exe 抽检：v2.7.76 `--run-sync-file` 在独占锁 a.dcm 下 rc=0、copied=1、右端
+  VSS-EXE-OK，vssadmin D: 影子数为 0。
+- v2.7.76 已构建到 `delivery\文件传输工具-v2.7.76\`
+  （完整版 SHA256 `3e43026a...`，轻量版 `b03f6186...`），未现场验收。
+- 打包 exe v2.7.77 复测 compare=content + 左端独占锁：rc=0、copied=1、right=VSS-CONTENT，
+  D: 影子数 0；`test_sync_vss.py` 共 2 个 VSS 用例（复制 + content 对比）。
+- v2.7.77 已构建到 `delivery\文件传输工具-v2.7.77\`
+  （完整版 SHA256 `7c21e4e8...`，轻量版 `cd301dea...`），未现场验收。
+
+---
+
+## 96. FFS `.ffs_batch` / `.ffs_gui` XML 导入（2026-12-27，v2.7.78）
+
+- 对照 FreeFileSync/Source/config.cpp（XmlFormat 23）实现只读 `sync_ffs.import_ffs_batch`：
+  - `<Compare Variant=TimeAndSize|Content|Size Symlinks=Exclude|Direct|Follow>`
+  - `<Synchronize><Differences LeftOnly/LeftNewer/RightNewer/RightOnly=left|right|none>`
+    或 `<Changes><Left Create/Update/Delete><Right ...>` → 本项目 custom 5 桶规则；
+    Changes 映射到 `custom_use_changes=True`；删除动作存在时 `allow_delete=True`。
+  - `DeletionPolicy` Versioning/RecycleBin/Permanent → version/recycle/permanent；
+    `VersioningFolder Style=TimeStamp-Folder|TimeStamp-File|Replace`、`MaxAge`、相对目录。
+  - `Filter Include/Exclude`、`SizeMin/SizeMax` Unit、`TimeSpan` Type（当前映射到 max_age_days）。
+  - `Batch ErrorDialog=Cancel` → `cancel_on_error=True`。
+  - `FolderPairs` 多个 `<Pair>` 导入为多对；每对 `<Filter>` 保留。
+- `sync_cli.run_sync_file` 对 `.ffs_batch/.ffs_gui/.xml` 或首字节 `<` 走 XML 导入；
+  其他仍走 JSON；仍用 `run_sync_job(record_schedule=False)` 无头执行并输出 JSON。
+- 测试：`test_sync_ffs.py` 3 项：Differences 镜像 XML 字段映射；真实 XML 执行（左 a.dcm
+  复制到右、右 b.dcm 删除进 `versions` TimeStamp-File）；Changes 双向方向映射。
+- 限制：不支持导出 FFS XML、远程 FTP/SFTP XML 路径、每对独立 Compare/Synchronize；
+  TimeSpan 只映射 max_age_days；FFS 的 PostSync/Email/GlobalSettings 不导入。
+- 打包 exe v2.7.78 `--run-sync-file job.ffs_batch` 实测：rc=0、copied=1、deleted=1，
+  右端 a.dcm=FFS-XML-EXE，旧 b.dcm 进入 versions/时间戳/b.dcm。
+- v2.7.78 已构建到 `delivery\文件传输工具-v2.7.78\`
+  （完整版 SHA256 `425d8bdf...`，轻量版 `05e7d5d5...`），未现场验收。
+
+### 96.1 FFS BATCH XML 导出（2026-12-27，v2.7.79）
+
+- `sync_ffs.export_ffs_batch(job,path)`：写 `<FreeFileSync XmlType="BATCH" XmlFormat="23">`；
+  Compare（TimeAndSize/Content/Size、Symlinks Exclude/Direct/Follow）、Synchronize Differences
+  （由 job 的 variant/custom_rules 计算 5 桶方向）、DeletionPolicy、VersioningFolder
+  Style/MaxAge/version_dir、Filter Include/Exclude/Size/Time、FolderPairs 每对 Filter、
+  Batch ErrorDialog Cancel/Show。
+- CLI：`--export-sync <任务名> <xml路径>`（web_app/file_transfer 入口都识别），输出 JSON；
+  只支持本地路径；远程端点导出会报错。
+- 测试：`test_sync_ffs.py` 导入→导出→再导入，规则/allow_delete/compare/版本命名/keep days/
+  cancel/include/大小过滤一致；`test_sync_cli.py` 命名任务导出并重新导入。
+- 限制：总是导出 Differences；`custom_use_changes` 被折叠为 5 桶；backup 的日期副本动作
+  无法表达（导出为 none）；不支持 FFS 远程路径、每对独立 Compare/Synchronize、PostSync/Email。
+- 导出时不写默认 0 的 SizeMin/SizeMax/TimeSpan（避免被 FFS 当成 0 上限）；v2.7.80 修正。
+- v2.7.80 已构建到 `delivery\文件传输工具-v2.7.80\`
+  （完整版 SHA256 `2eb08b7f...`，轻量版 `234c0840...`），未现场验收。
+
+---
+
+## 98. CopyFilePermissions：本地 ACL/DACL 复制（2026-12-27，v2.7.81）
+
+- 先实测：源文件写 `secret` ADS=ADS-VALUE，同步后目标 ADS 仍为 ADS-VALUE（CopyFileEx 自带）；
+  源文件 `icacls /grant Everyone:R`，同步后目标 ACL 没有 Everyone（默认不复制）。
+- 新增 job `copy_permissions`（默认 false，Tk/Web 高级设置可勾选）；`_copy_dacl` 用
+  `GetNamedSecurityInfoW`（DACL_SECURITY_INFORMATION=4）+ `SetNamedSecurityInfoW` 复制 DACL，
+  成功后 LocalFree 安全描述符；失败抛 SyncError。
+- 接入 `_copy_local_to_local`、`_copy_explicit`、`_copy_within_endpoint`；job 开启时禁用原生
+  批量复制/日期批量（改 Python 路径），保证每个本地复制都应用 DACL。
+- 测试 `test_sync_acl.py`：icacls 给源 Everyone:R，copy_permissions=True 同步，目标 icacls
+  包含 Everyone:(R)。
+- 限制：只复制 DACL，不复制 owner/SACL/审计；FTP/SFTP 无 ACL；开启时性能低于原生批量；
+  VSS 影子路径的 ACL 读取可能不同（未专门测试）。
+- 打包 exe v2.7.81 `--run-sync-file` + copy_permissions=True 实测 rc=0、copied=1，
+  目标 icacls 包含 Everyone:(R)。
+- v2.7.81 已构建到 `delivery\文件传输工具-v2.7.81\`
+  （完整版 SHA256 `34867d99...`，轻量版 `90ffd227...`），未现场验收。
+
+---
+
+## 99. TimeStamp [File] 版本按天清理（2026-12-27，v2.7.82）
+
+- `_purge_old_versions` 传入 `version_naming`；`_purge_endpoint_versions`：
+  - time_folder：保持原时间戳目录清理；
+  - time_file：`_purge_time_file_versions` 递归遍历 version_dir，正则匹配文件名尾部
+    ` <YYYYMMDD-HHMMSS>`（可带 `-N` 和扩展名），时间早于 cutoff 则 delete_rel；
+  - replace：直接返回 0（FFS Replace 不保存 MaxAge）。
+- FFS XML 导入/导出：Style=Replace 时忽略/不写 MaxAge。
+- 测试：预置 `a.dcm 20200101-000000.dcm`（旧）和 `a.dcm 20991231-235959.dcm`（新），
+  version_naming=time_file、version_keep_days=1 跑同步：旧文件删除、新文件保留。
+- 仍无版本份数/总大小策略。
+- v2.7.82 已构建到 `delivery\文件传输工具-v2.7.82\`
+  （完整版 SHA256 `93259354...`，轻量版 `415ffdb8...`），未现场验收。
+
+---
+
+## 100. 超 260 字符长路径选项（2026-12-27，v2.7.83）
+
+- 实测：`\\?\D:\...` 扩展路径下 272 字符相对路径/305 字符全路径，当前扫描/原生复制/Python
+  计划直接可用；正常路径因 LongPathsEnabled=0 在 os.mkdir 就失败。
+- 新增 job `long_paths`（默认 false，Tk/Web 可勾选「使用扩展长路径（\\?\，支持超过 260 字符路径）」）。
+- `LocalEndpoint.enable_long_path`：本地盘 root 加 `\\?\`，UNC 加 `\\?\UNC\`；计划/execute/
+  cleanup 端点均应用；`_vss_volume_root` 会剥掉 `\\?\` 再取盘符，兼容 VSS。
+- 实测（普通 root 输入 + job.long_paths=True）：创建 8 层、272 字符相对路径源文件，
+  build_plan copy_l2r、execute done copied=1，右端内容 LONG-OPTION；无 LongPathsEnabled 依赖。
+- 单测 `test_local_endpoint_enable_long_path` 检查前缀；完整深路径为手工脚本验证。
+- 限制：默认关闭；只对本地/UNC 端点；FTP/SFTP 不支持扩展路径前缀。
+- 打包 exe v2.7.85 复测：`--run-sync-file` long_paths=True，272 字符相对路径 rc=0、
+  copied=1、右端 LONG-EXE。
+- v2.7.83 已构建到 `delivery\文件传输工具-v2.7.83\`
+  （完整版 SHA256 `3541ce1b...`，轻量版 `7c351aed...`），未现场验收。
+
+---
+
+## 101. 版本按份数保留（MaxCount）（2026-12-27，v2.7.84）
+
+- 新增 job `version_keep_max`（默认 0 不限）；Tk/Web 高级设置「版本保留(份)」。
+- `_purge_count_versions`：
+  - time_folder：按时间戳目录收集文件，以原始相对路径分组，保留最新 N 份；
+  - time_file：从 `<原名> <stamp>[ -N][.ext]` 反推原始相对路径，保留最新 N 份；
+  - replace：不处理。
+  - 与 `version_keep_days` 独立：days=0 且 max>0 仍执行份数清理（修了原来的 days<=0 提前 return）。
+- FFS XML：导入 `MaxCount`、导出 `MaxCount`（非 replace）。
+- 测试：time_file 5 个版本（20200101..05），keep_days=0、keep_max=2 → 只留 20200104/05；
+  FFS XML roundtrip 的 MaxCount=9 保留。
+- 仍缺：MinCount、版本总大小策略。
+- v2.7.84 已构建到 `delivery\文件传输工具-v2.7.84\`
+  （完整版 SHA256 `531f57f4...`，轻量版 `db4666be...`），未现场验收。
+
+---
+
+## 102. MinCount 与分组保留统一（2026-12-27，v2.7.85）
+
+- 新增 job `version_keep_min`（默认 0）；Tk/Web「至少保留(份)」；FFS XML MinCount 导入/导出。
+- `_purge_old_versions` 改用 `_purge_grouped_versions`：
+  - 按原始相对路径分组（time_folder 从时间戳目录下相对路径，time_file 从文件名反推）；
+  - days>0 时先取时间 >= cutoff 的版本数，再用 min_count 抬高、max_count 压低；
+  - days<=0 时忽略 min_count（FFS 语义），仅按 max_count；
+  - 每组按时间排序，删除多余旧文件；time_folder 删空目录（保留版本根）。
+- 测试：time_file 5 个 2020 年版本，days=1、min_count=3 → 保留最新 3 份；
+  time_folder 旧时间戳目录删除并移除空目录；旧测试继续通过。
+- 仍无版本总大小策略。
+- v2.7.85 已构建到 `delivery\文件传输工具-v2.7.85\`
+  （完整版 SHA256 `c454c231...`，轻量版 `e647bb99...`），未现场验收。
+
+---
+
+## 103. FFS XML 远程 FTP/SFTP 路径（2026-12-27，v2.7.86）
+
+- 对照 FreeFileSync ftp.cpp/sftp.cpp 路径语法：
+  `ftp://[user[:pass]@]host[:port]/path[|ssl][|pass64=...]`、
+  `sftp://.../path[|zlib][|pass64=...]`。
+- `sync_ffs._parse_remote_path`：urllib.parse 解析 host/port/user/password（URL decode），
+  pass64 base64 解码，ftp `|ssl`→tls_mode=explicit，sftp `|zlib`→compress=True；生成
+  profile（name ffs-<pair>-<side>）并写入 job["profiles"]，endpoint 用 kind/path/profile。
+- config._clean_sync_job 保留 job profiles；SyncEngine.build_plan/execute/cleanup 的 pmap
+  会合并 job profiles（setdefault），所以 XML 任务不依赖全局配置也能连。
+- `_remote_phrase`：导出时把 ftp/sftp endpoint + profile 写回 URL（urlquote 密码，默认端口省略，
+  ftp explicit 加 `|ssl`，sftp compress 加 `|zlib`）；`sync_cli.export_sync_job` 传全局 profiles。
+- 测试：`test_sync_ffs.py` 解析 `ftp://u:p%40ss@127.0.0.1:2121/backup|ssl` → profile password
+  p@ss、tls explicit，导出文本一致、再导入成功；`test_sync_ftp.py` 用真实 pyftpdlib + XML
+  内嵌 profile（不传全局 profiles）build_plan/execute 上传 a.dcm=XML-FTP 成功。
+- 限制：未支持 sftp keyfile/agent、ftp/sftp `timeout`/`chan` 选项、自签证书选项；每对独立
+  Compare/Synchronize 仍未导入；密码会随任务/XML 落盘（FFS 同）。
+- v2.7.86 已构建到 `delivery\文件传输工具-v2.7.86\`
+  （完整版 SHA256 `c772ccd5...`，轻量版 `ca3376f1...`），未现场验收。
+
+---
+
+## 104. FFS XML 的 Tk/Web 界面导入导出（2026-12-27，v2.7.87）
+
+- `SyncTab.import_ffs_job_file(path)`：调用 sync_ffs.import_ffs_batch；同名任务追加 `_2`；新 id；
+  追加到 `_doc["jobs"]`、设 active、保存、加载界面变量；返回 (True,name)。
+- `SyncTab.export_ffs_job_file(path, job_id=None)`：取当前/指定任务，加载全局 profiles，
+  调用 export_ffs_batch(job,path,profiles=profiles)。
+- Tk 任务管理：新增「导入 FFS XML…」「导出 FFS XML…」按钮，用系统文件对话框；错误弹框。
+- Web 任务管理：`#sj-import-ffs` / `#sj-export-ffs` 按钮，用 askText 输入路径，调用语义
+  `sync_job_import_ffs` / `sync_job_export_ffs`；后端调用同一 SyncTab 方法。
+- 测试：`test_synctab_import_export_ffs_methods` 用无界面 SyncTab 实例导入 XML→任务入库→导出；
+  ruff/node --check 通过。真实 Tk/Web 人工点击未在本轮做。
+- Web 后端实测：临时 Web 应用 `/api/invoke` semantic `sync_job_import_ffs` → state jobs
+  出现 `in`（1 对目录）；`sync_job_export_ffs` → out.ffs_batch 写出；真实点击仍待人工。
+- v2.7.87 已构建到 `delivery\文件传输工具-v2.7.87\`
+  （完整版 SHA256 `3515e271...`，轻量版 `d392e028...`），未现场验收。
+
+---
+
+## 105. SFTP keyfile/agent 认证（2026-12-27，v2.7.88）
+
+- FFS XML 远程 URL 解析 `sftp://...|keyfile=<路径>` 和 `|agent`；profile 新增 `keyfile`、
+  `use_agent`（config._clean_profile 保留，UI 表单仍以密码为主）。
+- SftpEndpoint._get_conn：
+  - keyfile 存在：expand_local_path(keyfile)，paramiko `key_filename`、password=None、
+    look_for_keys=True、allow_agent=use_agent；
+  - agent：password=None、allow_agent=True、look_for_keys=False；
+  - 否则维持密码认证 allow_agent=False/look_for_keys=False。
+- 导出 URL 时 profile.keyfile/use_agent 写回 `|keyfile=...` / `|agent`。
+- 测试：FFS XML 解析 keyfile/agent/zlib 并导出；真实 paramiko RSA 私钥 + 临时 SFTP 服务器
+  （StubServer 接受 publickey）通过 SftpEndpoint/engine 上传 a.dcm=KEY-AUTH 成功。
+- 限制：`chan`、`timeout`、自签证书选项仍未支持；keyfile/agent 仅 XML/CLI 配置，无 UI 表单字段。
+- v2.7.88 已构建到 `delivery\文件传输工具-v2.7.88\`
+  （完整版 SHA256 `652dda53...`，轻量版 `4c095012...`），未现场验收。
+
+---
+
+## 106. FFS URL `timeout=` 选项（2026-12-27，v2.7.89）
+
+- config._clean_profile 新增 `timeout`（0..3600，默认 0）；FtpEndpoint/SftpEndpoint
+  的 `_timeout = int(profile.timeout or engine timeout)`。
+- sync_ffs._parse_remote_path 解析 `|timeout=N` 写入 profile；_remote_phrase 导出时写回。
+- 测试：sftp URL `|keyfile=...|agent|zlib|timeout=30` → profile timeout=30；导出包含
+  timeout=30；profile 清洗 timeout/keyfile/use_agent。
+- 仍缺：`chan` 选项、FTP 自签证书选项（FFS 无对应 URL 选项）；每对独立配置。
+- v2.7.89 已构建到 `delivery\文件传输工具-v2.7.89\`
+  （完整版 SHA256 `561a66cd...`，轻量版 `e3069cd3...`），未现场验收。
+
+---
+
+## 107. FFS 每对 Compare 覆盖（2026-12-27，v2.7.90）
+
+- `_clean_sync_pair` 新增可选 `compare`（time_size/content/size，空=继承 job）；
+  `_plan_pair` 若 pair.compare 存在则用 `dict(job)` 覆盖 compare，再走原计划路径。
+- FFS XML：导入 Pair 下 `<Compare Variant=...>` 到 pair["compare"]；导出时写回 Pair Compare。
+- 测试：全局 TimeAndSize + pair Compare Content；导入后 pair.compare=content；导出含
+  `<Compare Variant="Content"`；本地同步两文件同大小同 mtime 内容不同，全局 time_size 无动作，
+  pair.compare=content 后 plan action=copy_l2r。
+- 限制：只支持每对 Compare；每对 Synchronize/DeletionPolicy/Versioning 覆盖仍未实现。
+- 打包 exe v2.7.90 `--run-sync-file` JSON job（全局 time_size、pair.compare=content、
+  backup、两文件同大小同 mtime 内容不同）实测 rc=0、copied=1、右端 AAAA，确认 per-pair
+  Compare 进入打包产物。
+
+---
+
+## 108. FFS 每对 Synchronize 覆盖（2026-12-27，v2.7.91）
+
+- config._clean_sync_pair 保留 pair 级覆盖：symlink_mode、variant、custom_rules、
+  custom_use_changes、allow_delete、delete_mode、version_naming、version_dir、
+  version_keep_days/max/min（compare 已有）。
+- sync_ffs._parse_sync_fields 解析 Synchronize（Differences/Changes、DeletionPolicy、
+  VersioningFolder Style/MaxAge/MaxCount/MinCount），import 时 Pair 下 Synchronize →
+  pair 覆盖；export 时若 pair 有覆盖，写 Pair/Synchronize（_write_sync_fields）。
+- _plan_pair 用 pair 覆盖构造 pjob；build_plan 的 backup normalize 用 pjob；
+  execute 的 _run_serial 对每个 item 取 pair 覆盖 pjob 调 _run_item（version naming/
+  delete mode 等 per-pair 生效）；有 pair 覆盖时禁用原生 copy/dated/delete 批量，统一 Python。
+- 测试：FFS XML 全局备份 + pair 镜像：pair.variant=custom、right_only=delete_r、
+  allow_delete/version/time_file/keep 5 导入；导出含两个 Synchronize；本地执行全局 backup +
+  pair 镜像：a 复制到右、b 删除进版本目录。
+- 修回归：pair 清洗后不再总是带空 `compare` 键（否则所有任务都误判为有 pair 覆盖并禁用
+  原生批量）；空 compare 不写入 pair。
+- v2.7.91 已构建到 `delivery\文件传输工具-v2.7.91\`
+  （完整版 SHA256 `4eef3135...`，轻量版 `f6e8f312...`），未现场验收。
+
+### 108.1 per-pair version_dir 执行修复（2026-12-27，v2.7.92）
+
+- 打包 exe 测试 pair Synchronize 镜像时发现：删除文件进了全局 version_dir，而不是 pair 的 `pv`。
+- 原因：execute 中 endpoints.version_dir 只按全局 job 设置；_run_item 的 pjob 虽带 pair
+  version_dir，但端点对象没有更新。
+- 修复：execute 设置全局端点后，再按 pair.version_dir 更新该 pair 的 left/right endpoint
+  version_dir/version_skip。
+- 测试改为 pair version_dir="pv" 并断言右端 `pv/.../b.dcm`；随后重测打包 exe。
+- 打包 exe v2.7.92 复测：rc=0、copied=1、deleted=1，右端只剩 a.dcm=AAAA，
+  b.dcm 在 `pv/20261227-174655-1/b.dcm`。
+- v2.7.92 已构建到 `delivery\文件传输工具-v2.7.92\`
+  （完整版 SHA256 `0e85a9c1...`，轻量版 `0016cd3b...`），未现场验收。
+
+---
+
+## 109. FFS ftp|ssl 导入证书策略对齐（2026-12-27，v2.7.93）
+
+- 对照 FFS ftp.cpp：FFS 对 FTP TLS 设置 CURLOPT_SSL_VERIFYPEER=0/VERIFYHOST=0，
+  不校验证书；其 URL 也没有 selfsigned 选项。
+- 因此 sync_ffs 导入 `ftp://...|ssl` 时 profile.allow_selfsigned=True（与 FFS 行为一致）；
+  自己的 UI profile 仍可单独选择是否允许自签证书。
+- 测试：导入 `ftp://u:p%40ss@127.0.0.1:2121/backup|ssl` → tls_mode=explicit 且
+  allow_selfsigned=True。
+- 仍未支持：`chan`；导出总是 Differences、backup 日期副本无法表达。
+- v2.7.93 已构建到 `delivery\文件传输工具-v2.7.93\`
+  （完整版 SHA256 `0a0d45cc...`，轻量版 `609c7c34...`），未现场验收。
+
+---
+
+## 110. 高级 UI：拖入、右键排除、外部程序/宏、缩略图（2026-12-27，v2.7.94）
+
+- **拖入**：
+  - 新增 ui_dnd：可选 tkinterdnd2 根（DND_AVAILABLE=False 时普通 Tk，不影响运行）；
+    parse_drop_data 支持 Tcl 列表、file:// URI、Windows 路径。
+  - Tk：原传输页源列表、目录对对话框左右路径、同步目录对卡片注册 drop；
+    file_transfer 真实 root / web_app.run_tk 用 ui_dnd.create_root。
+  - Web：源列表、同步目录对卡片、目录对左右路径监听 dragenter/dragover/drop；
+    解析 text/uri-list/file URI 或 text/plain 路径；拿不到完整路径时提示用浏览。
+- **右键排除**：Tk 计划列表 <Button-3>、Web 计划行 contextmenu；调用
+  SyncTab.exclude_rel → 把 `\rel` 追加到该 pair.exclude_patterns、保存、重置计划。
+- **外部程序/宏上下文菜单**：复制完整路径、打开所在文件夹、用默认程序打开、
+  运行外部程序…（输入命令）；宏 `%file% %dir% %name% %rel% %side% %pair%`。
+  Tk 调 SyncTab.file_action；Web 语义 sync_file_action；仅本地端点。
+- **缩略图**：SyncTab.thumbnail 用 Pillow 生成 PNG；Web `/api/sync/thumb` 行内 img
+  （本地图片扩展名）；Tk 选中计划行在 sync_thumb_label 显示预览。
+- 测试：test_sync_ui_advanced.py 覆盖 exclude_rel 去重、file_action copy、thumbnail PNG/
+  非图片 None/缺文件；ruff/node --check 通过。真实人工拖放/点击/外部程序启动未做。
+- 打包 Tk 冒烟：v2.7.94 exe `--tk` 启动后主窗口标题“文件传输工具 v2.7.94”，说明
+  tkinterdnd2 根/资源已打包；人工拖放、右键菜单点击仍未做。
+- v2.7.94 已构建到 `delivery\文件传输工具-v2.7.94\`
+  （完整版 SHA256 `812960aa...`，轻量版 `05a7cd40...`），未现场验收。
+
+---
+
+## 111. 版本号调整为 2.8.0（2026-12-27）
+
+- 2.7.94 是内部逐次递增的补丁号；高级 UI 四项完成后，按用户要求改为功能版本 **2.8.0**。
+- 仅版本号变化，无功能代码改动；全量回归仍 348 passed / 2 skipped。
+- 已重建 exe/完整版/轻量版安装包到 `delivery\文件传输工具-v2.8.0\`：
+  完整版 SHA256 `704d0992...`，轻量版 `b660a6a3...`，exe VersionInfo 2.8.0。
+- v2.7.90 已构建到 `delivery\文件传输工具-v2.7.90\`
+  （完整版 SHA256 `29155a7b...`，轻量版 `254b7964...`），未现场验收。

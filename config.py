@@ -88,7 +88,7 @@ MAX_LOG_LINES = 1000
 
 # 程序版本（窗口标题 / 「关于」/ 诊断包共用这一份）。以前标题里写死 "v2.4"，
 # 换了包版本号也不会变；集中到这里之后，改版本只需改这一行。
-APP_VERSION = "2.7.35"
+APP_VERSION = "2.8.0"
 
 # ===================== 阶段1：线程安全 UI 通道参数 =====================
 # 【回滚开关】置 False 即整体退回"后台线程直接 root.after"的旧行为。
@@ -1243,7 +1243,7 @@ CONFIG_VERSION = 2
 # 用户改名之后又会出现第二个"默认"，两处各写一份迟早对不上。
 DEFAULT_PROFILE_NAME = "默认"
 
-_PROFILE_STR_KEYS = ("user", "password")     # 只做去空白，不做别的
+_PROFILE_STR_KEYS = ("user", "password", "keyfile")  # 只做去空白，不做别的
 _PROFILE_REQUIRED = ("host",)                # 没有它就等于这一套不可用
 
 
@@ -1287,9 +1287,18 @@ def _clean_profile(d):
     if tls_mode not in TLS_MODES:
         tls_mode = "none"
     allow_ss = bool(d.get("allow_selfsigned", False))
+    compress = bool(d.get("compress", False))
+    use_agent = bool(d.get("use_agent", False))
+    try:
+        timeout = int(d.get("timeout", 0))
+    except (TypeError, ValueError):
+        timeout = 0
+    if not (0 <= timeout <= 3600):
+        timeout = 0
     out = {"name": name.strip(), "host": host.strip(), "port": port,
            "remote_dir": remote_dir, "tls_mode": tls_mode,
-           "allow_selfsigned": allow_ss}
+           "allow_selfsigned": allow_ss, "compress": compress,
+           "use_agent": use_agent, "timeout": timeout}
     for k in _PROFILE_STR_KEYS:
         v = d.get(k)
         out[k] = v if isinstance(v, str) else ""
@@ -1716,6 +1725,49 @@ def schtasks_run_command(exe_path, name, script=None, kind="transfer"):
     return " ".join(parts)
 
 
+def _format_schtasks_date(mm_dd_yyyy):
+    """把配置里固定的 MM/DD/YYYY 转成当前 Windows 用户短日期格式。
+
+    `schtasks /SC ONCE /SD` 只认系统区域格式（本机中文是 yyyy/mm/dd），
+    而配置文件/界面一直用 MM/DD/YYYY。这里用 GetDateFormatEx 按当前用户
+    locale 格式化，避免在中文环境注册单次任务时报 Invalid Start Date。
+    """
+    try:
+        mm, dd, yyyy = [int(x) for x in str(mm_dd_yyyy).split("/")]
+        dt = datetime.date(yyyy, mm, dd)
+    except Exception:
+        return mm_dd_yyyy
+    if os.name != "nt":
+        return dt.strftime("%Y/%m/%d")
+    try:
+        import ctypes
+
+        class SYSTEMTIME(ctypes.Structure):
+            _fields_ = [("wYear", ctypes.c_ushort),
+                        ("wMonth", ctypes.c_ushort),
+                        ("wDayOfWeek", ctypes.c_ushort),
+                        ("wDay", ctypes.c_ushort),
+                        ("wHour", ctypes.c_ushort),
+                        ("wMinute", ctypes.c_ushort),
+                        ("wSecond", ctypes.c_ushort),
+                        ("wMilliseconds", ctypes.c_ushort)]
+
+        st = SYSTEMTIME(dt.year, dt.month, dt.isoweekday() % 7, dt.day, 0, 0, 0, 0)
+        buf = ctypes.create_unicode_buffer(64)
+        k = ctypes.windll.kernel32
+        n = k.GetDateFormatEx(None, 0, ctypes.byref(st), None, buf, len(buf), None)
+        if n:
+            # schtasks 在中文系统要求 yyyy/mm/dd（月/日两位），而系统短格式常是
+            # yyyy/M/d；这里把非年份的数字段补零，保留系统自己的日期顺序和分隔符。
+            return re.sub(
+                r"\d+",
+                lambda m: m.group(0).zfill(2) if len(m.group(0)) < 4 else m.group(0),
+                buf.value)
+    except Exception:
+        pass
+    return dt.strftime("%m/%d/%Y")
+
+
 def schtasks_create_args(exe_path, rec, script=None):
     """把一条任务记录拼成 `/Create` 的 argv。
 
@@ -1743,7 +1795,8 @@ def schtasks_create_args(exe_path, rec, script=None):
         # `/ST` 在这里给的是**起点**（第一次触发的时刻），不是间隔。
         args += ["/SC", "HOURLY", "/MO", str(trig["every_hours"]), "/ST", trig["time"]]
     elif t == "once":
-        args += ["/SC", "ONCE", "/ST", trig["time"], "/SD", trig["date"]]
+        args += ["/SC", "ONCE", "/ST", trig["time"],
+                 "/SD", _format_schtasks_date(trig["date"])]
     else:
         return None
     return args
@@ -2033,6 +2086,27 @@ SYNC_DEFAULT_TOLERANCE_S = 2
 SYNC_DEFAULT_THREADS = 2
 SYNC_TOLERANCE_RANGE = (0, 3600)
 SYNC_THREADS_RANGE = (1, 8)
+SYNC_VERSION_NAMINGS = ("time_folder", "time_file", "replace")
+SYNC_VERSION_NAMING_LABELS = {
+    "time_folder": "按时间分文件夹（当前）",
+    "time_file": "文件名后加时间",
+    "replace": "覆盖同一个版本（只留最新）",
+}
+SYNC_DEFAULT_VERSION_NAMING = "time_folder"
+SYNC_DELETE_MODES = ("version", "recycle", "permanent")
+SYNC_DELETE_MODE_LABELS = {
+    "version": "版本目录（默认）",
+    "recycle": "Windows 回收站（仅本地盘）",
+    "permanent": "永久删除（不可恢复）",
+}
+SYNC_DEFAULT_DELETE_MODE = "version"
+SYNC_SYMLINK_MODES = ("skip", "follow", "as_link")
+SYNC_SYMLINK_MODE_LABELS = {
+    "skip": "跳过符号链接/目录联接（默认）",
+    "follow": "跟随链接目标",
+    "as_link": "保留链接对象（As link，仅本地）",
+}
+SYNC_DEFAULT_SYMLINK_MODE = "skip"
 
 # 保留名（同步扫描一律跳过）：版本目录 / 临时文件 / 现有传输工具的中断残留。
 SYNC_VERSION_DIR = ".transfer_versions"
@@ -2053,6 +2127,97 @@ def _sync_int(value, lo, hi, default):
     if isinstance(value, bool) or not isinstance(value, int):
         return default
     return value if lo <= value <= hi else default
+
+
+_PATH_DATE_MACROS = {
+    "date": lambda d: d.strftime("%Y-%m-%d"),
+    "time": lambda d: d.strftime("%H%M%S"),
+    "timestamp": lambda d: d.strftime("%Y-%m-%d %H%M%S"),
+    "year": lambda d: d.strftime("%Y"),
+    "month": lambda d: d.strftime("%m"),
+    "monthname": lambda d: d.strftime("%b"),
+    "day": lambda d: d.strftime("%d"),
+    "hour": lambda d: d.strftime("%H"),
+    "min": lambda d: d.strftime("%M"),
+    "sec": lambda d: d.strftime("%S"),
+    "weekday": lambda d: str(d.isoweekday()),
+    "weekdayname": lambda d: d.strftime("%a"),
+    "week": lambda d: d.strftime("%V"),
+}
+_CSIDL_MAP = {
+    "desktop": 0x0010, "documents": 0x0005, "pictures": 0x0027,
+    "music": 0x000d, "videos": 0x000e, "downloads": 0x003e,
+    "appdata": 0x001a, "localappdata": 0x001c, "profile": 0x0028,
+    "programfiles": 0x0026, "windows": 0x0024, "favorites": 0x0006,
+}
+
+
+def expand_local_path(path):
+    """展开 FFS 常用路径宏：环境变量、日期/时间、%csidl_*%、[卷标]\\目录。
+
+    只对本地/UNC 端点生效；没有匹配的宏原样保留。日期宏在每次对比/执行
+    建立端点时展开（不会写回配置，配置里保留宏原文）。
+    """
+    s = str(path or "")
+    if not s:
+        return s
+    now = datetime.datetime.now()
+    # 1) FFS 日期/时间宏（先做，避免与同名环境变量混淆）
+    def repl_date(m):
+        key = m.group(1).lower()
+        fn = _PATH_DATE_MACROS.get(key)
+        return fn(now) if fn else m.group(0)
+    s = re.sub(r"%([A-Za-z_][A-Za-z0-9_]*)%", repl_date, s)
+    # 2) %csidl_Desktop% 等特殊文件夹
+    if os.name == "nt":
+        def repl_csidl(m):
+            csidl = _CSIDL_MAP.get(m.group(1).lower())
+            if csidl is None:
+                return m.group(0)
+            try:
+                import ctypes
+                buf = ctypes.create_unicode_buffer(1024)
+                hr = ctypes.windll.shell32.SHGetFolderPathW(
+                    None, csidl | 0x8000, None, 0, buf)
+                return buf.value if hr == 0 and buf.value else m.group(0)
+            except Exception:
+                return m.group(0)
+        s = re.sub(r"%csidl_([A-Za-z]+)%", repl_csidl, s, flags=re.I)
+    # 3) Windows 环境变量（%TEMP% / %USERPROFILE% 等）
+    s = os.path.expandvars(s)
+    # 4) [卷标]\相对路径 → 找到该卷标对应的盘符；找不到保留原文
+    m = re.match(r"^\[([^\]\\/]+)\]([\\/].*)?$", s)
+    if m and os.name == "nt":
+        want = m.group(1).casefold()
+        try:
+            import ctypes
+            drives = ctypes.create_unicode_buffer(512)
+            n = ctypes.windll.kernel32.GetLogicalDriveStringsW(
+                len(drives) - 1, drives)
+            if n:
+                for root in drives[:n].split("\0"):
+                    if not root:
+                        continue
+                    label = ctypes.create_unicode_buffer(261)
+                    ok = ctypes.windll.kernel32.GetVolumeInformationW(
+                        root, label, len(label), None, None, None, None, 0)
+                    if ok and label.value.casefold() == want:
+                        return (root.rstrip("\\") + m.group(2)) if m.group(2) else root
+        except Exception:
+            pass
+    return s
+
+
+def expand_version_dir(name):
+    """版本目录名只展开 FFS 日期时间宏（不展开环境/盘符/嵌套路径）。"""
+    s = str(name or "")
+    now = datetime.datetime.now()
+
+    def repl(m):
+        fn = _PATH_DATE_MACROS.get(m.group(1).lower())
+        return fn(now) if fn else m.group(0)
+
+    return re.sub(r"%([A-Za-z_][A-Za-z0-9_]*)%", repl, s)
 
 
 def _clean_sync_endpoint(d):
@@ -2095,7 +2260,49 @@ def _clean_sync_pair(d):
     pid = d.get("id")
     if not isinstance(pid, str) or not pid.strip():
         pid = new_sync_id("p-")
-    return {"id": pid.strip(), "left": left, "right": right}
+    inc = d.get("include_patterns")
+    exc = d.get("exclude_patterns")
+    cmp_mode = d.get("compare")
+    if cmp_mode not in SYNC_COMPARE_MODES:
+        cmp_mode = ""
+    extra = {}
+    if cmp_mode:
+        extra["compare"] = cmp_mode
+    sm = d.get("symlink_mode")
+    if sm in SYNC_SYMLINK_MODES:
+        extra["symlink_mode"] = sm
+    if d.get("variant") in SYNC_VARIANTS:
+        extra["variant"] = d["variant"]
+    raw_rules = d.get("custom_rules")
+    if isinstance(raw_rules, dict):
+        extra["custom_rules"] = {
+            k: (raw_rules.get(k) if raw_rules.get(k) in SYNC_CUSTOM_ACTIONS
+                else SYNC_DEFAULT_CUSTOM_RULES[k])
+            for k in SYNC_CUSTOM_CATEGORIES}
+    if "custom_use_changes" in d:
+        extra["custom_use_changes"] = bool(d.get("custom_use_changes"))
+    if "allow_delete" in d:
+        extra["allow_delete"] = bool(d.get("allow_delete"))
+    if d.get("delete_mode") in SYNC_DELETE_MODES:
+        extra["delete_mode"] = d["delete_mode"]
+    if d.get("version_naming") in SYNC_VERSION_NAMINGS:
+        extra["version_naming"] = d["version_naming"]
+    vd = d.get("version_dir")
+    if isinstance(vd, str):
+        raw_vd = vd.strip().replace("\\", "/")
+        parts = [p for p in raw_vd.split("/") if p]
+        if (parts and not raw_vd.startswith("/")
+                and not any(p in (".", "..") or any(
+                    c in ':*?"<>|' for c in p) for p in parts)
+                and not any(ord(c) < 32 for c in raw_vd)):
+            extra["version_dir"] = "/".join(parts)
+    for key in ("version_keep_days", "version_keep_max", "version_keep_min"):
+        if key in d:
+            extra[key] = _sync_int(d.get(key), 0, 100000, 0)
+    return {"id": pid.strip(), "left": left, "right": right,
+            "include_patterns": inc.strip() if isinstance(inc, str) else "",
+            "exclude_patterns": exc.strip() if isinstance(exc, str) else "",
+            **extra}
 
 
 def _clean_sync_job(d):
@@ -2115,6 +2322,44 @@ def _clean_sync_job(d):
     compare = d.get("compare")
     if compare not in SYNC_COMPARE_MODES:
         compare = SYNC_DEFAULT_COMPARE
+    version_naming = d.get("version_naming")
+    if version_naming not in SYNC_VERSION_NAMINGS:
+        version_naming = SYNC_DEFAULT_VERSION_NAMING
+    delete_mode = d.get("delete_mode")
+    if delete_mode not in SYNC_DELETE_MODES:
+        delete_mode = SYNC_DEFAULT_DELETE_MODE
+    verify_copied_files = _sync_bool(d.get("verify_copied_files"), False)
+    detect_moves = _sync_bool(d.get("detect_moves"), False)
+    symlink_mode = d.get("symlink_mode")
+    if symlink_mode not in SYNC_SYMLINK_MODES:
+        symlink_mode = SYNC_DEFAULT_SYMLINK_MODE
+    background_priority = _sync_bool(d.get("background_priority"), False)
+    version_dir = d.get("version_dir")
+    if not isinstance(version_dir, str):
+        version_dir = SYNC_VERSION_DIR
+    else:
+        raw_vd = version_dir.strip().replace("\\", "/")
+        parts = [p for p in raw_vd.split("/") if p]
+        if (not parts or raw_vd.startswith("/")
+                or any(p in (".", "..") or any(
+                    c in ':*?"<>|' for c in p) for p in parts)
+                or any(ord(c) < 32 for c in raw_vd)):
+            version_dir = SYNC_VERSION_DIR
+        else:
+            version_dir = "/".join(parts)
+    cancel_on_error = _sync_bool(d.get("cancel_on_error"), False)
+    lock_directories = _sync_bool(d.get("lock_directories"), False)
+    custom_use_changes = _sync_bool(d.get("custom_use_changes"), False)
+    vss = _sync_bool(d.get("vss"), False)
+    copy_permissions = _sync_bool(d.get("copy_permissions"), False)
+    long_paths = _sync_bool(d.get("long_paths"), False)
+    version_keep_max = _sync_int(d.get("version_keep_max"), 0, 100000, 0)
+    version_keep_min = _sync_int(d.get("version_keep_min"), 0, 100000, 0)
+    profiles = []
+    for _p in (d.get("profiles") or ()):
+        _cp = _clean_profile(_p)
+        if _cp is not None:
+            profiles.append(_cp)
     pairs = []
     seen_ids, seen_keys = set(), set()
     raw_pairs = d.get("pairs")
@@ -2171,6 +2416,22 @@ def _clean_sync_job(d):
         "max_age_days": _sync_int(d.get("max_age_days"), 0, 36500, 0),
         # 版本目录保留天数：0 = 永不自动清理；默认 30 天（每次同步成功后清理过期版本）
         "version_keep_days": _sync_int(d.get("version_keep_days"), 0, 3650, 30),
+        "version_naming": version_naming,
+        "delete_mode": delete_mode,
+        "verify_copied_files": verify_copied_files,
+        "detect_moves": detect_moves,
+        "symlink_mode": symlink_mode,
+        "background_priority": background_priority,
+        "version_dir": version_dir,
+        "cancel_on_error": cancel_on_error,
+        "lock_directories": lock_directories,
+        "custom_use_changes": custom_use_changes,
+        "vss": vss,
+        "copy_permissions": copy_permissions,
+        "long_paths": long_paths,
+        "version_keep_max": version_keep_max,
+        "version_keep_min": version_keep_min,
+        "profiles": profiles,
         "custom_rules": custom_rules,
         "pairs": pairs,
     }

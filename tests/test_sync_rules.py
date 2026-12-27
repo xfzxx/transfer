@@ -126,8 +126,9 @@ def test_actions_backup():
     assert R.action_for("backup", R.CAT_RIGHT_ONLY) == R.ACT_NONE
     assert R.action_for("backup", R.CAT_LEFT_AFTER_RIGHT_DELETE) == R.ACT_COPY_L2R
     assert R.action_for("backup", R.CAT_RIGHT_AFTER_LEFT_DELETE) == R.ACT_NONE
-    for c in (R.CAT_LEFT_NEWER, R.CAT_RIGHT_NEWER, R.CAT_CONFLICT, R.CAT_TIME_UNKNOWN):
+    for c in (R.CAT_LEFT_NEWER, R.CAT_CONFLICT, R.CAT_TIME_UNKNOWN):
         assert R.action_for("backup", c) == R.ACT_COPY_L2R
+    assert R.action_for("backup", R.CAT_RIGHT_NEWER) == R.ACT_COPY_DATED
     assert R.action_for("backup", R.CAT_EQUAL) == R.ACT_NONE
     assert R.action_for("backup", R.CAT_ERROR) == R.ACT_SKIP
 
@@ -244,6 +245,50 @@ def test_conflict_copy_rel():
         == "a/b.conflict-20261225-104500.dcm"
     assert R.conflict_copy_rel("README", "stamp") == "README.conflict-stamp"
     assert R.conflict_copy_rel(".gitignore", "stamp") == ".gitignore.conflict-stamp"
+
+
+def test_dated_copy_rel():
+    assert R.dated_copy_rel("a/b.dcm", "20261226") == "a/b_20261226.dcm"
+    assert R.dated_copy_rel("a/b.dcm", "20261226", 1) == "a/b_20261226_1.dcm"
+    assert R.dated_copy_rel("README", "20261226") == "README_20261226"
+    assert R.dated_copy_rel(".gitignore", "20261226") == ".gitignore_20261226"
+
+
+def test_version_naming_paths():
+    assert R.version_rel_path("stamp", "a/b.dcm", 0) == "stamp/a/b.dcm"
+    assert R.version_rel_path("stamp", "a/b.dcm", 0, "time_file") \
+        == "a/b.dcm stamp.dcm"
+    assert R.version_rel_path("stamp", "a/b.dcm", 1, "time_file") \
+        == "a/b.dcm stamp.dcm-1"
+    assert R.version_rel_path("stamp", "README", 0, "time_file") \
+        == "README stamp"
+    assert R.version_rel_path("stamp", "a/b.dcm", 0, "replace") == "a/b.dcm"
+    assert R.version_rel_path("stamp", "a/b.dcm", 1, "replace") == "a/b.dcm-1"
+
+
+def test_pair_local_filters_combine_with_global():
+    job = {"include_patterns": "*.dcm", "exclude_patterns": "cache/*"}
+    pair = {"include_patterns": "a*", "exclude_patterns": "*.tmp"}
+    flt = R.build_filter(job, pair)
+    assert R.passes_filter("a.dcm", 1, 1000, flt)
+    assert not R.passes_filter("b.dcm", 1, 1000, flt)       # 全局包含过了，本对包含没过
+    assert not R.passes_filter("a.tmp", 1, 1000, flt)       # 本对排除
+    assert not R.passes_filter("cache/a.dcm", 1, 1000, flt) # 全局排除仍生效
+
+
+def test_ffs_filter_syntax_hints_and_pipe():
+    assert R.parse_patterns(r"\SubFolder\ | *.tmp: | *temp* | \file.txt") == [
+        "subfolder/*", "*.tmp", "*temp*", "file.txt"]
+    flt = R.build_filter({
+        "include_patterns": "*:",
+        "exclude_patterns": r"\cache\ | *.tmp:"})
+    assert R.passes_filter("a.dcm", 1, 1000, flt)
+    assert R.passes_filter("sub/a.dcm", 1, 1000, flt)
+    assert not R.passes_filter("cache/a.dcm", 1, 1000, flt)
+    assert not R.passes_filter("x/a.tmp", 1, 1000, flt)
+    flt2 = R.build_filter({"include_patterns": r"\SubFolder\*.txt"})
+    assert R.passes_filter("SubFolder/a.txt", 1, 1000, flt2)
+    assert not R.passes_filter("SubFolder/a.dcm", 1, 1000, flt2)
 
 
 def test_advanced_filter_rules():

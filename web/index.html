@@ -278,7 +278,7 @@
             <button class="btn btn-outline" id="sync_jobs_manage_btn">管理…</button>
           </div>
           <div class="ffs-job-actions">
-            <button class="btn btn-outline" data-click="sync_sched_btn">加入定时任务</button>
+            <button class="btn btn-outline" data-click="sync_sched_btn">定时同步…</button>
             <button class="btn btn-outline" data-click="sync_realtime_btn" id="sync_realtime_btn">开始实时监控</button>
           </div>
         </div>
@@ -437,13 +437,17 @@
       <label class="row" style="gap: 6px; align-items: center; font-size: 12px;">
         <input type="checkbox" id="pf-selfsigned"> 允许自签名证书（内网自建服务器常见）
       </label>
+      <label class="row" style="gap: 6px; align-items: center; font-size: 12px;">
+        <input type="checkbox" id="pf-compress"> SFTP 启用压缩（FTP 忽略）
+      </label>
     </div>
     <p class="hint" id="pf-hint"></p>
     <div class="modal-foot">
       <!-- 老版 FTPSettingsDialog 那排按钮是「测试连接 / 保存 / 取消」，
            连主次都一样：只有「保存」是实心主按钮（那三蓝一片的教训写在
            ui_dialogs 的注释里）。 -->
-      <button class="btn btn-outline" id="pf-test">测试连接</button>
+      <button class="btn btn-outline" id="pf-test">测试 FTP</button>
+      <button class="btn btn-outline" id="pf-test-sftp">测试 SFTP</button>
       <button class="btn btn-primary" id="pf-save">保存</button>
       <button class="btn btn-outline" id="pf-cancel">取消</button>
     </div>
@@ -585,8 +589,16 @@
       </select>
       <input class="input grow" id="sp-right-path" type="text" spellcheck="false" placeholder="本地目录或 FTP 远程目录">
       <button class="btn btn-outline" id="sp-right-browse">浏览…</button>
-      <select class="input" id="sp-right-profile"></select>
-    </div>
+        <select class="input" id="sp-right-profile"></select>
+      </div>
+      <div class="row">
+        <span class="lbl">本对包含</span>
+        <input class="input grow" id="sp-include" type="text" spellcheck="false" placeholder="如 *.dcm, *.pdf">
+      </div>
+      <div class="row">
+        <span class="lbl">本对排除</span>
+        <input class="input grow" id="sp-exclude" type="text" spellcheck="false" placeholder="如 *.tmp, cache/*">
+      </div>
     <p class="hint">FTP / SFTP 端点选一个「设置」页里的配置名（SFTP 端口按该配置的端口，通常 22）；本地端该选项无效。至少一端要是本地，且两端不能是同一个目录。</p>
     <p class="hint" id="sp-hint"></p>
     <div class="modal-foot">
@@ -663,6 +675,8 @@
     <div id="sj-list" class="ffs-joblist"></div>
     <div class="modal-foot">
       <button class="btn btn-outline" id="sj-new">新建任务…</button>
+      <button class="btn btn-outline" id="sj-import-ffs">导入 FFS XML…</button>
+      <button class="btn btn-outline" id="sj-export-ffs">导出当前 FFS XML…</button>
       <button class="btn btn-primary" id="sj-done">关闭</button>
     </div>
   </div>
@@ -688,7 +702,16 @@
         <input class="input input-num" type="number" min="1" max="8" data-var="sync_threads">
       </div>
       <div class="row">
-        <label class="check"><input type="checkbox" data-var="sync_allow_delete"> 允许删除（镜像/双向；被删/被覆盖的文件进版本目录）</label>
+        <label class="check"><input type="checkbox" data-var="sync_allow_delete"> 允许删除（镜像/双向；被删/覆盖的旧文件按「旧文件去向」处理）</label>
+      </div>
+      <div class="row">
+        <span class="lbl">旧文件去向</span>
+        <select class="input" data-var="sync_delete_mode">
+          <option value="版本目录（默认）">版本目录（默认）</option>
+          <option value="Windows 回收站（仅本地盘）">Windows 回收站（仅本地盘）</option>
+          <option value="永久删除（不可恢复）">永久删除（不可恢复）</option>
+        </select>
+        <span class="hint">UNC/FTP/SFTP 选回收站时仍回退版本目录</span>
       </div>
       <div class="row">
         <label class="check"><input type="checkbox" data-var="sync_empty_dirs"> 同步空目录（镜像/双向且允许删除时，右端多余空目录会被删除）</label>
@@ -697,6 +720,65 @@
         <span class="lbl">版本保留(天)</span>
         <input class="input input-num" type="number" min="0" max="3650" data-var="sync_version_keep_days">
         <span class="hint">0 = 不自动清理；默认 30 天</span>
+      </div>
+      <div class="row">
+        <span class="lbl">版本保留(份)</span>
+        <input class="input input-num" type="number" min="0" max="100000" data-var="sync_version_keep_max">
+        <span class="hint">0 = 不限；每个原始相对路径只留最新 N 份</span>
+      </div>
+      <div class="row">
+        <span class="lbl">至少保留(份)</span>
+        <input class="input input-num" type="number" min="0" max="100000" data-var="sync_version_keep_min">
+        <span class="hint">仅版本保留(天) > 0 时生效；按天清理时至少留 N 份</span>
+      </div>
+      <div class="row">
+        <span class="lbl">版本命名</span>
+        <select class="input" data-var="sync_version_naming">
+          <option value="按时间分文件夹（当前）">按时间分文件夹（当前）</option>
+          <option value="文件名后加时间">文件名后加时间</option>
+          <option value="覆盖同一个版本（只留最新）">覆盖同一个版本（只留最新）</option>
+        </select>
+      </div>
+      <div class="row">
+        <span class="lbl">版本目录名</span>
+        <input class="input" type="text" data-var="sync_version_dir" spellcheck="false">
+        <span class="hint">单层相对目录，默认 .transfer_versions；各端根下</span>
+      </div>
+      <div class="row">
+        <label class="check"><input type="checkbox" data-var="sync_verify_copied_files"> 复制后二进制校验（VerifyCopiedFiles，耗时翻倍）</label>
+      </div>
+      <div class="row">
+        <label class="check"><input type="checkbox" data-var="sync_detect_moves"> 检测移动文件（保存 file ID 到基线，需下次对比才生效）</label>
+      </div>
+      <div class="row">
+        <label class="check"><input type="checkbox" data-var="sync_background_priority"> 后台低优先级运行（RunWithBackgroundPriority）</label>
+      </div>
+      <div class="row">
+        <label class="check"><input type="checkbox" data-var="sync_cancel_on_error"> 遇到第一个错误就停止（Cancel；默认忽略继续）</label>
+      </div>
+      <div class="row">
+        <label class="check"><input type="checkbox" data-var="sync_lock_directories"> 同步时锁住目录（LockDirectoriesDuringSync，仅本地/UNC 根）</label>
+      </div>
+      <div class="row">
+        <label class="check"><input type="checkbox" data-var="sync_custom_use_changes"> 自定义规则按数据库检测到的变化（需先有基线；自定义模式生效）</label>
+      </div>
+      <div class="row">
+        <label class="check"><input type="checkbox" data-var="sync_vss"> 使用卷影复制读取被占用的源文件（VSS，需管理员；仅本地磁盘）</label>
+      </div>
+      <div class="row">
+        <label class="check"><input type="checkbox" data-var="sync_copy_permissions"> 复制本地文件权限/ACL（CopyFilePermissions，需权限；默认不复制）</label>
+      </div>
+      <div class="row">
+        <label class="check"><input type="checkbox" data-var="sync_long_paths"> 使用扩展长路径（\\?\，支持超过 260 字符路径）</label>
+      </div>
+      <div class="row">
+        <span class="lbl">符号链接</span>
+        <select class="input" data-var="sync_symlink_mode">
+          <option value="跳过符号链接/目录联接（默认）">跳过符号链接/目录联接（默认）</option>
+          <option value="跟随链接目标">跟随链接目标</option>
+          <option value="保留链接对象（As link，仅本地）">保留链接对象（As link，仅本地）</option>
+        </select>
+        <span class="hint">跟随模式只支持本地/UNC；FTP/SFTP 无链接语义</span>
       </div>
       <p class="hint">容差用于「时间+大小」比较（FTP 只到分钟时会自动放大到 60 秒）。并发只影响复制动作，删除/改名/保留两份仍串行。</p>
     </div>

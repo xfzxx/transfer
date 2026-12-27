@@ -1316,7 +1316,7 @@ class TransferCore(object):
                 self._write_resume_ctx(ctx_path, src, dst)
                 shutil.copy2(src, part)
             else:
-                self._ui._update_log(
+                self._ui._threadsafe_log(
                     "[续传] %s 上次已写 %.1f%%，从断点接着写"
                     % (os.path.basename(src),
                        100.0 * resume_from / max(1, new_size or resume_from)))
@@ -2478,25 +2478,37 @@ class TransferCore(object):
                 base_dir = os.path.dirname(os.path.abspath(__file__))
             except NameError:
                 base_dir = os.getcwd()
-        log_path = os.path.join(base_dir, f"transfer_failed_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.log")
+        stamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+        bases = [base_dir]
+        try:
+            data_dir = os.path.abspath(config.DATA_DIR)
+            if os.path.abspath(base_dir) != data_dir:
+                bases.append(data_dir)
+        except Exception:
+            pass
         # 【写盘失败不许打断终态】原先 `open` 一抛异常，调用方后面的
         # `_transfer_finished()` 就永远到不了 —— 按钮卡在禁用、失败明细还压在
         # 内存里、用户看不到任何提示。清单只是诊断产物，写不进去就如实说一句，
         # 该收的尾照样收。临时名 + replace：半截文件不会冒充"已保存的清单"。
-        tmp = log_path + ".tmp"
-        try:
-            with open(tmp, 'w', encoding='utf-8') as f:
-                for src_path, target_path, err in failed:
-                    f.write(f"{src_path}\t{target_path}\t{err}\n")
-            os.replace(tmp, log_path)
-            return log_path
-        except OSError as e:
+        last_err = None
+        for base in bases:
+            log_path = os.path.join(base, f"transfer_failed_{stamp}.log")
+            tmp = log_path + ".tmp"
             try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            self._ui._update_log(f"失败清单保存失败：{e}")
-            return None
+                with open(tmp, 'w', encoding='utf-8') as f:
+                    for src_path, target_path, err in failed:
+                        f.write(f"{src_path}\t{target_path}\t{err}\n")
+                os.replace(tmp, log_path)
+                return log_path
+            except OSError as e:
+                last_err = e
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+        if last_err is not None:
+            self._ui._update_log(f"失败清单保存失败：{last_err}")
+        return None
 
 
     # 【阶段2a-修改原因】签名从"传失败清单"改为"传失败数量"（补充 A）：

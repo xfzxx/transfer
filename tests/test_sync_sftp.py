@@ -275,6 +275,28 @@ def test_sftp_endpoint_is_constructed(tmp_path):
     assert ep.describe().startswith("SFTP h/backup")
 
 
+def test_sftp_compress_option_passed_to_paramiko(sftp_env):
+    env = sftp_env
+    env.profile["compress"] = True
+    ep = sync_core.SftpEndpoint(
+        {"kind": "sftp", "path": "/backup", "profile": "t"}, env.profiles)
+    try:
+        ep._get_conn()
+        assert ep._conns
+        client, _sftp = ep._conns[0]
+        assert client.kwargs["compress"] is True
+    finally:
+        ep.close()
+
+
+def test_web_sftp_test_connection(sftp_env):
+    from web_app import WebBridge
+    r = WebBridge.sftp_test({
+        "host": "fake-host", "port": 22, "user": "u", "password": "p",
+        "remote_dir": "/", "compress": True})
+    assert r["ok"] is True and "SFTP" in r["message"]
+
+
 def test_sftp_list_remote_dirs(sftp_env):
     env = sftp_env
     r = sync_core.list_remote_dirs("sftp", env.profiles, "t", "/")

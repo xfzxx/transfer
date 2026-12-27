@@ -49,6 +49,11 @@ from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 _tb_datas = collect_data_files('ttkbootstrap')
 _tb_hidden = collect_submodules('ttkbootstrap')
+try:
+    _dnd_datas = collect_data_files('tkinterdnd2')
+    _dnd_hidden = collect_submodules('tkinterdnd2')
+except Exception:
+    _dnd_datas, _dnd_hidden = [], []
 
 # ============================ 功能C3/C4：Web 前端资源 ============================
 # 【为什么必须写在这里】Web 档（C3=pywebview / C4=stdlib HTTP）把界面渲染成了
@@ -134,14 +139,14 @@ a = Analysis(
     ['web_app.py'],
     pathex=[],
     binaries=[],
-    datas=_tb_datas + _web_datas + _pv_datas,
+    datas=_tb_datas + _dnd_datas + _web_datas + _pv_datas,
     # 【2026-11-04 记一笔】`notify_win` 是函数内 import（`_notify_run_end` 里），
     # 特意验证过 PyInstaller **能自动识别函数级 import**：不登记 hiddenimports 时
     # `build\...\Analysis-00.toc` 里也能查到它（实测 1 条）。所以这里**不加**登记
     # —— 保持 spec 少一处需要跟着代码改的地方。
     # ⚠️ 查它有没有进包，别用 `pyi-archive_viewer -l`（默认不递归，纯 py 模块在 PYZ 里，
     #   永远 grep 不到）；用 `-l -r`，或者直接 grep Analysis-00.toc。
-    hiddenimports=_tb_hidden + ['PIL._tkinter_finder'] + ['web_kit', 'web_app', 'web_host', 'sync_native'] + _pv_hidden,
+    hiddenimports=_tb_hidden + _dnd_hidden + ['PIL._tkinter_finder'] + ['web_kit', 'web_app', 'web_host', 'sync_native'] + _pv_hidden,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

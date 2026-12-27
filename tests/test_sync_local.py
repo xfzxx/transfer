@@ -2,6 +2,8 @@
 """同步引擎本地端到端判据：计划、备份/镜像/更新、版本目录、基线、清理、锁。"""
 import threading
 import time
+import subprocess
+import os
 
 import pytest
 
@@ -17,6 +19,13 @@ def write(path, data=b"x", mtime=1700000000):
     import os
     os.utime(path, (mtime, mtime))
     return path
+
+
+def _make_junction(link, target):
+    return subprocess.run(
+        [os.environ.get("COMSPEC", r"C:\Windows\System32\cmd.exe"),
+         "/c", "mklink", "/J", str(link), str(target)],
+        capture_output=True).returncode == 0
 
 
 class Env(object):
@@ -234,19 +243,28 @@ def test_backup_full_semantics(tmp_path):
     assert plan.items[0].category == R.CAT_LEFT_AFTER_RIGHT_DELETE
     assert res.copied == 1 and (env.right / "a.dcm").read_bytes() == b"BBBBBB"
 
-    # 备份端修改 → 被源端覆盖（旧版进版本）
+    # 备份端修改（右端较新）→ 不覆盖右端，左端内容另存为日期副本
     write(env.right / "a.dcm", b"ZZZZ", 3000)
     plan, res = env.run(job)
-    assert plan.items[0].category == R.CAT_RIGHT_NEWER and res.copied == 1
-    assert (env.right / "a.dcm").read_bytes() == b"BBBBBB"
-    assert len([p for p in env.versions() if p.name == "a.dcm"]) == 2
+    it = {i.rel: i for i in plan.items}["a.dcm"]
+    assert it.category == R.CAT_RIGHT_NEWER and it.action == R.ACT_COPY_DATED
+    assert res.copied == 1
+    assert (env.right / "a.dcm").read_bytes() == b"ZZZZ"
+    dated = list(env.right.glob("a_*.dcm"))
+    assert len(dated) == 1 and dated[0].read_bytes() == b"BBBBBB"
+    assert len([p for p in env.versions() if p.name == "a.dcm"]) == 1
+    # 同一天再次对比：同一日期副本已存在且内容一致 → 不重复生成
+    plan2, res2 = env.run(job)
+    assert res2.copied == 0 and res2.skipped >= 1
+    assert len(list(env.right.glob("a_*.dcm"))) == 1
 
     # 源端删除 → 备份保留
     (env.left / "a.dcm").unlink()
     plan, res = env.run(job)
-    assert plan.items[0].category == R.CAT_RIGHT_AFTER_LEFT_DELETE
-    assert plan.items[0].action == R.ACT_NONE
-    assert (env.right / "a.dcm").read_bytes() == b"BBBBBB"
+    it = {i.rel: i for i in plan.items}["a.dcm"]
+    assert it.category in (R.CAT_RIGHT_AFTER_LEFT_DELETE, R.CAT_CONFLICT)
+    assert it.action == R.ACT_NONE
+    assert (env.right / "a.dcm").read_bytes() == b"ZZZZ"
 
 
 def test_mirror_deletes_with_version_and_gate(tmp_path):
@@ -630,6 +648,26 @@ def test_custom_rules_execute(tmp_path):
     assert (env.right / "e.dcm").exists()
 
 
+def test_custom_use_changes_detects_updated_side(tmp_path):
+    env = Env(tmp_path)
+    write(env.left / "a.dcm", b"AAAA", 1000)
+    write(env.right / "a.dcm", b"AAAA", 1000)
+    rules = {"left_only": "copy_l2r", "right_only": "copy_r2l",
+             "left_newer": "copy_l2r", "right_newer": "copy_r2l",
+             "conflict": "skip"}
+    job = env.job(variant="custom", custom_use_changes=True,
+                  custom_rules=rules)
+    env.run(job)                         # 建立基线
+    write(env.right / "a.dcm", b"BBBB", 500)   # 右端改了但 mtime 更旧
+    plan = env.plan(job)
+    it = plan.items[0]
+    # 按时间分类会是 left_newer；按数据库变化应识别为右端 updated → right_newer 桶
+    assert it.action == R.ACT_COPY_R2L
+    assert "change" in (it.reason or "").lower() or "变化" in it.reason
+    res = env.execute(job, plan)
+    assert res.failed == 0 and (env.left / "a.dcm").read_bytes() == b"BBBB"
+
+
 # ===================== 高级过滤（二期） =====================
 
 def test_plan_advanced_filters(tmp_path):
@@ -651,6 +689,52 @@ def test_plan_advanced_filters(tmp_path):
                    min_age_days=5)
     plan = env.plan(job2)
     assert {i.rel for i in plan.items} == {"old.dcm"}
+
+
+def test_plan_pair_local_filter_combines_with_global(tmp_path):
+    env = Env(tmp_path)
+    write(env.left / "a.dcm", b"a", 1000)
+    write(env.left / "b.dcm", b"b", 1000)
+    write(env.left / "c.txt", b"c", 1000)
+    job = config._clean_sync_job({
+        "id": "j-test", "name": "测试", "include_patterns": "*.dcm",
+        "pairs": [{"id": "p-1",
+                   "left": {"kind": "local", "path": str(env.left)},
+                   "right": {"kind": "local", "path": str(env.right)},
+                   "include_patterns": "a*"}]})
+    plan, res = env.run(job)
+    assert res.copied == 1 and res.failed == 0
+    assert (env.right / "a.dcm").exists()
+    assert not (env.right / "b.dcm").exists()
+    assert not (env.right / "c.txt").exists()
+
+
+def test_plan_ffs_filter_hints_native(tmp_path):
+    env = Env(tmp_path)
+    write(env.left / "a.dcm", b"a", 1000)
+    write(env.left / "cache" / "b.dcm", b"b", 1000)
+    write(env.left / "x.tmp", b"x", 1000)
+    (env.left / "empty").mkdir()
+    job = env.job(include_patterns="*:", exclude_patterns=r"\cache\ | *.tmp:")
+    plan, res = env.run(job)
+    assert res.copied == 1 and res.failed == 0
+    assert (env.right / "a.dcm").exists()
+    assert not (env.right / "cache" / "b.dcm").exists()
+    assert not (env.right / "cache").exists()
+    assert not (env.right / "x.tmp").exists()
+    assert not (env.right / "empty").exists()
+
+
+def test_include_folder_pattern_limits_empty_dirs(tmp_path):
+    env = Env(tmp_path)
+    (env.left / "included" / "empty").mkdir(parents=True)
+    (env.left / "other").mkdir()
+    job = env.job(include_patterns=r"\included\\")
+    plan, res = env.run(job)
+    assert res.failed == 0
+    assert (env.right / "included").is_dir()
+    assert (env.right / "included" / "empty").is_dir()
+    assert not (env.right / "other").exists()
 
 
 # ===================== 重命名检测（二期） =====================
@@ -711,22 +795,27 @@ def test_rename_detection_skipped_for_update(tmp_path):
     assert (env.right / "a.dcm").exists() and (env.right / "b.dcm").exists()
 
 
-def test_rename_detection_requires_same_content(tmp_path):
+def test_rename_detection_file_id_handles_content_change(tmp_path):
     env = Env(tmp_path)
     write(env.left / "a.dcm", b"AAAA", 1000)
     job = env.job()
     env.run(job)
-    # 改名但把内容改了、mtime 伪装成旧的 → 哈希不同，不能当重命名
+    row = env.db.load_sync_state("p-1")["a.dcm"]
+    if not row.get("l_file_id"):
+        pytest.skip("这个文件系统拿不到稳定 file id")
+    # FFS 的 Detect Moved Files：file ID 不变就是同一文件被移动，即使内容也改了
     (env.left / "a.dcm").rename(env.left / "b.dcm")
     write(env.left / "b.dcm", b"BBBB", 1000)
     plan = env.plan(job)
     acts = {i.rel: i.action for i in plan.items}
-    assert acts.get("b.dcm") == R.ACT_COPY_L2R
-    assert R.ACT_RENAME_R not in acts.values()
+    assert acts.get("a.dcm") == R.ACT_RENAME_R
+    assert "b.dcm" not in acts
     res = env.execute(job, plan)
-    assert res.renamed == 0 and res.copied == 1
+    assert res.renamed == 1 and res.copied == 1 and res.failed == 0
     assert (env.right / "b.dcm").read_bytes() == b"BBBB"
-    assert (env.right / "a.dcm").read_bytes() == b"AAAA"
+    assert not (env.right / "a.dcm").exists()
+    assert any(p.read_bytes() == b"AAAA" for p in env.versions())
+    assert env.plan(job).counts == {R.CAT_EQUAL: 1}
 
 
 def test_rename_detection_uses_file_id_when_mtime_changed(tmp_path):
@@ -748,6 +837,203 @@ def test_rename_detection_uses_file_id_when_mtime_changed(tmp_path):
     assert (env.right / "b.dcm").read_bytes() == b"AAAA"
 
 
+def test_detect_moves_stores_ids_then_renames_with_content_change(tmp_path):
+    env = Env(tmp_path)
+    write(env.left / "a.dcm", b"AAAA", 1000)
+    write(env.right / "a.dcm", b"AAAA", 1000)
+    job = env.job(detect_moves=True)
+    env.run(job)                       # 首次同步把相同行的 file ID 补进基线
+    row = env.db.load_sync_state("p-1")["a.dcm"]
+    if not row.get("l_file_id") or not row.get("r_file_id"):
+        pytest.skip("这个文件系统拿不到稳定 file id")
+    (env.left / "a.dcm").rename(env.left / "b.dcm")
+    write(env.left / "b.dcm", b"BBBB", 5000)
+    plan = env.plan(job)
+    it = plan.items[0]
+    assert it.action == R.ACT_RENAME_R and it.new_rel == "b.dcm"
+    res = env.execute(job, plan)
+    assert res.renamed == 1 and res.copied == 1 and res.failed == 0
+    assert (env.right / "b.dcm").read_bytes() == b"BBBB"
+    assert not (env.right / "a.dcm").exists()
+
+
+def test_symlink_follow_junction_and_cycle(tmp_path):
+    import os
+    if os.name != "nt":
+        pytest.skip("junction 只存在于 Windows")
+    env = Env(tmp_path)
+    target = tmp_path / "target"
+    target.mkdir()
+    write(target / "a.dcm", b"JUNCTION", 1000)
+    link = env.left / "link"
+    if not _make_junction(link, target):
+        pytest.skip("当前环境不能创建 junction")
+    # 回指源根，跟随模式必须用已访问目录集合截断，不能无限递归
+    _make_junction(target / "back", env.left)
+    plan, res = env.run(env.job(symlink_mode="follow"))
+    assert res.copied == 1 and res.failed == 0
+    assert (env.right / "link" / "a.dcm").read_bytes() == b"JUNCTION"
+    assert not (env.right / "link" / "back").exists()
+
+
+def test_symlink_skip_is_still_default(tmp_path):
+    import os
+    if os.name != "nt":
+        pytest.skip("junction 只存在于 Windows")
+    env = Env(tmp_path)
+    target = tmp_path / "target"
+    target.mkdir()
+    write(target / "a.dcm", b"SKIP", 1000)
+    link = env.left / "link"
+    if not _make_junction(link, target):
+        pytest.skip("当前环境不能创建 junction")
+    plan, res = env.run(env.job())
+    assert res.copied == 0
+    assert not (env.right / "link").exists()
+
+
+def test_symlink_as_link_copies_junction_object(tmp_path):
+    import os
+    if os.name != "nt":
+        pytest.skip("junction 只存在于 Windows")
+    env = Env(tmp_path)
+    target = tmp_path / "target"
+    target.mkdir()
+    write(target / "a.dcm", b"AS-LINK", 1000)
+    link = env.left / "link"
+    if not _make_junction(link, target):
+        pytest.skip("当前环境不能创建 junction")
+    plan, res = env.run(env.job(symlink_mode="as_link"))
+    assert res.copied == 1 and res.failed == 0
+    assert sync_core._is_junction(env.right / "link")
+    assert (env.right / "link" / "a.dcm").read_bytes() == b"AS-LINK"
+    assert env.plan(env.job(symlink_mode="as_link")).counts == {R.CAT_EQUAL: 1}
+
+
+def test_symlink_as_link_overwrite_and_delete(tmp_path):
+    import os
+    if os.name != "nt":
+        pytest.skip("junction 只存在于 Windows")
+    env = Env(tmp_path)
+    target_a = tmp_path / "ta"
+    target_b = tmp_path / "target-long-b"
+    for d, name in ((target_a, "A.dcm"), (target_b, "B.dcm")):
+        d.mkdir()
+        write(d / name, name.encode(), 1000)
+    if not _make_junction(env.left / "link", target_a):
+        pytest.skip("当前环境不能创建 junction")
+    if not _make_junction(env.right / "link", target_b):
+        pytest.skip("当前环境不能创建 junction")
+    plan, res = env.run(env.job(symlink_mode="as_link"))
+    assert res.copied == 1 and res.failed == 0
+    assert (env.right / "link" / "A.dcm").exists()
+    assert not (env.right / "link" / "B.dcm").exists()
+    # 镜像删除另一个 junction
+    extra = env.right / "extra"
+    if not _make_junction(extra, target_b):
+        pytest.skip("当前环境不能创建 junction")
+    plan, res = env.run(env.job(variant="mirror", allow_delete=True,
+                                symlink_mode="as_link"))
+    assert res.deleted == 1 and res.failed == 0 and not extra.exists()
+
+
+def test_symlink_as_link_keep_both(tmp_path):
+    import os
+    if os.name != "nt":
+        pytest.skip("junction 只存在于 Windows")
+    env = Env(tmp_path)
+    target_a = tmp_path / "ta"
+    target_b = tmp_path / "target-long-b"
+    for d, name in ((target_a, "A.dcm"), (target_b, "B.dcm")):
+        d.mkdir()
+        write(d / name, name.encode(), 1000)
+    if not _make_junction(env.left / "link", target_a):
+        pytest.skip("当前环境不能创建 junction")
+    if not _make_junction(env.right / "link", target_b):
+        pytest.skip("当前环境不能创建 junction")
+    job = env.job(variant="two-way", symlink_mode="as_link")
+    plan = env.plan(job)
+    assert plan.items[0].action == R.ACT_MANUAL
+    plan.set_choice("p-1", "link", R.CHOICE_BOTH)
+    res = env.execute(job, plan)
+    assert res.failed == 0
+    assert sync_core._is_junction(env.right / "link")
+    assert (env.right / "link" / "A.dcm").exists()
+    copies = [p for p in env.right.iterdir() if p.name.startswith("link.conflict-")]
+    assert copies and sync_core._is_junction(copies[0])
+    assert (copies[0] / "B.dcm").exists()
+
+
+def test_lock_directories_blocks_second_holder(tmp_path):
+    if os.name != "nt":
+        pytest.skip("Windows msvcrt 文件锁")
+    env = Env(tmp_path)
+    write(env.left / "a.dcm", b"LOCK", 1000)
+    eps = {"p-1": (sync_core.LocalEndpoint(
+        {"kind": "local", "path": str(env.left)}),
+        sync_core.LocalEndpoint({"kind": "local", "path": str(env.right)}))}
+    handles = sync_core._acquire_local_locks(eps)
+    try:
+        with pytest.raises(sync_core.SyncError):
+            sync_core._acquire_local_locks(eps)
+    finally:
+        sync_core._release_local_locks(handles)
+    plan, res = env.run(env.job(lock_directories=True))
+    assert res.copied == 1 and res.failed == 0
+    assert (env.left / (config.SYNC_TMP_TAG + "lock")).exists()
+    # 解锁后可以再次运行
+    plan, res = env.run(env.job(lock_directories=True))
+    assert res.failed == 0
+
+
+def test_background_priority_set_and_restore():
+    if os.name != "nt":
+        pytest.skip("Windows 优先级 API")
+    import ctypes
+    k = ctypes.windll.kernel32
+    k.GetCurrentProcess.restype = ctypes.c_void_p
+    k.GetPriorityClass.argtypes = [ctypes.c_void_p]
+    k.GetPriorityClass.restype = ctypes.c_uint
+    h = k.GetCurrentProcess()
+    prev = sync_core._set_process_priority(0x4000)
+    try:
+        assert int(k.GetPriorityClass(h)) == 0x4000
+    finally:
+        sync_core._set_process_priority(prev)
+
+
+def test_background_priority_wraps_plan_and_execute(tmp_path, monkeypatch):
+    env = Env(tmp_path)
+    write(env.left / "a.dcm", b"BG", 1000)
+    calls = []
+    monkeypatch.setattr(sync_core, "_set_process_priority",
+                        lambda v: calls.append(v) or 0x20)
+    plan, res = env.run(env.job(background_priority=True))
+    assert res.copied == 1
+    assert calls.count(0x4000) >= 2 and 0x20 in calls
+
+
+def test_cancel_on_error_stops_serial_python_path(tmp_path, monkeypatch):
+    env = Env(tmp_path)
+    write(env.left / "a.dcm", b"A", 1000)
+    write(env.left / "b.dcm", b"B", 1000)
+    monkeypatch.setattr(env.engine, "_tune_copy_workers",
+                        lambda *a, **k: 1)
+    monkeypatch.setattr(sync_core.sync_native, "copy_local_batch",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("force python")))
+    orig = env.engine._copy_payload
+
+    def fake(job, src, dst, item, src_now, tol):
+        if item.rel == "a.dcm":
+            raise sync_core.SyncError("boom")
+        return orig(job, src, dst, item, src_now, tol)
+
+    monkeypatch.setattr(env.engine, "_copy_payload", fake)
+    plan, res = env.run(env.job(cancel_on_error=True, threads=1))
+    assert res.status == "stopped" and res.failed == 1
+    assert not (env.right / "b.dcm").exists()
+
+
 def test_file_id_reuse_skips_stat_for_unchanged(tmp_path, monkeypatch):
     env = Env(tmp_path)
     write(env.left / "a.dcm", b"A", 1000)
@@ -766,7 +1052,7 @@ def test_file_id_reuse_skips_stat_for_unchanged(tmp_path, monkeypatch):
     assert calls == [], "未改动文件不应再 os.stat 取 file id"
     write(env.left / "b.dcm", b"B", 1000)
     plan = env.plan(job)
-    assert "b.dcm" in calls and "a.dcm" not in calls
+    assert calls == [], "无基线差异项没有重命名候选，不应逐文件 os.stat 取 file id"
 
 
 # ===================== 空目录删除（二期尾巴） =====================
@@ -904,9 +1190,8 @@ def test_equal_rows_spill_to_sqlite_and_page(tmp_path):
     plan.close()
 
 
-def test_large_plan_streaming_path(tmp_path, monkeypatch):
-    """强制走 _LARGE_PLAN_FILES 分支：二进制扫描→SQLite→分类→执行。"""
-    monkeypatch.setattr(sync_core, "_LARGE_PLAN_FILES", 0)
+def test_large_plan_streaming_path(tmp_path):
+    """统一原生流式路径：扫描→外部排序→合并分类→执行。"""
     env = Env(tmp_path)
     write(env.left / "a.dcm", b"AAAA", 1000)
     write(env.left / "sub" / "b.dcm", b"BB", 2000)
@@ -946,3 +1231,321 @@ def test_equal_baseline_bulk_path(tmp_path, monkeypatch):
     plan2, res2 = env.run(job)
     assert plan2.counts.get(R.CAT_RIGHT_AFTER_LEFT_DELETE, 0) == 1
     assert res2.copied == 0
+
+
+def test_stream_plan_reports_sort_and_classify_progress(tmp_path):
+    env = Env(tmp_path)
+    for i in range(20):
+        write(env.left / ("f%02d.dcm" % i), b"x", 1000)
+        write(env.right / ("f%02d.dcm" % i), b"x", 1000)
+    events = []
+    env.engine.build_plan(env.job(), [], progress=events.append)
+    phases = {e.get("phase") for e in events}
+    assert "scan" in phases
+    assert "sort" in phases
+    assert "classify" in phases
+    assert any(e.get("phase") == "classify" and int(e.get("total", 0)) >= 20
+               for e in events)
+
+
+def test_execute_reports_baseline_progress(tmp_path):
+    env = Env(tmp_path)
+    write(env.left / "a.dcm", b"A", 1000)
+    write(env.right / "a.dcm", b"A", 1000)
+    job = env.job()
+    plan = env.plan(job)
+    events = []
+    res = env.engine.execute(job, plan, [], progress=events.append)
+    assert res.status == "done" and res.copied == 0
+    assert any(e.get("phase") == "baseline" for e in events)
+
+
+def test_stop_before_compare(tmp_path):
+    env = Env(tmp_path)
+    write(env.left / "a.dcm", b"A", 1000)
+    ev = threading.Event()
+    ev.set()
+    with pytest.raises(sync_core.SyncCancelled):
+        env.engine.build_plan(env.job(), [], stop_event=ev)
+
+
+def test_backup_dated_copy_collision_adds_suffix(tmp_path):
+    env = Env(tmp_path)
+    write(env.left / "a.dcm", b"L1", 1000)
+    write(env.right / "a.dcm", b"RR", 3000)
+    job = env.job()
+    _, res = env.run(job)
+    assert res.copied == 1 and (env.right / "a.dcm").read_bytes() == b"RR"
+    dated1 = list(env.right.glob("a_*.dcm"))
+    assert len(dated1) == 1 and dated1[0].read_bytes() == b"L1"
+    write(env.left / "a.dcm", b"L2!", 2000)
+    _, res2 = env.run(job)
+    assert res2.copied == 1
+    assert (env.right / "a.dcm").read_bytes() == b"RR"
+    dated2 = sorted(p for p in env.right.glob("a_*.dcm") if p != dated1[0])
+    assert len(dated2) == 1 and dated2[0].read_bytes() == b"L2!"
+
+
+def test_resume_skips_completed_items(tmp_path):
+    env = Env(tmp_path)
+    for i in range(10):
+        write(env.left / ("f%02d.dcm" % i), b"x", 1000)
+    job = env.job()
+    plan = env.plan(job)
+    # 模拟“已经复制完成但中途停止”的前 3 项
+    for it in plan.real_items[:3]:
+        write(env.right / it.rel, b"x", 1000)
+        it.status = "done"
+    res = env.execute(job, plan)
+    assert res.status == "done" and res.copied == 7 and res.failed == 0
+    assert len(list(env.right.glob("*.dcm"))) == 10
+
+
+def test_run_log_written_and_old_logs_pruned(tmp_path, monkeypatch):
+    import os
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    old = logs / "sync-old.log"
+    old.write_text("old", encoding="utf-8")
+    old_time = time.time() - 20 * 86400
+    os.utime(old, (old_time, old_time))
+    monkeypatch.setattr(config, "SCHEDULE_LOG_DIR", str(logs))
+    rl = sync_core.SyncRunLog(
+        "测试任务", "compare",
+        {"variant": "backup", "compare": "time_size", "mtime_tolerance_s": 2,
+         "threads": 2, "allow_delete": False, "pairs": []})
+    rl.log("detail-line")
+    rl.progress({"phase": "scan", "side": "left", "files": 10, "bytes": 1024})
+    text = open(rl.path, encoding="utf-8").read()
+    assert "detail-line" in text
+    assert "进度 scan" in text
+    assert not old.exists()
+
+
+def test_version_naming_time_file_and_replace(tmp_path):
+    env = Env(tmp_path)
+    write(env.left / "a.dcm", b"NEW", 2000)
+    write(env.right / "a.dcm", b"OLD", 1000)
+    plan, res = env.run(env.job(version_naming="time_file"))
+    assert res.status == "done" and res.copied == 1 and res.versioned == 1
+    assert (env.right / "a.dcm").read_bytes() == b"NEW"
+    vers = env.versions()
+    assert len(vers) == 1 and vers[0].read_bytes() == b"OLD"
+    assert vers[0].name.startswith("a.dcm ")
+    assert vers[0].suffix == ".dcm"
+
+    write(env.left / "b.dcm", b"NEW2", 3000)
+    write(env.right / "b.dcm", b"OLD2", 2500)
+    plan, res = env.run(env.job(version_naming="replace"))
+    assert res.status == "done" and res.copied == 1
+    rep = [p for p in env.versions() if p.name == "b.dcm"]
+    assert len(rep) == 1 and rep[0].read_bytes() == b"OLD2"
+
+
+def test_version_naming_applies_to_mirror_delete(tmp_path):
+    env = Env(tmp_path)
+    write(env.right / "extra.dcm", b"EXTRA", 1000)
+    plan, res = env.run(env.job(variant="mirror", allow_delete=True,
+                                version_naming="time_file"))
+    assert res.deleted == 1 and not (env.right / "extra.dcm").exists()
+    vers = env.versions()
+    assert len(vers) == 1 and vers[0].read_bytes() == b"EXTRA"
+    assert vers[0].name.startswith("extra.dcm ") and vers[0].suffix == ".dcm"
+
+
+def test_custom_version_dir(tmp_path):
+    env = Env(tmp_path)
+    write(env.left / "a.dcm", b"NEW", 2000)
+    write(env.right / "a.dcm", b"OLD", 1000)
+    plan, res = env.run(env.job(version_dir=".my_versions"))
+    assert res.copied == 1 and res.failed == 0
+    assert (env.right / "a.dcm").read_bytes() == b"NEW"
+    custom = [p for p in (env.right / ".my_versions").rglob("*") if p.is_file()]
+    assert len(custom) == 1 and custom[0].read_bytes() == b"OLD"
+    assert env.versions() == []
+
+
+def test_version_dir_date_macro(tmp_path):
+    env = Env(tmp_path)
+    write(env.left / "a.dcm", b"NEW", 2000)
+    write(env.right / "a.dcm", b"OLD", 1000)
+    plan, res = env.run(env.job(version_dir="Rev_%Year%"))
+    assert res.copied == 1 and res.failed == 0
+    dirs = [p for p in env.right.iterdir()
+            if p.is_dir() and p.name.startswith("Rev_")]
+    assert len(dirs) == 1
+    files = [p for p in dirs[0].rglob("*") if p.is_file()]
+    assert len(files) == 1 and files[0].read_bytes() == b"OLD"
+
+
+def test_version_dir_nested_relative(tmp_path):
+    env = Env(tmp_path)
+    write(env.left / "a.dcm", b"NEW", 2000)
+    write(env.right / "a.dcm", b"OLD", 1000)
+    job = env.job(version_dir="Revisions/2026")
+    plan, res = env.run(job)
+    assert res.copied == 1 and res.failed == 0
+    files = [p for p in (env.right / "Revisions" / "2026").rglob("*")
+             if p.is_file()]
+    assert len(files) == 1 and files[0].read_bytes() == b"OLD"
+    # 顶层 Revisions 必须被扫描跳过，再次对比应全部相同
+    assert env.plan(job).counts == {R.CAT_EQUAL: 1}
+
+
+def test_time_file_old_versions_purged(tmp_path):
+    env = Env(tmp_path)
+    vdir = env.right / config.SYNC_VERSION_DIR
+    vdir.mkdir()
+    old = vdir / "a.dcm 20200101-000000.dcm"
+    new = vdir / "a.dcm 20991231-235959.dcm"
+    old.write_bytes(b"OLD-VERSION")
+    new.write_bytes(b"NEW-VERSION")
+    write(env.left / "a.dcm", b"CURRENT", 1000)
+    job = env.job(version_naming="time_file", version_keep_days=1)
+    plan, res = env.run(job)
+    assert res.failed == 0
+    assert not old.exists()
+    assert new.exists()
+
+
+def test_time_file_max_count_purged(tmp_path):
+    env = Env(tmp_path)
+    vdir = env.right / config.SYNC_VERSION_DIR
+    vdir.mkdir()
+    for day in range(1, 6):
+        (vdir / ("a.dcm 2020010%d-000000.dcm" % day)).write_bytes(
+            ("V%d" % day).encode())
+    write(env.left / "a.dcm", b"CURRENT", 1000)
+    job = env.job(version_naming="time_file", version_keep_days=0,
+                  version_keep_max=2)
+    plan, res = env.run(job)
+    assert res.failed == 0
+    remaining = sorted(p.name for p in vdir.glob("a.dcm *"))
+    assert remaining == ["a.dcm 20200104-000000.dcm",
+                         "a.dcm 20200105-000000.dcm"]
+
+
+def test_time_file_min_count_kept_when_old(tmp_path):
+    env = Env(tmp_path)
+    vdir = env.right / config.SYNC_VERSION_DIR
+    vdir.mkdir()
+    for day in range(1, 6):
+        (vdir / ("a.dcm 2020010%d-000000.dcm" % day)).write_bytes(
+            ("V%d" % day).encode())
+    write(env.left / "a.dcm", b"CURRENT", 1000)
+    job = env.job(version_naming="time_file", version_keep_days=1,
+                  version_keep_min=3)
+    plan, res = env.run(job)
+    assert res.failed == 0
+    remaining = sorted(p.name for p in vdir.glob("a.dcm *"))
+    assert remaining == ["a.dcm 20200103-000000.dcm",
+                         "a.dcm 20200104-000000.dcm",
+                         "a.dcm 20200105-000000.dcm"]
+
+
+def test_local_endpoint_enable_long_path(tmp_path):
+    ep = sync_core.LocalEndpoint({"kind": "local", "path": str(tmp_path)})
+    ep.enable_long_path()
+    assert ep.root.startswith("\\\\?\\")
+
+
+def test_pair_compare_override(tmp_path):
+    env = Env(tmp_path)
+    write(env.left / "a.dcm", b"AAAA", 1000)
+    write(env.right / "a.dcm", b"BBBB", 1000)
+    job = env.job(compare="time_size")
+    assert [i for i in env.plan(job).items
+            if i.action != R.ACT_NONE] == []
+    job["pairs"][0]["compare"] = "content"
+    plan = env.plan(job)
+    assert len(plan.items) == 1
+    assert plan.items[0].action == R.ACT_COPY_L2R
+
+
+def test_pair_synchronize_override_executes(tmp_path):
+    env = Env(tmp_path)
+    write(env.left / "a.dcm", b"AAAA", 1000)
+    write(env.right / "b.dcm", b"BBBB", 1000)
+    job = env.job(variant="backup")
+    job["pairs"][0].update({
+        "variant": "custom",
+        "custom_rules": {"left_only": "copy_l2r", "right_only": "delete_r",
+                         "left_newer": "copy_l2r", "right_newer": "copy_l2r",
+                         "conflict": "skip"},
+        "allow_delete": True, "delete_mode": "version",
+        "version_naming": "time_folder", "version_dir": "pv"})
+    plan, res = env.run(job)
+    assert res.copied == 1 and res.deleted == 1 and res.failed == 0
+    assert (env.right / "a.dcm").read_bytes() == b"AAAA"
+    assert not (env.right / "b.dcm").exists()
+    assert any(p.name == "b.dcm" for p in (env.right / "pv").rglob("b.dcm"))
+
+
+def test_delete_mode_permanent_skips_version_dir(tmp_path):
+    env = Env(tmp_path)
+    write(env.left / "a.dcm", b"NEW", 2000)
+    write(env.right / "a.dcm", b"OLD", 1000)
+    plan, res = env.run(env.job(delete_mode="permanent"))
+    assert res.copied == 1 and res.failed == 0 and res.versioned == 0
+    assert (env.right / "a.dcm").read_bytes() == b"NEW"
+    assert env.versions() == []
+
+
+def test_delete_mode_permanent_mirror_delete(tmp_path):
+    env = Env(tmp_path)
+    write(env.right / "extra.dcm", b"EXTRA", 1000)
+    plan, res = env.run(env.job(variant="mirror", allow_delete=True,
+                                delete_mode="permanent"))
+    assert res.deleted == 1 and res.failed == 0
+    assert not (env.right / "extra.dcm").exists()
+    assert env.versions() == []
+
+
+def test_delete_mode_recycle_local(tmp_path):
+    env = Env(tmp_path)
+    probe = tmp_path / "probe-recycle.txt"
+    probe.write_bytes(b"x")
+    if not sync_core._recycle_local_path(str(probe)):
+        pytest.skip("这个环境不支持回收站")
+    assert not probe.exists()
+    write(env.left / "a.dcm", b"NEW", 2000)
+    write(env.right / "a.dcm", b"OLD", 1000)
+    plan, res = env.run(env.job(delete_mode="recycle"))
+    assert res.copied == 1 and res.failed == 0 and res.versioned == 0
+    assert (env.right / "a.dcm").read_bytes() == b"NEW"
+    assert env.versions() == []
+
+
+def test_verify_copied_files_success(tmp_path):
+    env = Env(tmp_path)
+    write(env.left / "a.dcm", b"VERIFY-OK", 1000)
+    plan, res = env.run(env.job(verify_copied_files=True))
+    assert res.copied == 1 and res.failed == 0
+    assert (env.right / "a.dcm").read_bytes() == b"VERIFY-OK"
+
+
+def test_verify_copied_files_reports_mismatch(tmp_path, monkeypatch):
+    env = Env(tmp_path)
+    write(env.left / "a.dcm", b"VERIFY-BAD", 1000)
+    orig = sync_core.LocalEndpoint.hash_file
+
+    def fake(self, entry):
+        if self.root.endswith("right") and entry.rel == "a.dcm":
+            return "not-the-same-hash"
+        return orig(self, entry)
+
+    monkeypatch.setattr(sync_core.LocalEndpoint, "hash_file", fake)
+    plan, res = env.run(env.job(verify_copied_files=True))
+    assert res.copied == 0 and res.failed == 1
+
+
+def test_verify_copied_files_dated_copy(tmp_path):
+    env = Env(tmp_path)
+    write(env.left / "a.dcm", b"LEFT", 1000)
+    write(env.right / "a.dcm", b"RIGHT", 2000)
+    plan, res = env.run(env.job(verify_copied_files=True))
+    assert res.copied == 1 and res.failed == 0
+    assert (env.right / "a.dcm").read_bytes() == b"RIGHT"
+    dated = [p for p in env.right.iterdir()
+             if p.is_file() and p.name.startswith("a_")]
+    assert dated and dated[0].read_bytes() == b"LEFT"

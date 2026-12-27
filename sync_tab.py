@@ -12,6 +12,7 @@ r"""「同步」页（Tk 侧，L6）—— FreeFileSync 式同步的界面与后
 import collections
 import csv
 import os
+import subprocess
 import threading
 import time
 import traceback
@@ -27,11 +28,25 @@ import state_db
 import sync_core
 import sync_realtime
 import sync_rules as R
+import ui_dialogs
+import ui_dnd
 
 _VARIANT_LABELS = [config.SYNC_VARIANT_LABELS[v] for v in R.SUPPORTED_VARIANTS]
 _COMPARE_LABELS = [config.SYNC_COMPARE_LABELS[c] for c in config.SYNC_COMPARE_MODES]
 _LABEL_TO_VARIANT = {v: k for k, v in config.SYNC_VARIANT_LABELS.items()}
 _LABEL_TO_COMPARE = {v: k for k, v in config.SYNC_COMPARE_LABELS.items()}
+_VERSION_NAMING_LABELS = [
+    config.SYNC_VERSION_NAMING_LABELS[v] for v in config.SYNC_VERSION_NAMINGS]
+_LABEL_TO_VERSION_NAMING = {
+    v: k for k, v in config.SYNC_VERSION_NAMING_LABELS.items()}
+_DELETE_MODE_LABELS = [
+    config.SYNC_DELETE_MODE_LABELS[v] for v in config.SYNC_DELETE_MODES]
+_LABEL_TO_DELETE_MODE = {
+    v: k for k, v in config.SYNC_DELETE_MODE_LABELS.items()}
+_SYMLINK_MODE_LABELS = [
+    config.SYNC_SYMLINK_MODE_LABELS[v] for v in config.SYNC_SYMLINK_MODES]
+_LABEL_TO_SYMLINK_MODE = {
+    v: k for k, v in config.SYNC_SYMLINK_MODE_LABELS.items()}
 _TICK_MS = 250
 _MAX_LOG_LINES = 500
 _TK_SORT_VALUES = ["名称 ↑", "名称 ↓", "左侧大小 ↑", "左侧大小 ↓",
@@ -54,6 +69,8 @@ def _tk_act_meta(d):
         if d.get("category") in ("left_newer", "right_newer"):
             return "↑", "update"
         return "＋", "new"
+    if act == "copy_dated_l2r":
+        return "↻", "update"
     if act in ("delete_l", "delete_r"):
         return "✕", "delete"
     if act == "manual":
@@ -93,6 +110,7 @@ class SyncTab(object):
         self._log_lines = collections.deque(maxlen=_MAX_LOG_LINES)
         self._log_version = 0
         self._log_shown_version = -1
+        self._run_log = None
         self._status = "idle"
         self._message = "先选好目录对，点「对比」看计划。"
         self._plan = None
@@ -140,6 +158,39 @@ class SyncTab(object):
         self.sync_max_age_days = tk.IntVar(value=int(job.get("max_age_days", 0) or 0))
         self.sync_version_keep_days = tk.IntVar(
             value=int(job.get("version_keep_days", 30) or 0))
+        self.sync_version_keep_max = tk.IntVar(
+            value=int(job.get("version_keep_max", 0) or 0))
+        self.sync_version_keep_min = tk.IntVar(
+            value=int(job.get("version_keep_min", 0) or 0))
+        self.sync_version_naming = tk.StringVar(
+            value=config.SYNC_VERSION_NAMING_LABELS.get(
+                job.get("version_naming", "time_folder"),
+                _VERSION_NAMING_LABELS[0]))
+        self.sync_delete_mode = tk.StringVar(
+            value=config.SYNC_DELETE_MODE_LABELS.get(
+                job.get("delete_mode", "version"), _DELETE_MODE_LABELS[0]))
+        self.sync_verify_copied_files = tk.BooleanVar(
+            value=bool(job.get("verify_copied_files", False)))
+        self.sync_detect_moves = tk.BooleanVar(
+            value=bool(job.get("detect_moves", False)))
+        self.sync_symlink_mode = tk.StringVar(
+            value=config.SYNC_SYMLINK_MODE_LABELS.get(
+                job.get("symlink_mode", "skip"), _SYMLINK_MODE_LABELS[0]))
+        self.sync_background_priority = tk.BooleanVar(
+            value=bool(job.get("background_priority", False)))
+        self.sync_version_dir = tk.StringVar(
+            value=job.get("version_dir", config.SYNC_VERSION_DIR))
+        self.sync_cancel_on_error = tk.BooleanVar(
+            value=bool(job.get("cancel_on_error", False)))
+        self.sync_lock_directories = tk.BooleanVar(
+            value=bool(job.get("lock_directories", False)))
+        self.sync_custom_use_changes = tk.BooleanVar(
+            value=bool(job.get("custom_use_changes", False)))
+        self.sync_vss = tk.BooleanVar(value=bool(job.get("vss", False)))
+        self.sync_copy_permissions = tk.BooleanVar(
+            value=bool(job.get("copy_permissions", False)))
+        self.sync_long_paths = tk.BooleanVar(
+            value=bool(job.get("long_paths", False)))
         # 只在 Tk 用的展示辅助
         self._page_var = tk.StringVar(value="第 0/0 页（共 0 条）")
         self._summary_var = tk.StringVar(value="还没有对比结果")
@@ -211,6 +262,28 @@ class SyncTab(object):
         self.sync_min_age_days.set(int(job.get("min_age_days", 0) or 0))
         self.sync_max_age_days.set(int(job.get("max_age_days", 0) or 0))
         self.sync_version_keep_days.set(int(job.get("version_keep_days", 30) or 0))
+        self.sync_version_keep_max.set(int(job.get("version_keep_max", 0) or 0))
+        self.sync_version_keep_min.set(int(job.get("version_keep_min", 0) or 0))
+        self.sync_version_naming.set(config.SYNC_VERSION_NAMING_LABELS.get(
+            job.get("version_naming", "time_folder"), _VERSION_NAMING_LABELS[0]))
+        self.sync_delete_mode.set(config.SYNC_DELETE_MODE_LABELS.get(
+            job.get("delete_mode", "version"), _DELETE_MODE_LABELS[0]))
+        self.sync_verify_copied_files.set(
+            bool(job.get("verify_copied_files", False)))
+        self.sync_detect_moves.set(bool(job.get("detect_moves", False)))
+        self.sync_symlink_mode.set(config.SYNC_SYMLINK_MODE_LABELS.get(
+            job.get("symlink_mode", "skip"), _SYMLINK_MODE_LABELS[0]))
+        self.sync_background_priority.set(
+            bool(job.get("background_priority", False)))
+        self.sync_version_dir.set(job.get("version_dir", config.SYNC_VERSION_DIR))
+        self.sync_cancel_on_error.set(bool(job.get("cancel_on_error", False)))
+        self.sync_lock_directories.set(bool(job.get("lock_directories", False)))
+        self.sync_custom_use_changes.set(
+            bool(job.get("custom_use_changes", False)))
+        self.sync_vss.set(bool(job.get("vss", False)))
+        self.sync_copy_permissions.set(
+            bool(job.get("copy_permissions", False)))
+        self.sync_long_paths.set(bool(job.get("long_paths", False)))
 
     def _reset_plan_state(self, message):
         with self._lock:
@@ -286,6 +359,53 @@ class SyncTab(object):
         self._reset_plan_state("已新建同步任务：%s；请添加目录对并对比" % name)
         self._log_line("新建同步任务：%s" % name)
         return True, ""
+
+    def import_ffs_job_file(self, path):
+        """从 .ffs_batch/.ffs_gui 导入为一个命名同步任务。"""
+        if self._is_busy():
+            return False, "任务运行中，不能导入同步任务"
+        try:
+            from sync_ffs import import_ffs_batch
+            job = import_ffs_batch(path)
+        except Exception as e:              # noqa: BLE001
+            return False, "读取 FFS 配置失败：%s" % e
+        if not job:
+            return False, "FFS 配置没有有效任务"
+        jobs = self._doc.setdefault("jobs", [])
+        names = {j.get("name", "") for j in jobs}
+        base = job.get("name") or "ffs-import"
+        name = base
+        n = 2
+        while name in names:
+            name = "%s_%d" % (base, n)
+            n += 1
+        job["name"] = name
+        job["id"] = "ffs-%d-%s" % (int(time.time() * 1000),
+                                   os.urandom(2).hex())
+        jobs.append(job)
+        self._doc["active"] = job["id"]
+        if not config.save_sync_jobs(self._doc):
+            jobs.pop()
+            return False, "保存失败"
+        self._load_job_vars(job)
+        self._refresh_job_combo()
+        self._reset_plan_state("已导入 FFS 配置：%s；请对比后同步" % name)
+        return True, name
+
+    def export_ffs_job_file(self, path, job_id=None):
+        """把当前（或指定）命名同步任务导出为 FFS BATCH XML。"""
+        if self._is_busy():
+            return False, "任务运行中，不能导出同步任务"
+        job = self._job_by_id(job_id) if job_id else self._active_job()
+        if job is None:
+            return False, "同步任务不存在"
+        try:
+            from sync_ffs import export_ffs_batch
+            profiles, _active = config.load_profiles()
+            export_ffs_batch(job, path, profiles=profiles)
+        except Exception as e:              # noqa: BLE001
+            return False, "导出 FFS 配置失败：%s" % e
+        return True, path
 
     def save_job_as(self, name):
         if self._is_busy():
@@ -393,6 +513,24 @@ class SyncTab(object):
         job["min_age_days"] = self._int_of(self.sync_min_age_days, 0)
         job["max_age_days"] = self._int_of(self.sync_max_age_days, 0)
         job["version_keep_days"] = self._int_of(self.sync_version_keep_days, 30)
+        job["version_keep_max"] = self._int_of(self.sync_version_keep_max, 0)
+        job["version_keep_min"] = self._int_of(self.sync_version_keep_min, 0)
+        job["version_naming"] = _LABEL_TO_VERSION_NAMING.get(
+            self.sync_version_naming.get(), "time_folder")
+        job["delete_mode"] = _LABEL_TO_DELETE_MODE.get(
+            self.sync_delete_mode.get(), "version")
+        job["verify_copied_files"] = bool(self.sync_verify_copied_files.get())
+        job["detect_moves"] = bool(self.sync_detect_moves.get())
+        job["symlink_mode"] = _LABEL_TO_SYMLINK_MODE.get(
+            self.sync_symlink_mode.get(), "skip")
+        job["background_priority"] = bool(self.sync_background_priority.get())
+        job["version_dir"] = str(self.sync_version_dir.get() or "").strip()
+        job["cancel_on_error"] = bool(self.sync_cancel_on_error.get())
+        job["lock_directories"] = bool(self.sync_lock_directories.get())
+        job["custom_use_changes"] = bool(self.sync_custom_use_changes.get())
+        job["vss"] = bool(self.sync_vss.get())
+        job["copy_permissions"] = bool(self.sync_copy_permissions.get())
+        job["long_paths"] = bool(self.sync_long_paths.get())
         return config._clean_sync_job(job)
 
     def _preview_job(self):
@@ -449,6 +587,111 @@ class SyncTab(object):
         self._log_line("已保存目录对：%s → %s" % (
             self._endpoint_text(p["left"]), self._endpoint_text(p["right"])))
         return True, ""
+
+    def exclude_rel(self, pair_id, rel):
+        """右键排除：把当前 pair 的相对路径追加到本对 exclude_patterns。"""
+        if self._is_busy():
+            return False, "任务运行中，不能修改排除"
+        job = self._persist_options()
+        p = next((x for x in job.get("pairs", [])
+                  if x.get("id") == pair_id), None)
+        if p is None:
+            return False, "目录对不存在"
+        rel = (rel or "").strip().replace("\\", "/")
+        if not rel:
+            return False, "没有选中文件"
+        pat = "\\" + rel
+        cur = p.get("exclude_patterns") or ""
+        if pat.lower() not in cur.lower():
+            p["exclude_patterns"] = (cur + "\n" + pat).strip()
+            if not config.save_sync_jobs(self._doc):
+                return False, "保存失败"
+        if self._built:
+            self.sync_exclude_patterns.set(job.get("exclude_patterns") or "")
+        self._reset_plan_state("已排除：%s；请重新对比" % rel)
+        return True, ""
+
+    def _local_file_info(self, pair_id, side, rel):
+        job = self._active_job()
+        pair = next((p for p in job.get("pairs", [])
+                     if p.get("id") == pair_id), None)
+        if pair is None or side not in ("left", "right"):
+            return None
+        ep = pair.get(side) or {}
+        if ep.get("kind") != "local":
+            return None
+        root = config.expand_local_path(ep.get("path") or "")
+        if not root:
+            return None
+        path = os.path.join(root, *(rel or "").replace("\\", "/").split("/"))
+        return path, pair, job
+
+    def file_action(self, action, pair_id, side, rel, command=None):
+        """外部程序/宏上下文菜单动作（本地端点）。返回 (ok, 路径或错误)。"""
+        info = self._local_file_info(pair_id, side, rel)
+        if info is None:
+            return False, "仅本地端点支持外部程序/打开"
+        path, pair, _job = info
+        if not os.path.exists(path):
+            return False, "文件不存在：%s" % path
+        if action == "copy":
+            return True, path
+        if action == "reveal":
+            try:
+                explorer = os.path.join(
+                    os.environ.get("SystemRoot", r"C:\Windows"), "explorer.exe")
+                subprocess.Popen([explorer, "/select,", path])
+                return True, path
+            except Exception as e:          # noqa: BLE001
+                return False, str(e)
+        if action == "open":
+            try:
+                os.startfile(path)          # type: ignore[attr-defined]  # noqa: S606
+                return True, path
+            except Exception as e:          # noqa: BLE001
+                return False, str(e)
+        if action == "command":
+            if not (command or "").strip():
+                return False, "命令为空"
+            macros = {
+                "%file%": path, "%name%": os.path.basename(path),
+                "%dir%": os.path.dirname(path),
+                "%rel%": (rel or "").replace("\\", "/"),
+                "%side%": side, "%pair%": pair.get("name") or pair.get("id") or "",
+            }
+            cmd = command
+            for k, v in macros.items():
+                cmd = cmd.replace(k, v)
+            try:
+                subprocess.Popen(cmd, cwd=os.path.dirname(path),  # noqa: S602
+                                 shell=True)
+                return True, cmd
+            except Exception as e:          # noqa: BLE001
+                return False, str(e)
+        return False, "未知操作"
+
+    def thumbnail(self, pair_id, side, rel, size=96):
+        """返回 (mime, bytes) 或 None；只处理本地图片。"""
+        info = self._local_file_info(pair_id, side, rel)
+        if info is None:
+            return None
+        path = info[0]
+        if os.path.splitext(path)[1].lower() not in (
+                ".jpg", ".jpeg", ".png", ".bmp", ".gif", ".webp",
+                ".tif", ".tiff"):
+            return None
+        if not os.path.isfile(path):
+            return None
+        try:
+            import io
+            from PIL import Image
+            with Image.open(path) as im:
+                im.thumbnail((int(size), int(size)))
+                out = io.BytesIO()
+                im.convert("RGBA").save(out, "PNG")
+            return "image/png", out.getvalue()
+        except Exception:                  # noqa: BLE001
+            return None
 
     def remove_pair(self, pair_id):
         job = self._active_job()
@@ -507,6 +750,21 @@ class SyncTab(object):
 
     # ---------- 加入 Windows 定时任务 ----------
 
+    def _sync_schedule_prefill(self):
+        """同步任务的定时表单初值：已有同名同步计划则编辑它，否则给默认每天 02:30。"""
+        job = self._persist_options()
+        if not job.get("pairs"):
+            return job, None
+        for rec in config.load_schedules():
+            if rec.get("kind") == "sync" and rec.get("job") == job.get("name"):
+                return job, dict(rec)
+        name = ("同步-" + str(job.get("name") or "默认同步"))[:60]
+        rec = {"name": name, "enabled": True,
+               "trigger": {"type": "daily", "time": "02:30"},
+               "params": {"kind": "sync", "job": job.get("name")},
+               "kind": "sync", "job": job.get("name")}
+        return job, config._clean_schedule(rec)
+
     def schedule_job(self):
         """把当前同步任务加成一条每天 02:30 的 Windows 计划任务（可在「定时任务」页改）。"""
         if self._is_busy():
@@ -539,6 +797,17 @@ class SyncTab(object):
         with self._log_lock:
             self._log_lines.append(line)
             self._log_version += 1
+        rl = self._run_log
+        if rl is not None:
+            rl.log(msg)
+
+    def _begin_run_log(self, kind, job):
+        try:
+            self._run_log = sync_core.SyncRunLog(job.get("name"), kind, job)
+            self._log_line("运行日志：%s" % self._run_log.path)
+        except Exception as e:              # noqa: BLE001
+            self._run_log = None
+            self._log_line("运行日志文件创建失败：%s" % e)
 
     # ==================== 引擎 / 后台线程 ====================
 
@@ -553,6 +822,9 @@ class SyncTab(object):
     def _on_progress(self, d):
         with self._lock:
             self._progress = dict(d)
+        rl = self._run_log
+        if rl is not None:
+            rl.progress(d)
 
     def _is_busy(self):
         with self._lock:
@@ -610,10 +882,12 @@ class SyncTab(object):
             self._progress = {}
             self._page_offset = 0
             self._stop_event = threading.Event()
+        self._begin_run_log("compare", job)
         self._log_line("开始对比：%s" % job.get("name", ""))
         self._notify_state()
 
         def work():
+            t0 = time.perf_counter()
             try:
                 plan = self._make_engine().build_plan(
                     job, profiles, stop_event=self._stop_event,
@@ -632,6 +906,9 @@ class SyncTab(object):
                     self._status = "ready"
                     self._message = self._plan_summary(plan)
                 self._log_line("对比完成：" + self._plan_summary(plan))
+                dt = max(0.001, time.perf_counter() - t0)
+                self._log_line("对比耗时：%.3fs，%.0f 项/s，计划 %d 项" % (
+                    dt, plan.total() / dt, plan.total()))
                 if old_plan is not None and old_plan is not plan:
                     old_plan.close()
                 self._notify_state()
@@ -674,22 +951,27 @@ class SyncTab(object):
             self._result = None
             self._progress = {}
             self._stop_event = threading.Event()
+        self._begin_run_log("run", job)
         self._log_line("开始同步（%s）" % config.SYNC_VARIANT_LABELS.get(
             job.get("variant"), job.get("variant")))
         self._notify_state()
         stop_event = self._stop_event
 
         def work():
+            t0 = time.perf_counter()
             try:
                 res = self._make_engine().execute(
                     job, plan, profiles, stop_event=stop_event,
                     progress=self._on_progress)
                 with self._lock:
                     self._result = res
-                    self._plan_valid = False
+                    # 用户点停止后保留同一份计划，已完成的项不再重做，可继续剩余项。
+                    self._plan_valid = (res.status == "stopped")
                     self._progress = {}
                     self._status = res.status
                     self._message = self._run_summary(res)
+                    if res.status == "stopped":
+                        self._message += " · 已停止，可点「开始同步」继续"
                 self._notify_state()
                 try:
                     notify_win.notify(
@@ -697,8 +979,16 @@ class SyncTab(object):
                         self._run_summary(res), error=(res.status != "done"))
                 except Exception:
                     pass
-                if res.status != "done":
-                    self._log_line("同步结束（%s）：%s" % (res.status, self._run_summary(res)))
+                dt = max(0.001, time.perf_counter() - t0)
+                self._log_line(
+                    "同步结束：%s 耗时 %.3fs 字节 %.1f MB 速度 %.1f MB/s "
+                    "复制 %.0f 文件/s（%s）" % (
+                        res.status, dt, res.bytes_done / 1048576.0,
+                        res.bytes_done / 1048576.0 / dt,
+                        (res.copied + res.deleted + res.renamed) / dt,
+                        self._run_summary(res)))
+                if res.status == "stopped":
+                    self._log_line("已停止：已完成的项保留，未开始项保持待处理；再次点「开始同步」只继续剩余项。")
             except state_db.TaskLockedError:
                 self._set_error("已有任务在运行（传输或同步），请等它结束再试")
                 with self._lock:
@@ -957,6 +1247,8 @@ class SyncTab(object):
             will.append("复制 %d" % a[R.ACT_COPY_L2R])
         if a.get(R.ACT_COPY_R2L):
             will.append("复制(右→左) %d" % a[R.ACT_COPY_R2L])
+        if a.get(R.ACT_COPY_DATED):
+            will.append("日期副本 %d" % a[R.ACT_COPY_DATED])
         if a.get(R.ACT_DELETE_R, 0) + a.get(R.ACT_DELETE_L, 0):
             will.append("删除 %d" % (a.get(R.ACT_DELETE_R, 0) + a.get(R.ACT_DELETE_L, 0)))
         if a.get(R.ACT_SKIP):
@@ -988,13 +1280,26 @@ class SyncTab(object):
                 return "正在生成计划：已处理 %d / %d 个文件" % (
                     min(int(progress.get("files", 0)), total), total)
             return "正在生成计划：已处理 %d 个文件" % int(progress.get("files", 0))
+        if status == "comparing" and progress.get("phase") == "sort":
+            total = int(progress.get("total", 0) or 0)
+            if total > 0:
+                return "正在排序扫描结果：已处理 %d / %d 个文件" % (
+                    min(int(progress.get("files", 0)), total), total)
+            return "正在排序扫描结果：已处理 %d 个文件" % int(progress.get("files", 0))
+        if (status in ("running", "stopping")
+                and progress.get("phase") == "baseline"):
+            total = int(progress.get("total", 0) or 0)
+            return "正在写入同步基线：%d / %d 个文件" % (
+                min(int(progress.get("files", 0)), total) if total else
+                int(progress.get("files", 0)), total)
+        base = message or ""
         if status in ("running", "stopping") and progress.get("total"):
             base = "同步中：%d / %d（复制 %d，删除 %d，失败 %d）" % (
                 int(progress.get("done", 0)), int(progress.get("total", 0)),
                 int(progress.get("copied", 0)), int(progress.get("deleted", 0)),
                 int(progress.get("failed", 0)))
         cur = progress.get("current")
-        if cur:
+        if cur and base:
             base += "  当前：" + os.path.basename(str(cur))
         if progress.get("bytes_total"):
             base += "  %.1f / %.1f MB" % (
@@ -1002,10 +1307,11 @@ class SyncTab(object):
                 float(progress.get("bytes_total", 0)) / 1048576.0)
             if status == "stopping":
                 base += "（正在停止…）"
-            return base
         if status == "running" and progress.get("phase") == "cleanup":
             return "清理中：%d / %d" % (int(progress.get("done", 0)),
                                      int(progress.get("total", 0)))
+        if status in ("running", "stopping") and progress.get("total"):
+            return base
         return message
 
     def public_state(self):
@@ -1155,6 +1461,7 @@ class SyncTab(object):
             pg, height=84, relief="flat", borderwidth=0, highlightthickness=1,
             highlightbackground="#dfe3e8", highlightcolor="#dfe3e8")
         self.sync_pair_canvas.grid(row=1, column=0, sticky="ew", padx=(6, 4), pady=4)
+        ui_dnd.register_drop(self.sync_pair_canvas, self._on_drop_pair_cards)
         self._pair_cards_inner = tk.Frame(self.sync_pair_canvas)
         self._pair_cards_window = self.sync_pair_canvas.create_window(
             (0, 0), window=self._pair_cards_inner, anchor="nw")
@@ -1313,10 +1620,14 @@ class SyncTab(object):
         self.sync_plan_list.configure(yscrollcommand=self._plan_sb.set)
         self.sync_plan_list.bind("<Button-1>", self._on_plan_click)
         self.sync_plan_list.bind("<Double-Button-1>", self._on_plan_double_click)
+        self.sync_plan_list.bind("<Button-3>", self._on_plan_context_menu)
         self.sync_summary_label = ttkbootstrap.Label(
             sg, textvariable=self._summary_var, anchor="w")
         self.sync_summary_label.grid(row=2, column=0, columnspan=2, sticky="ew",
                                      padx=6, pady=(0, 4))
+        self.sync_thumb_label = tk.Label(sg, text="", anchor="w")
+        self.sync_thumb_label.grid(row=3, column=0, columnspan=2, sticky="w",
+                                   padx=6, pady=(0, 4))
 
         # ---- ⑤ 日志 ----
         lg = ttkbootstrap.Labelframe(main, text="同步日志")
@@ -1509,6 +1820,38 @@ class SyncTab(object):
                 return
             refresh()
 
+        def do_import_ffs():
+            path = filedialog.askopenfilename(
+                title="导入 FreeFileSync 配置",
+                filetypes=[("FFS 配置", "*.ffs_batch *.ffs_gui *.xml"),
+                           ("所有文件", "*.*")],
+                parent=top)
+            if not path:
+                return
+            ok, msg = self.import_ffs_job_file(path)
+            if not ok:
+                messagebox.showerror("导入 FFS 配置", msg, parent=top)
+                return
+            refresh()
+
+        def do_export_ffs():
+            j = chosen()
+            if j is None:
+                return
+            path = filedialog.asksaveasfilename(
+                title="导出 FreeFileSync 配置",
+                defaultextension=".ffs_batch",
+                initialfile=(j.get("name") or "sync") + ".ffs_batch",
+                filetypes=[("FFS 配置", "*.ffs_batch"), ("所有文件", "*.*")],
+                parent=top)
+            if not path:
+                return
+            ok, msg = self.export_ffs_job_file(path, j["id"])
+            if not ok:
+                messagebox.showerror("导出 FFS 配置", msg, parent=top)
+                return
+            messagebox.showinfo("导出 FFS 配置", "已导出：%s" % msg, parent=top)
+
         btns = ttkbootstrap.Frame(frm)
         btns.pack(fill="x", pady=(8, 0))
         ttkbootstrap.Button(btns, text="切换", command=do_switch,
@@ -1518,6 +1861,10 @@ class SyncTab(object):
         ttkbootstrap.Button(btns, text="删除", command=do_delete,
                             bootstyle="secondary-outline").pack(side="left", padx=(4, 0))
         ttkbootstrap.Button(btns, text="新建…", command=do_new,
+                            bootstyle="secondary-outline").pack(side="left", padx=(4, 0))
+        ttkbootstrap.Button(btns, text="导入 FFS XML…", command=do_import_ffs,
+                            bootstyle="secondary-outline").pack(side="left", padx=(4, 0))
+        ttkbootstrap.Button(btns, text="导出 FFS XML…", command=do_export_ffs,
                             bootstyle="secondary-outline").pack(side="left", padx=(4, 0))
         ttkbootstrap.Button(btns, text="关闭", command=top.destroy,
                             bootstyle="secondary-outline").pack(side="right")
@@ -1536,6 +1883,16 @@ class SyncTab(object):
         if self._is_busy():
             return
         self._pair_dialog(None)
+
+    def _on_drop_pair_cards(self, paths):
+        for p in paths or ():
+            if os.path.isdir(p):
+                self._pair_dialog({
+                    "id": "", "left": {"kind": "local", "path": p,
+                                       "profile": ""},
+                    "right": {"kind": "local", "path": "", "profile": ""},
+                    "include_patterns": "", "exclude_patterns": ""})
+                return
 
     def _on_job_select(self, _event=None):
         name = self.sync_job_combo.get()
@@ -1588,15 +1945,31 @@ class SyncTab(object):
     def _on_schedule_sync(self):
         if self._is_busy():
             return
-        ok, msg = self.schedule_job()
-        if ok:
-            messagebox.showinfo(
-                "定时任务",
-                "已加入「定时任务」页：%s\n\n"
-                "时间默认是每天 02:30；要改时间/启停，到「定时任务」页编辑即可。"
-                % msg)
-        else:
-            messagebox.showerror("定时任务", msg)
+        job, rec = self._sync_schedule_prefill()
+        if rec is None:
+            messagebox.showerror("定时同步", "请先给同步任务添加目录对")
+            return
+        sched = getattr(self._host, "_sched", None)
+        if sched is None:
+            messagebox.showerror("定时同步", "定时任务页不可用")
+            return
+        dlg = ui_dialogs.ScheduleDialog(
+            self.root, initial=rec, params=dict(rec.get("params") or {}),
+            params_preview="同步任务：%s（按同步页当前任务设置执行）" %
+                           job.get("name", ""))
+        self.root.wait_window(dlg)
+        if dlg.result is None:
+            return
+        try:
+            sched._sched_save(dlg.result)
+        except Exception as e:              # noqa: BLE001
+            messagebox.showerror("定时同步", "保存定时同步失败：%s" % e)
+            return
+        self._log_line("已保存定时同步：%s" % dlg.result.get("name", ""))
+        messagebox.showinfo(
+            "定时同步", "已保存：%s\n\n到点由软件后台计划任务执行；"
+            "以后点「定时…」可直接修改时间/周期/启停。" %
+            dlg.result.get("name", ""))
 
     def _on_edit_pair(self):
         if self._is_busy():
@@ -1640,13 +2013,18 @@ class SyncTab(object):
 
         lk, lp, lpr = side_vars(pair["left"] if pair else None, "local")
         rk, rp, rpr = side_vars(pair["right"] if pair else None, "ftp" if pnames else "local")
+        pinc = tk.StringVar(value=(pair or {}).get("include_patterns", ""))
+        pexc = tk.StringVar(value=(pair or {}).get("exclude_patterns", ""))
 
         def add_side(row, title, kind, path, prof):
             ttkbootstrap.Label(frm, text=title, width=6).grid(row=row, column=0, sticky="w", pady=3)
             ttk.OptionMenu(frm, kind, kind.get(), "local", "ftp", "sftp").grid(
                 row=row, column=1, sticky="w")
-            ttkbootstrap.Entry(frm, textvariable=path, width=46).grid(
-                row=row, column=2, sticky="ew", padx=4)
+            ent = ttkbootstrap.Entry(frm, textvariable=path, width=46)
+            ent.grid(row=row, column=2, sticky="ew", padx=4)
+            ui_dnd.register_drop(
+                ent, lambda paths, _kind=kind, _path=path:
+                self._drop_pair_path(paths, _kind, _path))
             ttkbootstrap.Button(frm, text="浏览…", bootstyle="secondary-outline",
                                 command=lambda: self._browse_into(kind, path, prof)
                                 ).grid(row=row, column=3, padx=(0, 4))
@@ -1656,11 +2034,22 @@ class SyncTab(object):
         add_side(0, "左端", lk, lp, lpr)
         add_side(1, "右端", rk, rp, rpr)
         frm.columnconfigure(2, weight=1)
+        ttkbootstrap.Label(frm, text="本对包含", width=8).grid(
+            row=2, column=0, sticky="w", pady=3)
+        ttkbootstrap.Entry(frm, textvariable=pinc, width=46).grid(
+            row=2, column=2, sticky="ew", padx=4)
+        ttkbootstrap.Label(frm, text="本对排除", width=8).grid(
+            row=3, column=0, sticky="w", pady=3)
+        ttkbootstrap.Entry(frm, textvariable=pexc, width=46).grid(
+            row=3, column=2, sticky="ew", padx=4)
+        ttkbootstrap.Label(
+            frm, text="通配符用逗号/分号分隔；本对过滤与全局过滤同时生效（本对包含需再满足本对包含条件）。",
+            justify="left").grid(row=4, column=0, columnspan=5, sticky="w", pady=(6, 0))
         ttkbootstrap.Label(
             frm, text="FTP / SFTP 端点选一个「设置」页里的配置名（SFTP 的端口按该配置的端口，通常 22）；本地端该选项无效。",
-            justify="left").grid(row=2, column=0, columnspan=5, sticky="w", pady=(6, 0))
+            justify="left").grid(row=5, column=0, columnspan=5, sticky="w", pady=(6, 0))
         btns = ttkbootstrap.Frame(frm)
-        btns.grid(row=3, column=0, columnspan=5, sticky="e", pady=(10, 0))
+        btns.grid(row=6, column=0, columnspan=5, sticky="e", pady=(10, 0))
 
         def do_save():
             payload = {
@@ -1669,6 +2058,8 @@ class SyncTab(object):
                          "profile": lpr.get() if lk.get() != "local" else ""},
                 "right": {"kind": rk.get(), "path": rp.get().strip(),
                           "profile": rpr.get() if rk.get() != "local" else ""},
+                "include_patterns": pinc.get().strip(),
+                "exclude_patterns": pexc.get().strip(),
             }
             ok, msg = self.save_pair(payload)
             if not ok:
@@ -1681,6 +2072,13 @@ class SyncTab(object):
         ttkbootstrap.Button(btns, text="取消", command=top.destroy,
                             bootstyle="secondary-outline").pack(side="left")
         top.wait_window(top)
+
+    def _drop_pair_path(self, paths, kind, var):
+        for p in paths or ():
+            if os.path.isdir(p):
+                kind.set("local")
+                var.set(os.path.normpath(p))
+                return
 
     def _browse_into(self, kind, var, prof=None):
         if kind.get() == "local":
@@ -1937,7 +2335,9 @@ class SyncTab(object):
             text="通配符用逗号/分号分隔（如 *.tmp, cache/*），匹配相对路径、不区分大小写。\n"
                  "大小单位 KB、年龄单位天；0 = 不限。年龄过滤遇到读不到修改时间的文件会跳过。\n"
                  "扩展名过滤在上面那一行；这里的条件对两端同时生效。\n"
-                 "版本保留天数：超过这个天数的 .transfer_versions 版本目录会在同步成功后自动清理；0 = 不清理。").grid(
+                 "版本保留天数：超过这个天数的 .transfer_versions 版本目录会在同步成功后自动清理；0 = 不清理。\n"
+                 "旧文件去向：版本目录 / Windows 回收站（仅本地盘）/ 永久删除（不可恢复）；\n"
+                 "UNC、FTP、SFTP 选回收站时仍回退版本目录。").grid(
             row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
         fields = [
             ("包含通配符", self.sync_include_patterns, 44),
@@ -1947,15 +2347,99 @@ class SyncTab(object):
             ("最小年龄(天)", self.sync_min_age_days, 8),
             ("最大年龄(天)", self.sync_max_age_days, 8),
             ("版本保留(天)", self.sync_version_keep_days, 8),
+            ("版本保留(份)", self.sync_version_keep_max, 8),
+            ("至少保留(份)", self.sync_version_keep_min, 8),
         ]
         old_vals = [(var, var.get()) for _label, var, _w in fields]
+        old_naming = self.sync_version_naming.get()
+        old_vals.append((self.sync_version_naming, old_naming))
+        old_delete_mode = self.sync_delete_mode.get()
+        old_vals.append((self.sync_delete_mode, old_delete_mode))
+        old_verify = bool(self.sync_verify_copied_files.get())
+        old_moves = bool(self.sync_detect_moves.get())
+        old_symlink = self.sync_symlink_mode.get()
+        old_bg = bool(self.sync_background_priority.get())
+        old_vdir = self.sync_version_dir.get()
+        old_cancel = bool(self.sync_cancel_on_error.get())
+        old_lock = bool(self.sync_lock_directories.get())
+        old_changes = bool(self.sync_custom_use_changes.get())
+        old_vss = bool(self.sync_vss.get())
+        old_perms = bool(self.sync_copy_permissions.get())
+        old_long = bool(self.sync_long_paths.get())
         for i, (label, var, width) in enumerate(fields, start=1):
             ttkbootstrap.Label(frm, text=label, width=14, anchor="w").grid(
                 row=i, column=0, sticky="w", pady=2)
             ttkbootstrap.Entry(frm, textvariable=var, width=width).grid(
                 row=i, column=1, sticky="w", pady=2)
+        ttkbootstrap.Label(frm, text="版本命名", width=14, anchor="w").grid(
+            row=len(fields) + 1, column=0, sticky="w", pady=2)
+        ttkbootstrap.Combobox(
+            frm, textvariable=self.sync_version_naming,
+            values=_VERSION_NAMING_LABELS, state="readonly",
+            width=40).grid(row=len(fields) + 1, column=1, sticky="w", pady=2)
+        ttkbootstrap.Label(frm, text="旧文件去向", width=14, anchor="w").grid(
+            row=len(fields) + 2, column=0, sticky="w", pady=2)
+        ttkbootstrap.Combobox(
+            frm, textvariable=self.sync_delete_mode,
+            values=_DELETE_MODE_LABELS, state="readonly",
+            width=40).grid(row=len(fields) + 2, column=1, sticky="w", pady=2)
+        ttkbootstrap.Checkbutton(
+            frm, text="复制后二进制校验（VerifyCopiedFiles，耗时翻倍）",
+            variable=self.sync_verify_copied_files).grid(
+                row=len(fields) + 3, column=0, columnspan=2,
+                sticky="w", pady=(4, 0))
+        ttkbootstrap.Checkbutton(
+            frm, text="检测移动文件（保存 file ID 到基线，需下次对比才生效）",
+            variable=self.sync_detect_moves).grid(
+                row=len(fields) + 4, column=0, columnspan=2,
+                sticky="w", pady=(4, 0))
+        ttkbootstrap.Label(frm, text="符号链接", width=14, anchor="w").grid(
+            row=len(fields) + 5, column=0, sticky="w", pady=2)
+        ttkbootstrap.Combobox(
+            frm, textvariable=self.sync_symlink_mode,
+            values=_SYMLINK_MODE_LABELS, state="readonly",
+            width=40).grid(row=len(fields) + 5, column=1, sticky="w", pady=2)
+        ttkbootstrap.Checkbutton(
+            frm, text="后台低优先级运行（RunWithBackgroundPriority）",
+            variable=self.sync_background_priority).grid(
+                row=len(fields) + 6, column=0, columnspan=2,
+                sticky="w", pady=(4, 0))
+        ttkbootstrap.Label(frm, text="版本目录名", width=14, anchor="w").grid(
+            row=len(fields) + 7, column=0, sticky="w", pady=2)
+        ttkbootstrap.Entry(frm, textvariable=self.sync_version_dir, width=44).grid(
+            row=len(fields) + 7, column=1, sticky="w", pady=2)
+        ttkbootstrap.Checkbutton(
+            frm, text="遇到第一个错误就停止（Cancel；默认忽略继续）",
+            variable=self.sync_cancel_on_error).grid(
+                row=len(fields) + 8, column=0, columnspan=2,
+                sticky="w", pady=(4, 0))
+        ttkbootstrap.Checkbutton(
+            frm, text="同步时锁住目录（LockDirectoriesDuringSync，仅本地/UNC 根）",
+            variable=self.sync_lock_directories).grid(
+                row=len(fields) + 9, column=0, columnspan=2,
+                sticky="w", pady=(4, 0))
+        ttkbootstrap.Checkbutton(
+            frm, text="自定义规则按数据库检测到的变化（需先有基线；自定义模式生效）",
+            variable=self.sync_custom_use_changes).grid(
+                row=len(fields) + 10, column=0, columnspan=2,
+                sticky="w", pady=(4, 0))
+        ttkbootstrap.Checkbutton(
+            frm, text="使用卷影复制读取被占用的源文件（VSS，需管理员；仅本地磁盘）",
+            variable=self.sync_vss).grid(
+                row=len(fields) + 11, column=0, columnspan=2,
+                sticky="w", pady=(4, 0))
+        ttkbootstrap.Checkbutton(
+            frm, text="复制本地文件权限/ACL（CopyFilePermissions，需权限；默认不复制）",
+            variable=self.sync_copy_permissions).grid(
+                row=len(fields) + 12, column=0, columnspan=2,
+                sticky="w", pady=(4, 0))
+        ttkbootstrap.Checkbutton(
+            frm, text="使用扩展长路径（\\\\?\\，支持超过 260 字符路径）",
+            variable=self.sync_long_paths).grid(
+                row=len(fields) + 13, column=0, columnspan=2,
+                sticky="w", pady=(4, 0))
         btns = ttkbootstrap.Frame(frm)
-        btns.grid(row=len(fields) + 1, column=0, columnspan=2, sticky="e",
+        btns.grid(row=len(fields) + 14, column=0, columnspan=2, sticky="e",
                   pady=(10, 0))
 
         def do_ok():
@@ -1964,6 +2448,17 @@ class SyncTab(object):
             top.destroy()
 
         def do_cancel():
+            self.sync_verify_copied_files.set(old_verify)
+            self.sync_detect_moves.set(old_moves)
+            self.sync_symlink_mode.set(old_symlink)
+            self.sync_background_priority.set(old_bg)
+            self.sync_version_dir.set(old_vdir)
+            self.sync_cancel_on_error.set(old_cancel)
+            self.sync_lock_directories.set(old_lock)
+            self.sync_custom_use_changes.set(old_changes)
+            self.sync_vss.set(old_vss)
+            self.sync_copy_permissions.set(old_perms)
+            self.sync_long_paths.set(old_long)
             for var, val in old_vals:
                 try:
                     var.set(val)
@@ -2034,7 +2529,9 @@ class SyncTab(object):
             if self._page_category == "equal":
                 cap = 3000
             elif self._page_category or self._tk_only_diff.get():
-                cap = 100000
+                # Tk Listbox 逐行插入，10 万行会让点击/对比完成明显卡顿；先显示前 3000 条，
+                # Web 档已有自己的“加载更多”，Tk 档用搜索/分类缩小范围。
+                cap = 3000
             else:
                 cap = 3000
         rows = []
@@ -2178,6 +2675,88 @@ class SyncTab(object):
                 else:
                     self._tk_collapsed.add(key)
                 self._refresh_plan_view()
+        if 0 <= idx < len(self._page_rows):
+            self._show_plan_thumb(self._page_rows[idx])
+
+    def _show_plan_thumb(self, row):
+        if not hasattr(self, "sync_thumb_label"):
+            return
+        if hasattr(self.sync_plan_list, "_kind"):
+            return
+        if not isinstance(row, dict) or not row.get("rel"):
+            self.sync_thumb_label.configure(image="", text="")
+            return
+        side = "left" if row.get("l_size") is not None else "right"
+        res = self.thumbnail(row.get("pair_id"), side, row["rel"])
+        if not res:
+            self.sync_thumb_label.configure(image="", text="（无缩略图）")
+            return
+        try:
+            import io
+            from PIL import Image, ImageTk
+            img = Image.open(io.BytesIO(res[1]))
+            self._thumb_photo = ImageTk.PhotoImage(img)
+            self.sync_thumb_label.configure(image=self._thumb_photo, text="")
+        except Exception:                  # noqa: BLE001
+            self.sync_thumb_label.configure(image="", text="（缩略图加载失败）")
+
+    def _on_plan_context_menu(self, event):
+        try:
+            idx = int(self.sync_plan_list.nearest(event.y))
+        except Exception:                  # noqa: BLE001
+            return
+        if not (0 <= idx < len(self._page_rows)):
+            return
+        row = self._page_rows[idx]
+        if not isinstance(row, dict) or not row.get("rel"):
+            return
+        menu = tk.Menu(self.root, tearoff=0)
+        menu.add_command(label="排除此文件",
+                         command=lambda: self._context_exclude(row))
+        menu.add_command(label="复制完整路径",
+                         command=lambda: self._context_file_action(row, "copy"))
+        menu.add_command(label="打开所在文件夹",
+                         command=lambda: self._context_file_action(row, "reveal"))
+        menu.add_command(label="用默认程序打开",
+                         command=lambda: self._context_file_action(row, "open"))
+        menu.add_separator()
+        menu.add_command(label="运行外部程序…",
+                         command=lambda: self._context_external(row))
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def _context_side(self, row):
+        return "left" if row.get("l_size") is not None else "right"
+
+    def _context_exclude(self, row):
+        ok, msg = self.exclude_rel(row.get("pair_id"), row.get("rel"))
+        if not ok:
+            messagebox.showerror("排除此文件", msg, parent=self.root)
+
+    def _context_file_action(self, row, action, command=None):
+        ok, msg = self.file_action(
+            action, row.get("pair_id"), self._context_side(row),
+            row.get("rel"), command)
+        if not ok:
+            messagebox.showerror("外部程序", msg, parent=self.root)
+            return
+        if action == "copy":
+            try:
+                self.root.clipboard_clear()
+                self.root.clipboard_append(msg)
+            except Exception:              # noqa: BLE001
+                pass
+        self._log_line("外部操作：%s %s" % (action, msg))
+
+    def _context_external(self, row):
+        cmd = simpledialog.askstring(
+            "运行外部程序",
+            "命令（可用宏：%file% %dir% %name% %rel% %side% %pair%）：",
+            parent=self.root)
+        if cmd is not None:
+            self._context_file_action(row, "command", cmd)
 
     def _refresh_plan_view(self):
         if not self._built:
@@ -2413,18 +2992,37 @@ class SyncTab(object):
             # 进度条
             prog = st.get("progress") or {}
             pct = 0.0
-            if status in ("running", "stopping") and prog.get("total"):
+            indet = False
+            if (status in ("running", "stopping")
+                    and prog.get("phase") == "baseline" and prog.get("total")):
+                pct = 100.0 * min(float(prog.get("files", 0)),
+                                  float(prog["total"])) / max(1.0, float(prog["total"]))
+            elif status in ("running", "stopping") and prog.get("total"):
                 pct = 100.0 * float(prog.get("done", 0)) / max(1, int(prog["total"]))
                 if prog.get("bytes_total"):
                     pct = 100.0 * float(prog.get("bytes_done", 0)) / max(
                         1, int(prog["bytes_total"]))
             elif prog.get("phase") == "cleanup" and prog.get("total"):
                 pct = 100.0 * float(prog.get("done", 0)) / max(1, int(prog["total"]))
-            elif status == "comparing" and prog.get("phase") == "classify" and prog.get("total"):
+            elif (status == "comparing"
+                  and prog.get("phase") in ("classify", "sort")
+                  and prog.get("total")):
                 pct = 100.0 * min(float(prog.get("files", 0)),
                                   float(prog["total"])) / max(1.0, float(prog["total"]))
+            elif status == "comparing":
+                indet = True
             try:
-                self.sync_progress.configure(value=pct)
+                if indet:
+                    if not getattr(self, "_sync_progress_indet", False):
+                        self._sync_progress_indet = True
+                        self.sync_progress.configure(mode="indeterminate")
+                        self.sync_progress.start(50)
+                else:
+                    if getattr(self, "_sync_progress_indet", False):
+                        self._sync_progress_indet = False
+                        self.sync_progress.stop()
+                        self.sync_progress.configure(mode="determinate")
+                    self.sync_progress.configure(value=pct)
             except Exception:
                 pass
             # 运行中：每 ~0.8 秒重画当前列表，让每行显示完成/失败/跳过/当前高亮

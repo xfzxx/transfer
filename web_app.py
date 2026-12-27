@@ -35,6 +35,7 @@ import urllib.parse
 import urllib.request
 
 import config
+import ui_dnd
 import web_host
 import web_kit
 
@@ -371,6 +372,41 @@ class WebBridge(object):
                     "message": "无法连接到 FTP 服务器：\n%s" % e}
         return {"ok": True, "message": "FTP 连接测试成功！"}
 
+    @staticmethod
+    def sftp_test(fields):
+        """SFTP 连接测试：连接、认证、列 remote_dir；不占主循环。"""
+        fields = fields or {}
+        host = (fields.get("host") or "").strip()
+        if not host:
+            return {"ok": False, "message": "服务器地址不能为空"}
+        raw_port = fields.get("port")
+        if raw_port in (None, ""):
+            raw_port = 22
+        try:
+            port = int(raw_port)
+        except (TypeError, ValueError):
+            return {"ok": False, "message": "端口必须是数字"}
+        remote_dir = (fields.get("remote_dir") or "/").strip() or "/"
+        if not remote_dir.startswith("/"):
+            remote_dir = "/" + remote_dir
+        profile = {"name": "_sftp_test", "host": host, "port": port,
+                   "user": (fields.get("user") or "").strip(),
+                   "password": fields.get("password") or "",
+                   "remote_dir": remote_dir,
+                   "compress": bool(fields.get("compress"))}
+        import sync_core
+        ep = sync_core.SftpEndpoint(
+            {"kind": "sftp", "path": remote_dir, "profile": "_sftp_test"},
+            [profile], timeout=10)
+        try:
+            ep.list_dir_strict("")
+        except Exception as e:                          # noqa: BLE001
+            return {"ok": False,
+                    "message": "无法连接到 SFTP 服务器：\n%s" % e}
+        finally:
+            ep.close()
+        return {"ok": True, "message": "SFTP 连接测试成功！"}
+
     # ---- 源列表的文本入口（Tk 里是 `simpledialog.askstring` 那两项） ----
     def _add_source_text(self, payload):
         r"""把"手打/贴进来的一条来源"加进列表。
@@ -422,7 +458,20 @@ class WebBridge(object):
         """
         sched = self.app._sched
         initial = {}
-        if (payload.get("mode") or "") == "edit":
+        sync_job = str(payload.get("sync_job") or "").strip()
+        if sync_job:
+            # 同步页「定时…」：优先编辑该同步任务已有的计划；没有则给默认每天 02:30。
+            for rec in config.load_schedules():
+                if rec.get("kind") == "sync" and rec.get("job") == sync_job:
+                    initial = dict(rec)
+                    break
+            if not initial:
+                name = ("同步-" + sync_job)[:60]
+                initial = {"name": name, "enabled": True,
+                           "trigger": {"type": "daily", "time": "02:30"},
+                           "params": {"kind": "sync", "job": sync_job},
+                           "kind": "sync", "job": sync_job}
+        elif (payload.get("mode") or "") == "edit":
             rec = sched._sched_selected()
             if rec is None:
                 raise ValueError("请先在列表里选一条任务。")
@@ -613,6 +662,15 @@ class WebBridge(object):
         except Exception as e:                  # noqa: BLE001
             return {"ok": False, "error": str(e), "total": 0, "offset": 0,
                     "limit": 0, "rows": []}
+
+    def sync_thumbnail(self, pair_id, side, rel, size=96):
+        try:
+            sync = getattr(self.app, "_sync", None)
+            if sync is None:
+                return None
+            return sync.thumbnail(pair_id, side, rel, size=size)
+        except Exception:                  # noqa: BLE001
+            return None
 
     def save_settings(self, values):
         r"""校验 → 下发 → 落盘。返回 `{ok, values|errors, persisted}`。
@@ -947,6 +1005,27 @@ class WebBridge(object):
             ok, msg = app._sync.rename_job(payload.get("job_id") or "",
                                            payload.get("name") or "")
             return {"ok": bool(ok), "error": msg}
+        if action == "sync_job_import_ffs":
+            ok, msg = app._sync.import_ffs_job_file(
+                payload.get("path") or "")
+            return {"ok": bool(ok), "error": "" if ok else msg,
+                    "name": msg if ok else ""}
+        if action == "sync_job_export_ffs":
+            ok, msg = app._sync.export_ffs_job_file(
+                payload.get("path") or "", payload.get("job_id") or None)
+            return {"ok": bool(ok), "error": "" if ok else msg,
+                    "path": msg if ok else ""}
+        if action == "sync_exclude_rel":
+            ok, msg = app._sync.exclude_rel(
+                payload.get("pair_id") or "", payload.get("rel") or "")
+            return {"ok": bool(ok), "error": msg}
+        if action == "sync_file_action":
+            ok, msg = app._sync.file_action(
+                payload.get("action") or "", payload.get("pair_id") or "",
+                payload.get("side") or "left", payload.get("rel") or "",
+                payload.get("command"))
+            return {"ok": bool(ok), "error": "" if ok else msg,
+                    "path": msg if ok else ""}
         raise ValueError("未知语义动作：%r" % (action,))
 
     def _invoke(self, req):
@@ -1269,6 +1348,19 @@ def _make_handler(bridge):
                     lim = 200
                 return self._send(200, json.dumps(bridge.failed_list(lim),
                                                   ensure_ascii=False))
+            if path == "/api/sync/thumb":
+                qs = urllib.parse.parse_qs(query)
+                try:
+                    size = int((qs.get("size") or ["96"])[0])
+                except (TypeError, ValueError):
+                    size = 96
+                res = bridge.sync_thumbnail(
+                    (qs.get("pair_id") or [""])[0],
+                    (qs.get("side") or ["left"])[0],
+                    (qs.get("rel") or [""])[0], size=size)
+                if res is None:
+                    return self._send(404, b"", ctype="image/png")
+                return self._send(200, res[1], ctype=res[0])
             if path == "/api/sync/plan":
                 qs = urllib.parse.parse_qs(query)
                 try:
@@ -1333,6 +1425,15 @@ def _make_handler(bridge):
                 except Exception as e:                  # noqa: BLE001
                     return self._send(200, json.dumps({"ok": False,
                                                        "message": "无法连接到 FTP 服务器：\n%s"
+                                                       % e}, ensure_ascii=False))
+            if path == "/api/sftp/test":
+                try:
+                    req = self._read_json()
+                    return self._send(200, json.dumps(bridge.sftp_test(req),
+                                                      ensure_ascii=False))
+                except Exception as e:                  # noqa: BLE001
+                    return self._send(200, json.dumps({"ok": False,
+                                                       "message": "无法连接到 SFTP 服务器：\n%s"
                                                        % e}, ensure_ascii=False))
             if path == "/api/settings/save":
                 try:
@@ -1761,7 +1862,7 @@ def run_tk():
         root.destroy()
         return 1
 
-    root = tk.Tk()
+    root = ui_dnd.create_root()
     app = file_transfer.FileTransferApp(root)        # noqa: F841 — 由 root 的控件树持有
     # 【2026-11-05】上次定时任务的结果。写进日志区而不是新开状态条：
     #   这个 Tab 的高度余量本来就只剩几十像素（T4 那条债），多一行控件就是再借一次。
@@ -1825,6 +1926,12 @@ def main(argv=None):
     _sync_name = sync_cli.parse_run_sync_arg(argv)
     if _sync_name is not None:
         return sync_cli.run_sync_job(_sync_name)
+    _sync_file = sync_cli.parse_run_sync_file_arg(argv)
+    if _sync_file is not None:
+        return sync_cli.run_sync_file(_sync_file)
+    _export_sync = sync_cli.parse_export_sync_arg(argv)
+    if _export_sync is not None:
+        return sync_cli.export_sync_job(*_export_sync)
     if sched_tab._parse_run_task_arg(argv) is not None:
         import file_transfer
         return file_transfer.run_headless(sched_tab._parse_run_task_arg(argv))

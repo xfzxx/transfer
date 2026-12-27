@@ -29,6 +29,7 @@ import ttkbootstrap
 
 import config
 import ui_dialogs
+import ui_dnd
 
 
 def _quiet_option_menu(om):
@@ -337,6 +338,7 @@ class TransferForm(object):
             highlightcolor=_c.primary,
             activestyle="none")
         self.source_listbox.pack(side="left", fill="x", expand=True, padx=(0,4))
+        ui_dnd.register_drop(self.source_listbox, self._on_drop_sources)
         # 选中项 → `source_path`。**这条绑定是"单一真相"的关键**：
         #   `source_path` 仍是"当前源"（9 个测试文件直接 set 它），
         #   列表选中只是**改写它的一个入口**，不是第二个真相来源。
@@ -1056,7 +1058,8 @@ class TransferForm(object):
                "password": (fields.get("password") or "").strip(),
                "remote_dir": remote_dir,
                "tls_mode": _tls,
-               "allow_selfsigned": bool(fields.get("allow_selfsigned"))}
+               "allow_selfsigned": bool(fields.get("allow_selfsigned")),
+               "compress": bool(fields.get("compress"))}
         idx = None
         for i, p in enumerate(self.ftp_profiles):
             if p["name"] == name:
@@ -1113,7 +1116,9 @@ class TransferForm(object):
                 break
         if cfg is None:
             return
-        stripped = {k: cfg[k] for k in ("host", "port", "user", "password", "remote_dir")}
+        stripped = {k: cfg[k] for k in (
+            "host", "port", "user", "password", "remote_dir",
+            "tls_mode", "allow_selfsigned")}
         for is_source in (True, False):
             if (self.source_type.get() if is_source else self.dest_type.get()) == "ftp":
                 setattr(self, "ftp_source_config" if is_source else "ftp_dest_config", dict(stripped))
@@ -1212,6 +1217,11 @@ class TransferForm(object):
             idx = len(self.source_list) - 1
         self._refresh_source_listbox(select=idx)
         return idx
+
+    def _on_drop_sources(self, paths):
+        for p in paths or ():
+            if os.path.exists(p):
+                self._add_source(os.path.normpath(p))
     def _selected_indices(self):
         """→ 升序下标列表（多选的**唯一读取口**）。
 

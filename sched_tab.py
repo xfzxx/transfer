@@ -387,6 +387,14 @@ class SchedTab(object):
         return self._host.source_path
 
     @property
+    def source_type(self):
+        return self._host.source_type
+
+    @property
+    def dest_type(self):
+        return self._host.dest_type
+
+    @property
     def thread_count(self):
         return self._host.thread_count
 
@@ -509,8 +517,10 @@ class SchedTab(object):
         """
         return {
             "source_path": self.source_path.get(),
+            "source_type": self.source_type.get(),
             "source_list": list(self.source_list),
             "dest_path": self.dest_path.get(),
+            "dest_type": self.dest_type.get(),
             # 【功能 3-4】与白名单逐字对应。定时任务大多无人值守，
             #   漏一个键的症状正是"界面上勾了第二目标、夜里跑起来只写了一份"。
             "multi_dest": bool(self.multi_dest.get()),

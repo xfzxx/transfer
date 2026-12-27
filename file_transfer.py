@@ -33,6 +33,7 @@ import tempfile                        # 【§三-B】`/Create /XML` 要一个�
 # 独立副本，改 config 里的值对副本无效 —— 那正是测试侧注入守护要挡的静默失效。
 import config
 import ui_dialogs                    # 【第二刀】FTP 对话框已抽出，本模块不再定义它们
+import ui_dnd                        # 可选系统拖放（tkinterdnd2；缺失时普通 Tk）
 import ftp_client                    # 【第三刀】FTP 客户端（看门狗/连接池/断线重放）已抽出，本模块不再定义它们
 import state_db                      # 【第四刀】传输状态库（任务锁/心跳/续传记录）已抽出，本模块不再定义它
 import ui_channel                    # 【第五刀=第 1 步】UI 通道（消息泵/进度/速度/日志）已抽出，本模块不再定义它
@@ -1282,6 +1283,12 @@ if __name__ == "__main__":
     _sync_name = sync_cli.parse_run_sync_arg(sys.argv[1:])
     if _sync_name is not None:
         sys.exit(sync_cli.run_sync_job(_sync_name))
+    _sync_file = sync_cli.parse_run_sync_file_arg(sys.argv[1:])
+    if _sync_file is not None:
+        sys.exit(sync_cli.run_sync_file(_sync_file))
+    _export_sync = sync_cli.parse_export_sync_arg(sys.argv[1:])
+    if _export_sync is not None:
+        sys.exit(sync_cli.export_sync_job(*_export_sync))
     _headless_name = sched_tab._parse_run_task_arg(sys.argv[1:])
     if _headless_name is not None:
         sys.exit(run_headless(_headless_name))
@@ -1294,6 +1301,6 @@ if __name__ == "__main__":
         _r.destroy()
         sys.exit(1)
 
-    root = tk.Tk()
+    root = ui_dnd.create_root()
     app = FileTransferApp(root)
     root.mainloop()

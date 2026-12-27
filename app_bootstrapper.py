@@ -1322,6 +1322,9 @@ class AppBootstrapper:
         if isinstance(st.get("source_path"), str) and st["source_path"]:
             self._app.source_path.set(st["source_path"])
             filled += 1
+        if st.get("source_type") in ("local", "ftp", "share"):
+            self._app.source_type.set(st["source_type"])
+            filled += 1
         # 【D-1】来源列表。旧版没有这个键 → 什么都不做，列表保持空，
         # 于是"单源"路径照旧生效（§7.5 的向后兼容）。
         # **逐项验类型**，与上面每一项同一条规矩：那份 JSON 用户能直接编辑，
@@ -1344,6 +1347,9 @@ class AppBootstrapper:
                 filled += 1
         if isinstance(st.get("dest_path"), str) and st["dest_path"]:
             self._app.dest_path.set(st["dest_path"])
+            filled += 1
+        if st.get("dest_type") in ("local", "ftp"):
+            self._app.dest_type.set(st["dest_type"])
             filled += 1
         # 【功能 3-4】第二个目标。两项都验类型，且**先路径后开关**：
         #   开关打开却没有路径 = 一按开始就被校验挡下，属于"配了但跑不了"。

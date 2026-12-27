@@ -61,6 +61,7 @@ ACT_MANUAL = "manual"          # 双向冲突：必须人工选
 ACT_KEEP_BOTH = "keep_both"    # 双向冲突人工选「保留两份」
 ACT_RENAME_R = "rename_r"      # 跟随左端重命名：把右端旧路径改成新路径
 ACT_RENAME_L = "rename_l"      # 跟随右端重命名：把左端旧路径改成新路径
+ACT_COPY_DATED = "copy_dated_l2r"  # 备份模式右端较新：保留右端，左端内容另存日期副本
 
 ACTION_LABELS = {
     ACT_NONE: "无动作",
@@ -73,6 +74,7 @@ ACTION_LABELS = {
     ACT_KEEP_BOTH: "保留两份",
     ACT_RENAME_R: "改名（右端跟随）",
     ACT_RENAME_L: "改名（左端跟随）",
+    ACT_COPY_DATED: "另存日期副本（左端内容）",
 }
 
 # 双向上的人工选择值
@@ -257,6 +259,10 @@ def action_for(variant, category, allow_delete=False, custom_rules=None):
         return ACT_SKIP
 
     if variant == "backup":
+        # 备份不是镜像：右端较新时绝不覆盖它，也不把左端内容丢掉，
+        # 而是把左端内容写成带日期的新副本（右端原文件不动）。
+        if category == CAT_RIGHT_NEWER:
+            return ACT_COPY_DATED
         # 源为准：左边有、右边没有/不同 → 左→右；右边独有 → 保留
         return ACT_COPY_L2R if category in _COPY_L2R_CATS else ACT_NONE
 
@@ -338,6 +344,8 @@ def describe_action(variant, category, action):
         return "跳过"
     if action == ACT_MANUAL:
         return "待人工处理"
+    if action == ACT_COPY_DATED:
+        return "另存日期副本（保留右端）"
     return ACTION_LABELS.get(action, action)
 
 
@@ -373,13 +381,32 @@ def normalize_rel(path):
     return s.strip("/")
 
 
-def version_rel_path(stamp, rel, n=0):
-    """版本目录里的相对路径：`<stamp>/<rel>`；同一路径重复时文件名后加 `-1`、`-2`。"""
+def version_rel_path(stamp, rel, n=0, naming="time_folder"):
+    """版本目录里的相对路径。
+
+    naming:
+      * time_folder（默认/旧版）：`<stamp>/<rel>`；
+      * time_file：保留相对目录，文件名后加 ` <stamp>`（扩展名前）；
+      * replace：`<rel>`，同路径覆盖旧版本；重复时加 `-1`、`-2`。
+    """
     rel = normalize_rel(rel)
     stamp = normalize_rel(stamp)
+    if naming == "time_file" and rel:
+        head, sep, base = rel.rpartition("/")
+        stem, dot, ext = base.rpartition(".")
+        if not dot or stem == "":
+            name = base + " " + stamp
+        else:
+            # FFS Time stamp [File] 形状：File.txt -> "File.txt <stamp>.txt"
+            name = base + " " + stamp + "." + ext
+        if n and n > 0:
+            name += "-%d" % n
+        return (head + sep if sep else "") + name
     if n and n > 0 and rel:
         head, sep, base = rel.rpartition("/")
         rel = (head + sep if sep else "") + base + "-%d" % n
+    if naming == "replace" and rel:
+        return rel
     if stamp and rel:
         return stamp + "/" + rel
     return stamp or rel
@@ -401,9 +428,9 @@ def is_reserved_rel(rel):
     return False
 
 
-def is_reserved_name(name):
+def is_reserved_name(name, version_dir=None):
     """扫描里已经保证父目录不是保留名的场景：只看当前 entry 名字，不再 normalize/split 整条路径。"""
-    return (name == config.SYNC_VERSION_DIR
+    return (name == (version_dir or config.SYNC_VERSION_DIR)
             or name.startswith(config.SYNC_TMP_TAG)
             or name.endswith(config.SYNC_PART_SUFFIX))
 
@@ -431,31 +458,71 @@ def matches_filter(rel, extensions):
     return ext.lower() in extensions
 
 
-def parse_patterns(text):
-    """'*.tmp, *cache*; /sub/*' → 小写通配符列表（空格与换行也当分隔）。"""
+def _filter_tokens(text):
     if not text:
         return []
+    return [p.strip() for p in
+            str(text).replace("|", ",").replace("\n", ",")
+            .replace(";", ",").replace("\r", ",").split(",")
+            if p.strip()]
+
+
+def parse_patterns(text):
+    """FFS 过滤短语 → 小写通配符列表。
+
+    支持 `|`/换行/逗号/分号分隔、前导路径分隔符、结尾 `:`（仅文件）、结尾 `/`（目录匹配，
+    等价于目录下所有文件）；通配符 `*`/`?`/`?*` 交给 fnmatch。
+    """
     out = []
-    for part in str(text).replace(";", ",").replace("\n", ",").split(","):
-        p = part.strip().lower().replace("\\", "/")
+    for part in _filter_tokens(text):
+        p = part.lower().replace("\\", "/")
+        p = p.lstrip("/")
+        if p.endswith(":"):
+            p = p[:-1]
+        if p.endswith("/"):
+            p = p + "*"
         if p:
             out.append(p)
     return out
 
 
-def build_filter(job):
+def build_filter(job, pair=None):
     """从同步任务配置造出一次扫描用的过滤条件（now 在扫描开始时取一次）。"""
     exts = parse_extensions(job.get("file_filter"))
     include = parse_patterns(job.get("include_patterns"))
     exclude = parse_patterns(job.get("exclude_patterns"))
+    pair_include = parse_patterns((pair or {}).get("include_patterns"))
+    pair_exclude = parse_patterns((pair or {}).get("exclude_patterns"))
+    include_tokens = (_filter_tokens(job.get("include_patterns"))
+                      + _filter_tokens((pair or {}).get("include_patterns")))
+    no_empty_dirs = bool(include_tokens) and all(
+        t.endswith(":") for t in include_tokens)
+    exclude_dirs = []
+    for raw in (_filter_tokens(job.get("exclude_patterns"))
+                + _filter_tokens((pair or {}).get("exclude_patterns"))):
+        if raw.endswith("/") or raw.endswith("\\"):
+            p = raw.lower().replace("\\", "/").lstrip("/").rstrip("/")
+            if p:
+                exclude_dirs.append(p)
+    include_dirs = []
+    for raw in include_tokens:
+        if raw.endswith("/") or raw.endswith("\\"):
+            p = raw.lower().replace("\\", "/").lstrip("/").rstrip("/")
+            if p:
+                include_dirs.append(p)
     min_size = int(job.get("min_size_kb") or 0) * 1024
     max_size = int(job.get("max_size_kb") or 0) * 1024
     min_age = int(job.get("min_age_days") or 0) * 86400
     max_age = int(job.get("max_age_days") or 0) * 86400
-    if not (exts or include or exclude or min_size or max_size or min_age or max_age):
+    if not (exts or include or exclude or pair_include or pair_exclude
+            or min_size or max_size or min_age or max_age):
         return None                    # 没有任何过滤 → 扫描时省掉逐文件调用
     return {
         "exts": exts, "include": include, "exclude": exclude,
+        "pair_include": pair_include, "pair_exclude": pair_exclude,
+        "no_empty_dirs": no_empty_dirs,
+        "exclude_dirs": exclude_dirs,
+        "include_dirs": include_dirs,
         "min_size": min_size, "max_size": max_size,
         "min_age": min_age, "max_age": max_age, "now": time.time(),
     }
@@ -478,8 +545,14 @@ def passes_filter(rel, size, mtime, flt):
     inc = flt.get("include") or []
     if inc and not any(fnmatch.fnmatchcase(low, p) for p in inc):
         return False
+    pinc = flt.get("pair_include") or []
+    if pinc and not any(fnmatch.fnmatchcase(low, p) for p in pinc):
+        return False
     exc = flt.get("exclude") or []
     if exc and any(fnmatch.fnmatchcase(low, p) for p in exc):
+        return False
+    pexc = flt.get("pair_exclude") or []
+    if pexc and any(fnmatch.fnmatchcase(low, p) for p in pexc):
         return False
     try:
         size = int(size or 0)
@@ -500,6 +573,36 @@ def passes_filter(rel, size, mtime, flt):
     return True
 
 
+def dir_excluded(rel_dir, flt):
+    """目录是否被 exclude 的“仅目录”模式命中（含其子目录）。"""
+    if not flt:
+        return False
+    patterns = flt.get("exclude_dirs") or []
+    if not patterns:
+        return False
+    parts = str(rel_dir or "").lower().replace("\\", "/").split("/")
+    for i in range(1, len(parts) + 1):
+        prefix = "/".join(parts[:i])
+        if any(fnmatch.fnmatchcase(prefix, p) for p in patterns):
+            return True
+    return False
+
+
+def dir_included(rel_dir, flt):
+    """有显式 include 目录模式时，只允许其匹配目录及其后代创建空目录。"""
+    if not flt:
+        return True
+    patterns = flt.get("include_dirs") or []
+    if not patterns:
+        return True
+    parts = str(rel_dir or "").lower().replace("\\", "/").split("/")
+    for i in range(1, len(parts) + 1):
+        prefix = "/".join(parts[:i])
+        if any(fnmatch.fnmatchcase(prefix, p) for p in patterns):
+            return True
+    return False
+
+
 def conflict_copy_rel(rel, stamp, n=0):
     """「保留两份」时右端内容另存的名字：`<stem>.conflict-<stamp><ext>`。"""
     rel = normalize_rel(rel)
@@ -510,4 +613,20 @@ def conflict_copy_rel(rel, stamp, n=0):
         name = "%s.conflict-%s%s.%s" % (stem, stamp, idx, ext)
     else:
         name = "%s.conflict-%s%s" % (base, stamp, idx)
+    return (head + sep if sep else "") + name
+
+
+def dated_copy_rel(rel, day, n=0):
+    """备份模式右端较新时，左端内容另存的日期副本名：`原名_YYYYMMDD.扩展名`。
+
+    n=0 无后缀；同一日期已有不同内容的同名副本时 n=1 起加 `_1`、`_2`。
+    """
+    rel = normalize_rel(rel)
+    head, sep, base = rel.rpartition("/")
+    suffix = ("_%d" % n) if n else ""
+    if "." in base and not base.startswith("."):
+        stem, _, ext = base.rpartition(".")
+        name = "%s_%s%s.%s" % (stem, day, suffix, ext)
+    else:
+        name = "%s_%s%s" % (base, day, suffix)
     return (head + sep if sep else "") + name

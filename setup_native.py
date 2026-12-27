@@ -12,8 +12,10 @@ import pybind11
 
 if sys.platform == "win32":
     extra = ["/std:c++17", "/O2", "/EHsc", "/utf-8"]
+    libraries = ["shell32"]
 else:
     extra = ["-O3", "-std=c++17"]
+    libraries = []
 
 setup(
     name="sync_native",
@@ -22,6 +24,7 @@ setup(
         include_dirs=[pybind11.get_include()],
         language="c++",
         extra_compile_args=extra,
+        libraries=libraries,
     )],
     script_args=sys.argv[1:],
 )

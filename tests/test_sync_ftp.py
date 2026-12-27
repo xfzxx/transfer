@@ -21,6 +21,7 @@ import ftp_client
 import state_db
 import sync_core
 import sync_rules as R
+import sync_ffs
 
 
 def write(path, data=b"x", mtime=1700000000):
@@ -164,6 +165,25 @@ def test_ftp_upload_backup_semantics(ftp_env):
     assert remote.read_bytes() == b"BBBBBB"
 
 
+def test_ffs_xml_remote_ftp_profile_import(ftp_env, tmp_path):
+    env = ftp_env
+    write(env.local / "a.dcm", b"XML-FTP", 1000)
+    xml = """<FreeFileSync XmlType="BATCH" XmlFormat="23">
+<Compare Variant="TimeAndSize" Symlinks="Exclude"/>
+<Synchronize><Differences LeftOnly="right" RightOnly="right" LeftNewer="right" RightNewer="right"/></Synchronize>
+<Filter/>
+<FolderPairs><Pair><Left>%s</Left>
+<Right>ftp://u:p@127.0.0.1:%d/backup</Right></Pair></FolderPairs>
+</FreeFileSync>""" % (env.local, env.server.port)
+    path = tmp_path / "remote.ffs_batch"
+    path.write_text(xml, encoding="utf-8")
+    job = sync_ffs.import_ffs_batch(str(path))
+    plan = env.engine.build_plan(job, [])
+    res = env.engine.execute(job, plan, [])
+    assert res.status == "done" and res.copied == 1
+    assert (env.ftp_root / "backup" / "a.dcm").read_bytes() == b"XML-FTP"
+
+
 def test_ftp_source_download_and_restore(ftp_env):
     env = ftp_env
     write(env.ftp_root / "src" / "a.dcm", b"REMOTE", 1000)
@@ -207,7 +227,8 @@ def test_ftp_content_compare_reads_remote(ftp_env):
     plan = env.plan(job)
     it = plan.items[0]
     assert it.category in (R.CAT_LEFT_NEWER, R.CAT_RIGHT_NEWER)
-    assert it.action == R.ACT_COPY_L2R
+    assert it.action == (R.ACT_COPY_DATED if it.category == R.CAT_RIGHT_NEWER
+                         else R.ACT_COPY_L2R)
 
 
 def test_ftp_mirror_deletes_remote_into_version(ftp_env):

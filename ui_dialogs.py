@@ -75,7 +75,7 @@ class FTPSettingsDialog(tk.Toplevel):
         self.profile_name = profile_name
         self.title("FTP 连接设置" if profile_name is None
                    else "FTP 连接设置 - %s" % profile_name)
-        self.geometry("360x360")
+        self.geometry("360x390")
         self.resizable(False, False)
         self.result = None
 
@@ -128,6 +128,10 @@ class FTPSettingsDialog(tk.Toplevel):
             value=bool(last.get("allow_selfsigned", False)) if last else False)
         tk.Checkbutton(self, text="允许自签名证书（内网自建服务器常见）",
                        variable=self.selfsigned_var).pack(anchor="w", padx=10)
+        self.compress_var = tk.BooleanVar(
+            value=bool(last.get("compress", False)) if last else False)
+        tk.Checkbutton(self, text="SFTP 启用压缩（FTP 忽略）",
+                       variable=self.compress_var).pack(anchor="w", padx=10)
 
         # 【功能C2】层次感修复 —— 只加 bootstyle，**结构/位置/顺序/文字一个字未动**。
         #   改前实测：这三个按钮的底色**全是主色 `#2780e3`**（`_probe_c2_fit.py` 量的），
@@ -139,7 +143,9 @@ class FTPSettingsDialog(tk.Toplevel):
         #      九成是为了改完就存；把"测试"也做成实心块，等于又造一次"几块蓝抢视线"。
         btn_frame = tk.Frame(self)
         btn_frame.pack(pady=15, fill="x", padx=10)
-        ttkbootstrap.Button(btn_frame, text="测试连接", width=10, command=self._test_connection,
+        ttkbootstrap.Button(btn_frame, text="测试 FTP", width=10, command=self._test_connection,
+                            bootstyle="secondary-outline").pack(side="left", expand=True, padx=3)
+        ttkbootstrap.Button(btn_frame, text="测试 SFTP", width=10, command=self._test_sftp,
                             bootstyle="secondary-outline").pack(side="left", expand=True, padx=3)
         ttkbootstrap.Button(btn_frame, text="保存", width=10, command=self._on_save,
                             bootstyle="primary").pack(side="left", expand=True, padx=3)
@@ -174,6 +180,7 @@ class FTPSettingsDialog(tk.Toplevel):
             # 与升级前保存的配置逐字节一致 —— 老库不需要迁移。
             'tls_mode': tls_mode,
             'allow_selfsigned': bool(self.selfsigned_var.get()),
+            'compress': bool(self.compress_var.get()),
         }
 
     def _test_connection(self):
@@ -208,6 +215,24 @@ class FTPSettingsDialog(tk.Toplevel):
             messagebox.showinfo("成功", "FTP 连接测试成功！")
         except Exception as e:
             messagebox.showerror("连接失败", f"无法连接到 FTP 服务器：\n{e}")
+
+    def _test_sftp(self):
+        cfg = self._get_config()
+        if not cfg:
+            return
+        profile = dict(cfg, name="_sftp_test")
+        try:
+            import sync_core
+            ep = sync_core.SftpEndpoint(
+                {"kind": "sftp", "path": cfg.get("remote_dir") or "/",
+                 "profile": "_sftp_test"}, [profile], timeout=10)
+            try:
+                ep.list_dir_strict("")
+            finally:
+                ep.close()
+            messagebox.showinfo("成功", "SFTP 连接测试成功！")
+        except Exception as e:                          # noqa: BLE001
+            messagebox.showerror("连接失败", "无法连接到 SFTP 服务器：\n%s" % e)
 
     def _on_save(self):
         config = self._get_config()

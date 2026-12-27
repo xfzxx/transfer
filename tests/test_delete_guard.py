@@ -28,7 +28,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 #   —— 加进来之前先回答一句：**这个目录被误删，用户会损失什么？**
 REGISTERED = {
     # 空目录清理（镜像/双向）：只删空目录（os.rmdir，非递归）；非空会抛错返回 False，不删文件。
-    "sync_core.py:940": "删除计划里的空目录（os.rmdir）；非空失败不删，属于空目录同步功能",
+    # 用函数名而不是行号登记：sync_core 的注释/代码行经常调整，行号白名单会假红。
+    "sync_core.py:os.rmdir": "删除计划里的空目录（os.rmdir）；非空失败不删，属于空目录同步功能",
 }
 
 DELETE_FUNCS = {("shutil", "rmtree"), ("os", "rmdir")}
@@ -68,7 +69,11 @@ def _scan_deletes(name, source):
         if _qualified(node.func) not in DELETE_FUNCS:
             continue
         key = "%s:%d" % (name, node.lineno)
-        out.append((key, key in REGISTERED, node.func.attr))
+        attr = node.func.attr
+        q = _qualified(node.func)
+        registered = key in REGISTERED or (
+            "%s:%s.%s" % (name, q[0], q[1])) in REGISTERED
+        out.append((key, registered, attr))
         if node.args and _looks_like_root(node.args[0]):
             out.append((key, "盘根", getattr(node.args[0], "value", "")))
     return out

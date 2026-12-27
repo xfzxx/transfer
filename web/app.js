@@ -406,6 +406,7 @@ function openProfileForm(mode, rowIdx) {
   /* 【2026-11-05 FTPS】老配置没有这两个字段 ⇒ 回落明文 / 不勾，与后端清洗口径一致 */
   $("#pf-tls").value = row ? (row.tls_mode || "none") : "none";
   $("#pf-selfsigned").checked = row ? !!row.allow_selfsigned : false;
+  $("#pf-compress").checked = row ? !!row.compress : false;
   $("#pf-hint").textContent = "";
   $("#profile-form").hidden = false;
   (mode === "edit" ? $("#pf-host") : nameEl).focus();
@@ -427,6 +428,7 @@ async function saveProfileForm() {
       remote_dir: $("#pf-dir").value,
       tls_mode: $("#pf-tls").value,
       allow_selfsigned: $("#pf-selfsigned").checked,
+      compress: $("#pf-compress").checked,
     },
   }, true);                       /* quiet：错误显示在 #pf-hint，不再弹一次 toast */
   if (j && j.ok) { closeProfileForm(); return; }
@@ -640,6 +642,8 @@ function bindButtons() {
      * 后端那个会卡在 `filedialog` 替身上的 `_export_log`。这一条跳过，
      * 免得两个处理器同时挂在同一个按钮上。 */
     if (el.dataset.click === "export_log_btn") return;
+    /* 同步页「定时…」：打开现有定时表单，但初值是当前同步任务，不走 Tk 弹窗。 */
+    if (el.dataset.click === "sync_sched_btn") return;
     /* 失败清单按钮走独立的 id 绑定（见下方 bindRecentPaths 之后那段）：
      * 它要的是 /api/failed 的只读结果，不是后端那个会开 Tk 窗口的 `_show_failed_list`。 */
     el.addEventListener("click", () => invoke({ action: "click", target: el.dataset.click }));
@@ -647,6 +651,15 @@ function bindButtons() {
   $$("[data-semantic]").forEach((el) => {
     el.addEventListener("click", () => invoke({ action: "semantic", name: el.dataset.semantic }));
   });
+  const syncSchedBtn = $('[data-click="sync_sched_btn"]');
+  if (syncSchedBtn) {
+    syncSchedBtn.addEventListener("click", () => {
+      const s = (state && state.sync) || {};
+      const jobs = s.jobs || [];
+      const job = jobs.find((j) => j.id === s.active_job) || jobs[0];
+      openSchedForm("sync", job ? job.name : "");
+    });
+  }
 }
 
 async function openFailedPanel() {
@@ -728,6 +741,36 @@ function bindRecentPaths() {
   if (srcList) {
     srcList.addEventListener("contextmenu", (ev) =>
       popupRecent("source", ev, (p) => invoke({ action: "set_var", name: "source_path", value: p })));
+    setupPathDrop(srcList, async (paths) => {
+      for (const p of paths) {
+        const res = await semantic("add_source_text", { path: p }, true);
+        if (!res || res.ok !== true) toast((res && res.error) || "添加来源失败");
+      }
+    });
+  }
+  setupPathDrop($("#sync-pair-cards"), (paths) => {
+    openSyncPairForm({
+      id: "", left: { kind: "local", path: paths[0], profile: "" },
+      right: { kind: "local", path: "", profile: "" },
+      include_patterns: "", exclude_patterns: "",
+    });
+  });
+  setupPathDrop($("#sp-left-path"), (paths) => {
+    $("#sp-left-kind").value = "local";
+    $("#sp-left-path").value = paths[0];
+  });
+  setupPathDrop($("#sp-right-path"), (paths) => {
+    $("#sp-right-kind").value = "local";
+    $("#sp-right-path").value = paths[0];
+  });
+  const planBody = $("#sync-plan-body");
+  if (planBody) {
+    planBody.addEventListener("contextmenu", (ev) => {
+      const tr = ev.target && ev.target.closest
+        ? ev.target.closest("tr.ffs-file-row") : null;
+      if (!tr || !tr._syncRow) return;
+      showSyncPlanContextMenu(ev, tr._syncRow);
+    });
   }
   if (dstInput) {
     dstInput.addEventListener("contextmenu", (ev) =>
@@ -1114,6 +1157,27 @@ function bindFtpPicker() {
       $("#pf-hint").textContent = "无法连接到 FTP 服务器：\n" + e.message;
     }
   });
+  $("#pf-test-sftp").addEventListener("click", async () => {
+    $("#pf-hint").textContent = "正在测试…";
+    try {
+      const r = await fetch("/api/sftp/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          host: $("#pf-host").value,
+          port: $("#pf-port").value,
+          user: $("#pf-user").value,
+          password: $("#pf-pass").value,
+          remote_dir: $("#pf-dir").value,
+          compress: $("#pf-compress").checked,
+        }),
+      });
+      const j = await r.json();
+      $("#pf-hint").textContent = j.message || (j.ok ? "连接成功" : "连接失败");
+    } catch (e) {
+      $("#pf-hint").textContent = "无法连接到 SFTP 服务器：\n" + e.message;
+    }
+  });
 }
 
 /* ---------------- FTP 远程目录浏览器 ----------------
@@ -1254,8 +1318,10 @@ function closeAskText(value) {
 const schedForm = { mode: "new", initial: {}, params: {}, types: [], dayCodes: [] };
 const DAY_CN = { MON: "一", TUE: "二", WED: "三", THU: "四", FRI: "五", SAT: "六", SUN: "日" };
 
-async function openSchedForm(mode) {
-  const j = await semantic("sched_form", { mode }, true);
+async function openSchedForm(mode, syncJob) {
+  const j = await semantic("sched_form", {
+    mode, sync_job: syncJob || "",
+  }, true);
   if (!j || j.error || j.initial === undefined) {
     toast((j && j.error) || "打不开表单");
     return;
@@ -1267,8 +1333,10 @@ async function openSchedForm(mode) {
   schedForm.dayCodes = j.day_codes || [];
 
   const trig = schedForm.initial.trigger || {};
-  $("#sf-title").textContent = (mode === "edit" && schedForm.initial.name)
-    ? ("编辑定时任务 - " + schedForm.initial.name) : "新建定时任务";
+  $("#sf-title").textContent = (mode === "sync" && schedForm.initial.name)
+    ? ("定时同步 - " + schedForm.initial.name)
+    : ((mode === "edit" && schedForm.initial.name)
+      ? ("编辑定时任务 - " + schedForm.initial.name) : "新建定时任务");
   $("#sf-name").value = schedForm.initial.name || "";
   $("#sf-time").value = trig.time || "02:30";
   $("#sf-hours").value = trig.every_hours || 4;
@@ -1514,7 +1582,8 @@ const SYNC_CAT_LABELS = {
 };
 
 const SYNC_TREE_PAGE = 3000;
-const SYNC_DIFF_MAX = 100000;
+/* 首屏只放 5000 行，避免 10 万行 DOM 把点击/状态刷新拖卡；「加载更多」每次再加 5000。 */
+const SYNC_DIFF_MAX = 5000;
 function syncPlanMaxRows() {
   if (syncPlan.category === "equal") return SYNC_TREE_PAGE;
   if (syncPlan.category || syncPlan.diffOnly) return SYNC_DIFF_MAX;
@@ -1553,6 +1622,7 @@ function fmtEpoch(n) {
 const SYNC_ACT_META = {
   copy_l2r: { cls: "new", ico: "＋" },
   copy_r2l: { cls: "new", ico: "＋" },
+  copy_dated_l2r: { cls: "update", ico: "↻" },
   delete_l: { cls: "delete", ico: "✕" },
   delete_r: { cls: "delete", ico: "✕" },
   manual: { cls: "manual", ico: "!" },
@@ -1611,10 +1681,11 @@ async function loadSyncPlan() {
   let total = 0;
   let ok = false;
   let err = "";
+  let lastRendered = 0;
   try {
     while (rows.length < syncPlan.maxRows) {
       const q = new URLSearchParams({
-        offset: String(rows.length), limit: "1000",
+        offset: String(rows.length), limit: "5000",
         category: syncPlan.category || "",
         hide_equal: (syncPlan.diffOnly && !syncPlan.category) ? "1" : "",
       });
@@ -1629,6 +1700,14 @@ async function loadSyncPlan() {
       total = j.total || 0;
       const chunk = j.rows || [];
       rows.push(...chunk);
+      // 第一页立刻显示，不等 10 万行全部拉完；后续每 5000 行刷新一次。
+      if (rows.length && (lastRendered === 0 || rows.length - lastRendered >= 5000)) {
+        syncPlan.rows = rows;
+        syncPlan.total = total;
+        syncPlan.loaded = rows.length;
+        lastRendered = rows.length;
+        renderSyncPlan();
+      }
       if (!chunk.length || rows.length >= total) break;
     }
   } catch (e) {
@@ -1844,6 +1923,7 @@ function renderSyncPlan() {
     const meta = syncActMeta(d);
     const tr = document.createElement("tr");
     tr.className = "ffs-file-row sync-row-" + (d.category || "");
+    tr._syncRow = d;
     if (running && d.status !== "done" && d.status !== "failed" &&
         current && current === d.rel) {
       tr.classList.add("is-current");
@@ -1853,6 +1933,18 @@ function renderSyncPlan() {
     const nameWrap = document.createElement("div");
     nameWrap.className = "ffs-name-cell";
     if (o.depth) nameWrap.style.paddingLeft = (o.depth * 16) + "px";
+    if (/\.(jpe?g|png|bmp|gif|webp|tiff?)$/i.test(d.rel || "")) {
+      const side = (d.l_size !== null && d.l_size !== undefined) ? "left" : "right";
+      const im = document.createElement("img");
+      im.className = "ffs-thumb";
+      im.alt = "";
+      im.loading = "lazy";
+      im.src = "/api/sync/thumb?" + new URLSearchParams({
+        pair_id: d.pair_id || "", side, rel: d.rel || "",
+      }).toString();
+      im.onerror = () => im.remove();
+      nameWrap.appendChild(im);
+    }
     const ico = document.createElement("span");
     ico.className = "ffs-file-icon ffs-ico-" + meta.cls;
     ico.textContent = meta.ico;
@@ -2108,7 +2200,8 @@ function renderSyncPlanMeta(s, shownFiles, nodeCount) {
     };
     const acts = p.actions || {};
     const counts = p.counts || {};
-    const copies = (acts.copy_l2r || 0) + (acts.copy_r2l || 0) + (acts.keep_both || 0);
+    const copies = (acts.copy_l2r || 0) + (acts.copy_r2l || 0) +
+      (acts.copy_dated_l2r || 0) + (acts.keep_both || 0);
     const deletes = (acts.delete_l || 0) + (acts.delete_r || 0);
     const renames = (acts.rename_r || 0) + (acts.rename_l || 0);
     const conflicts = (counts.conflict || 0) + (counts.time_unknown || 0);
@@ -2333,6 +2426,128 @@ function openSyncJobsManager() {
   if (modal) modal.hidden = false;
 }
 
+function dropFileUriToPath(uri) {
+  try {
+    const u = new URL(uri);
+    if (u.protocol !== "file:") return "";
+    let p = decodeURIComponent(u.pathname || "");
+    if (u.host) return "\\\\" + u.host + p.replace(/\//g, "\\");
+    if (/^\/[A-Za-z]:/.test(p)) p = p.slice(1);
+    return p.replace(/\//g, "\\");
+  } catch (e) {
+    return "";
+  }
+}
+
+function dropPathsFromEvent(ev) {
+  const dt = ev.dataTransfer;
+  if (!dt) return [];
+  let raw = "";
+  try { raw = dt.getData("text/uri-list") || dt.getData("text/plain") || ""; } catch (e) {}
+  const out = [];
+  String(raw).split(/\r?\n/).forEach((line) => {
+    line = line.trim();
+    if (!line || line.startsWith("#")) return;
+    const p = /^file:/i.test(line) ? dropFileUriToPath(line) : line;
+    if (p && !out.includes(p)) out.push(p);
+  });
+  return out;
+}
+
+function setupPathDrop(el, onPaths) {
+  if (!el) return;
+  let depth = 0;
+  el.addEventListener("dragenter", (ev) => {
+    depth++; ev.preventDefault();
+    if (ev.dataTransfer) ev.dataTransfer.dropEffect = "copy";
+    el.classList.add("is-drop");
+  });
+  el.addEventListener("dragover", (ev) => {
+    ev.preventDefault();
+    if (ev.dataTransfer) ev.dataTransfer.dropEffect = "copy";
+  });
+  el.addEventListener("dragleave", () => {
+    depth = Math.max(0, depth - 1);
+    if (!depth) el.classList.remove("is-drop");
+  });
+  el.addEventListener("drop", (ev) => {
+    ev.preventDefault(); depth = 0; el.classList.remove("is-drop");
+    const paths = dropPathsFromEvent(ev);
+    if (paths.length) onPaths(paths);
+    else toast("浏览器拿不到文件夹完整路径；请拖路径文本，或用「浏览…」选择文件夹");
+  });
+}
+
+function showSyncPlanContextMenu(ev, row) {
+  ev.preventDefault();
+  const old = $("#sync-plan-menu");
+  if (old) old.remove();
+  const menu = document.createElement("div");
+  menu.id = "sync-plan-menu";
+  menu.className = "menu";
+  const side = (row.l_size !== null && row.l_size !== undefined) ? "left" : "right";
+  const add = (label, fn) => {
+    const b = document.createElement("button");
+    b.className = "menu-item";
+    b.textContent = label;
+    b.onclick = async () => { menu.remove(); await fn(); };
+    menu.appendChild(b);
+  };
+  add("排除此文件", async () => {
+    const res = await semantic("sync_exclude_rel",
+      { pair_id: row.pair_id || "", rel: row.rel || "" }, true);
+    if (!res || res.ok !== true) {
+      toast((res && res.error) || "排除失败");
+      return;
+    }
+    toast("已排除，请重新对比");
+    loadSyncPlan();
+  });
+  add("复制完整路径", async () => {
+    const res = await semantic("sync_file_action", {
+      action: "copy", pair_id: row.pair_id || "", side, rel: row.rel || "",
+    }, true);
+    if (!res || res.ok !== true) {
+      toast((res && res.error) || "复制失败");
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(res.path || "");
+      toast("已复制完整路径");
+    } catch (e) {
+      toast("复制失败：" + e.message);
+    }
+  });
+  add("打开所在文件夹", async () => {
+    const res = await semantic("sync_file_action", {
+      action: "reveal", pair_id: row.pair_id || "", side, rel: row.rel || "",
+    }, true);
+    if (!res || res.ok !== true) toast((res && res.error) || "打开失败");
+  });
+  add("用默认程序打开", async () => {
+    const res = await semantic("sync_file_action", {
+      action: "open", pair_id: row.pair_id || "", side, rel: row.rel || "",
+    }, true);
+    if (!res || res.ok !== true) toast((res && res.error) || "打开失败");
+  });
+  add("运行外部程序…", async () => {
+    const cmd = await askText("运行外部程序",
+      "命令（可用宏：%file% %dir% %name% %rel% %side% %pair%）：", "");
+    if (cmd === null || cmd === undefined || !String(cmd).trim()) return;
+    const res = await semantic("sync_file_action", {
+      action: "command", pair_id: row.pair_id || "", side,
+      rel: row.rel || "", command: String(cmd),
+    }, true);
+    if (!res || res.ok !== true) toast((res && res.error) || "运行失败");
+    else toast("已启动外部程序");
+  });
+  menu.style.left = ev.pageX + "px";
+  menu.style.top = ev.pageY + "px";
+  document.body.appendChild(menu);
+  setTimeout(() => document.addEventListener("click", () => menu.remove(),
+    { once: true }), 0);
+}
+
 function renderSync() {
   const s = (state && state.sync) || {};
   const st = $("#sync-status-text");
@@ -2340,30 +2555,54 @@ function renderSync() {
 
   const prog = s.progress || {};
   let pct = 0;
+  let indet = false;
   const isRun = (s.status === "running" || s.status === "stopping");
-  if (isRun && prog.total) {
+  const isCompare = s.status === "comparing";
+  if (isRun && prog.phase === "baseline" && prog.total) {
+    pct = 100 * Number(prog.files || 0) / Math.max(1, Number(prog.total));
+  } else if (isRun && prog.total) {
     pct = 100 * Number(prog.done || 0) / Math.max(1, Number(prog.total));
     if (prog.bytes_total) {
       pct = 100 * Number(prog.bytes_done || 0) / Math.max(1, Number(prog.bytes_total));
     }
   } else if (prog.phase === "cleanup" && prog.total) {
     pct = 100 * Number(prog.done || 0) / Math.max(1, Number(prog.total));
+  } else if (isCompare && (prog.phase === "classify" || prog.phase === "sort") && prog.total) {
+    pct = 100 * Math.min(Number(prog.files || 0), Number(prog.total)) / Math.max(1, Number(prog.total));
+  } else if (isCompare) {
+    indet = true;
   } else if (s.status === "done" || s.status === "partial") {
     pct = 100;
   }
   pct = Math.max(0, Math.min(100, pct));
   const fill = $("#sync-prog-fill");
   if (fill) fill.style.width = pct.toFixed(1) + "%";
+  const bar = fill ? fill.parentElement : null;
+  if (bar) bar.classList.toggle("is-indet", indet);
   const pctEl = $("#sync-progress-pct");
-  if (pctEl) pctEl.textContent = pct.toFixed(pct >= 100 || pct === 0 ? 0 : 1) + "%";
+  if (pctEl) pctEl.textContent = indet ? "…" :
+    pct.toFixed(pct >= 100 || pct === 0 ? 0 : 1) + "%";
   const sub = $("#sync-progress-sub");
   if (sub) {
     if (isRun) {
-      let txt = "文件 " + (prog.done || 0) + " / " + (prog.total || 0);
+      let txt = (prog.phase === "baseline" ?
+        "基线 " + (prog.files || 0) + " / " + (prog.total || 0) :
+        "文件 " + (prog.done || 0) + " / " + (prog.total || 0));
       if (prog.current) txt += " · 当前 " + prog.current;
       if (prog.bytes_total) txt += " · " + fmtBytes(prog.bytes_done || 0) + " / " + fmtBytes(prog.bytes_total);
       const r = s.result;
       if (r) txt += " · 复制 " + (r.copied || 0) + " 失败 " + (r.failed || 0);
+      sub.textContent = txt;
+    } else if (isCompare) {
+      let txt = "";
+      if (prog.phase === "scan") {
+        txt = (prog.side === "right" ? "右端" : "左端") + "扫描：已发现 " +
+          (prog.files || 0) + " 个文件";
+        if (prog.bytes) txt += " · " + fmtBytes(prog.bytes);
+      } else if (prog.phase === "sort" || prog.phase === "classify") {
+        txt = (prog.phase === "sort" ? "排序：" : "生成计划：") +
+          (prog.files || 0) + " / " + (prog.total || 0);
+      }
       sub.textContent = txt;
     } else if (s.result) {
       const r = s.result;
@@ -2496,7 +2735,7 @@ function fillSyncProfiles(sel, value) {
 
 function openSyncPairForm(row) {
   syncPairEditId = row ? row.id : "";
-  $("#sp-title").textContent = row ? "编辑目录对" : "添加目录对";
+  $("#sp-title").textContent = (row && row.id) ? "编辑目录对" : "添加目录对";
   const left = row ? row.left : { kind: "local", path: "", profile: "" };
   const right = row ? row.right
     : { kind: (syncProfileNames().length ? "ftp" : "local"), path: "", profile: "" };
@@ -2507,6 +2746,8 @@ function openSyncPairForm(row) {
   $("#sp-right-path").value = right.path || "";
   fillSyncProfiles("#sp-left-profile", left.profile || "");
   fillSyncProfiles("#sp-right-profile", right.profile || "");
+  $("#sp-include").value = row ? (row.include_patterns || "") : "";
+  $("#sp-exclude").value = row ? (row.exclude_patterns || "") : "";
   $("#sp-hint").textContent = "";
   $("#sync-pair-form").hidden = false;
 }
@@ -2529,6 +2770,8 @@ async function saveSyncPairForm() {
       path: $("#sp-right-path").value.trim(),
       profile: $("#sp-right-kind").value !== "local" ? $("#sp-right-profile").value : "",
     },
+    include_patterns: $("#sp-include").value.trim(),
+    exclude_patterns: $("#sp-exclude").value.trim(),
   };
   const res = await semantic("sync_pair_save", payload, true);
   if (!res || res.ok !== true) {
@@ -2791,6 +3034,33 @@ function bindSync() {
   $("#sj-new").addEventListener("click", () => {
     closeSyncJobsManager();
     $("#sync_job_new_btn").click();
+  });
+  $("#sj-import-ffs").addEventListener("click", async () => {
+    const path = await askText("导入 FFS 配置",
+      "输入 .ffs_batch / .ffs_gui 文件的完整路径：", "");
+    if (path === null || path === undefined || !String(path).trim()) return;
+    const res = await semantic("sync_job_import_ffs",
+      { path: String(path).trim() }, true);
+    if (!res || res.ok !== true) {
+      toast((res && res.error) || "导入 FFS 配置失败");
+      return;
+    }
+    toast("已导入：" + (res.name || ""));
+    openSyncJobsManager();
+  });
+  $("#sj-export-ffs").addEventListener("click", async () => {
+    const s = (state && state.sync) || {};
+    const cur = (s.jobs || []).find((j) => j.id === s.active_job) || {};
+    const path = await askText("导出 FFS 配置",
+      "保存为 .ffs_batch 的完整路径：", (cur.name || "sync") + ".ffs_batch");
+    if (path === null || path === undefined || !String(path).trim()) return;
+    const res = await semantic("sync_job_export_ffs",
+      { path: String(path).trim(), job_id: s.active_job || "" }, true);
+    if (!res || res.ok !== true) {
+      toast((res && res.error) || "导出 FFS 配置失败");
+      return;
+    }
+    toast("已导出：" + (res.path || ""));
   });
   $("#sync_edit_pair_btn").addEventListener("click", () => {
     const s = (state && state.sync) || {};

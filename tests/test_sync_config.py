@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """同步任务配置 + sync_state 表 + v3→v4 迁移的判据。"""
 import json
+import re
 import sqlite3
 
 import config
@@ -8,6 +9,48 @@ import state_db
 
 
 # ---------------- 配置清洗 ----------------
+
+def test_expand_local_path_macros(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRANSFER_MACRO_TEST", str(tmp_path))
+    got = config.expand_local_path("%TRANSFER_MACRO_TEST%\\sub")
+    assert got == str(tmp_path) + "\\sub"
+    out = config.expand_local_path("%Date%\\%TimeStamp%")
+    assert re.search(r"\d{4}-\d{2}-\d{2}", out)
+    assert re.search(r"\d{4}-\d{2}-\d{2} \d{6}", out)
+    # 未知宏保持原样，避免把用户路径悄悄改成别处
+    assert config.expand_local_path("%NOT_A_REAL_MACRO%") == "%NOT_A_REAL_MACRO%"
+
+
+def test_sftp_compress_profile_field():
+    p = config._clean_profile({"name": "s", "host": "h"})
+    assert p["compress"] is False
+    p = config._clean_profile(
+        {"name": "s", "host": "h", "compress": True})
+    assert p["compress"] is True
+    assert p["timeout"] == 0
+    p2 = config._clean_profile(
+        {"name": "t", "host": "h", "timeout": 30, "keyfile": "k",
+         "use_agent": True})
+    assert p2["timeout"] == 30 and p2["keyfile"] == "k"
+    assert p2["use_agent"] is True
+
+
+def test_expand_version_dir_only_date_macros():
+    import datetime
+    year = str(datetime.datetime.now().year)
+    assert config.expand_version_dir("Rev_%Year%") == "Rev_" + year
+    # 环境变量/路径不在版本目录名里展开
+    assert config.expand_version_dir("%TEMP%") == "%TEMP%"
+
+
+def test_local_endpoint_expands_env_macro(tmp_path, monkeypatch):
+    import sync_core
+    target = tmp_path / "left"
+    target.mkdir()
+    monkeypatch.setenv("TRANSFER_ENDPOINT_TEST", str(tmp_path))
+    ep = sync_core.LocalEndpoint(
+        {"kind": "local", "path": "%TRANSFER_ENDPOINT_TEST%\\left"})
+    assert ep.root == str(target)
 
 def test_clean_sync_endpoint():
     assert config._clean_sync_endpoint({"kind": "local", "path": " D:\\a ", "profile": "x"}) \
@@ -37,6 +80,11 @@ def test_clean_sync_pair_rules():
         "right": {"kind": "ftp", "path": "/b", "profile": "p"}})
     assert p and p["left"]["kind"] == "local" and p["right"]["kind"] == "ftp"
     assert p["id"].startswith("p-")
+    pf = config._clean_sync_pair({
+        "left": {"kind": "local", "path": "D:\\a"},
+        "right": {"kind": "ftp", "path": "/b", "profile": "p"},
+        "include_patterns": " *.dcm ", "exclude_patterns": " *.tmp "})
+    assert pf["include_patterns"] == "*.dcm" and pf["exclude_patterns"] == "*.tmp"
     # 带 id 的原样保留
     assert config._clean_sync_pair({
         "id": "keep-me",
@@ -49,6 +97,20 @@ def test_clean_sync_job_defaults_and_sanitizing():
     assert j["variant"] == "backup" and j["compare"] == "time_size"
     assert j["mtime_tolerance_s"] == 2 and j["threads"] == 2
     assert j["allow_delete"] is False and j["sync_empty_dirs"] is True
+    assert j["version_naming"] == "time_folder"
+    assert j["delete_mode"] == "version"
+    assert j["verify_copied_files"] is False
+    assert j["detect_moves"] is False
+    assert j["background_priority"] is False
+    assert j["version_dir"] == config.SYNC_VERSION_DIR
+    assert j["cancel_on_error"] is False
+    assert j["lock_directories"] is False
+    assert j["custom_use_changes"] is False
+    assert j["vss"] is False
+    assert j["copy_permissions"] is False
+    assert j["long_paths"] is False
+    assert j["version_keep_max"] == 0
+    assert j["version_keep_min"] == 0
     assert j["pairs"] == [] and j["file_filter"] == ""
     assert j["id"].startswith("j-") and j["name"] == "默认同步"
 
@@ -62,7 +124,54 @@ def test_clean_sync_job_defaults_and_sanitizing():
     assert bad["mtime_tolerance_s"] == 2 and bad["threads"] == 2
     assert bad["allow_delete"] is False and bad["sync_empty_dirs"] is True
     assert bad["file_filter"] == ".dcm"
+    assert bad["version_naming"] == "time_folder"
+    assert bad["delete_mode"] == "version"
+    assert bad["verify_copied_files"] is False
+    assert bad["detect_moves"] is False
+    assert bad["background_priority"] is False
+    assert bad["version_dir"] == config.SYNC_VERSION_DIR
+    assert bad["cancel_on_error"] is False
+    assert bad["lock_directories"] is False
+    assert bad["custom_use_changes"] is False
+    assert bad["vss"] is False
+    assert bad["copy_permissions"] is False
+    assert bad["long_paths"] is False
+    assert bad["version_keep_max"] == 0
+    assert bad["version_keep_min"] == 0
     assert "extra" not in bad
+    assert config._clean_sync_job({"version_naming": "replace"})["version_naming"] \
+        == "replace"
+    assert config._clean_sync_job({"version_naming": "bogus"})["version_naming"] \
+        == "time_folder"
+    assert config._clean_sync_job({"delete_mode": "recycle"})["delete_mode"] \
+        == "recycle"
+    assert config._clean_sync_job({"delete_mode": "bogus"})["delete_mode"] \
+        == "version"
+    assert config._clean_sync_job({"verify_copied_files": True}) \
+        ["verify_copied_files"] is True
+    assert config._clean_sync_job({"detect_moves": True})["detect_moves"] is True
+    assert config._clean_sync_job({"background_priority": True}) \
+        ["background_priority"] is True
+    assert config._clean_sync_job({"version_dir": ".my_versions"}) \
+        ["version_dir"] == ".my_versions"
+    assert config._clean_sync_job({"version_dir": "../bad"}) \
+        ["version_dir"] == config.SYNC_VERSION_DIR
+    assert config._clean_sync_job({"version_dir": "Revisions\\2026"}) \
+        ["version_dir"] == "Revisions/2026"
+    assert config._clean_sync_job({"cancel_on_error": True}) \
+        ["cancel_on_error"] is True
+    assert config._clean_sync_job({"lock_directories": True}) \
+        ["lock_directories"] is True
+    assert config._clean_sync_job({"custom_use_changes": True}) \
+        ["custom_use_changes"] is True
+    assert config._clean_sync_job({"vss": True})["vss"] is True
+    assert config._clean_sync_job({"copy_permissions": True}) \
+        ["copy_permissions"] is True
+    assert config._clean_sync_job({"long_paths": True})["long_paths"] is True
+    assert config._clean_sync_job({"version_keep_max": 5}) \
+        ["version_keep_max"] == 5
+    assert config._clean_sync_job({"version_keep_min": 3}) \
+        ["version_keep_min"] == 3
 
 
 def test_clean_sync_job_dedupes_pairs():

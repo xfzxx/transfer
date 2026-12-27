@@ -7,8 +7,10 @@
    "升级后变慢了"，没有任何报错。
 ② 清理动作跑在别人的生产服务器上：判错年龄就删错文件。所以它必须"判不出年龄就不动"。
 """
+import shutil
 import time
 
+import config
 import ftp_client
 import transfer_core
 
@@ -56,6 +58,36 @@ def test_missing_part_means_zero(tmp_path):
 def test_empty_part_means_zero(tmp_path):
     assert transfer_core.resume_offset_from_ctx({"transferred_bytes": 400},
                                                 _part(tmp_path, 0)) == 0
+
+
+def test_local_resume_log_uses_threadsafe_channel(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "LOCAL_RESUME_ENABLED", True)
+    monkeypatch.setattr(config, "LOCAL_RESUME_MIN_BYTES", 1)
+    monkeypatch.setattr(config, "LOCAL_RESUME_CTX_DIR", str(tmp_path / "ctx"))
+    monkeypatch.setattr(config, "_ATOMIC_WRITE_ENABLED", True)
+    src = tmp_path / "src.bin"
+    src.write_bytes(b"0123456789abcdef")
+    dst = tmp_path / "dst.bin"
+    (tmp_path / "dst.bin.part").write_bytes(b"01234567")
+
+    class UI(object):
+        def __init__(self):
+            self.logs = []
+
+        def _threadsafe_log(self, msg):
+            self.logs.append(msg)
+
+        def _update_log(self, msg):
+            raise AssertionError("worker 线程不能直接调用 _update_log")
+
+    obj = transfer_core.TransferCore.__new__(transfer_core.TransferCore)
+    obj._ui = UI()
+    obj._state_db_degraded = True
+    obj._audit_overwrite = lambda *a: None
+    obj._write_resume_ctx(obj._resume_ctx_path(str(dst)), str(src), str(dst))
+    obj._atomic_write_local(shutil.copy2, str(src), str(dst), "copy")
+    assert dst.read_bytes() == src.read_bytes()
+    assert any("续传" in line for line in obj._ui.logs)
 
 
 # ---------------------------------------------------------------- ② .part 清理
