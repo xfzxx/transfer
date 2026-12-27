@@ -6,8 +6,14 @@
 另有第四页「同步」：FreeFileSync 风格的多对目录同步（备份 / 镜像 / 更新 / 双向 / 自定义），
 支持本地、FTP/FTPS、SFTP，含版本目录、FFS `.ffs_batch` XML 导入导出、复制后校验、VSS、ACL、长路径等。
 
-三档壳，**同一套传输内核**：`--tk` 真 Tk 窗口 / `--c3` WebView2 窗口壳 / `--c4` 系统浏览器。
-不带参数时由 `host_probe` 自检挑一档（只会挑 C3 或 C4）。
+界面壳（**Web 唯一主线，Tk 已封存**）：`--c3` WebView2 窗口壳 / `--c4` 系统现代浏览器 /
+`--portable` 自带便携 Chromium（兼容版）。不带参数时自动选壳：WebView2 → 系统现代浏览器 →
+自带便携 Chromium → 提示；**默认浏览器是 IE / 旧 Edge 时绝不交给它渲染**。
+`--tk` 真 Tk 窗口保留在 `legacy/tk-v2.8.0` 存档分支，只作备查、不再新增功能。
+
+**运行环境**：Windows 10 x64（1809+）/ Windows 11 / Windows Server 2016+（桌面体验）。
+不支持 Windows 7 与 Server Core。完整安装包自带 WebView2 离线安装器；兼容版自带便携 Chromium；
+都不依赖系统浏览器。
 
 > 本文只是入口页。**使用者请读 [`README_FINAL.md`](README_FINAL.md)**（写给不懂编程的人），
 > **开发者请读 [`PROJECT_STATE.md`](PROJECT_STATE.md)**（约 360 KB，设计与踩坑全在里面），
@@ -119,10 +125,11 @@
 
 ```bash
 pip install -r requirements.txt
-python web_app.py --tk       # 纯 Tk 窗口：不装替身、不起浏览器，日常开发用这个
-python web_app.py            # 默认：host_probe 自检选档（C3 或 C4）
+python web_app.py --tk       # 纯 Tk 窗口（已封存，仅开发调试/备查）
+python web_app.py            # 默认：自动选壳（C3 → C4 → 便携 Chromium）
 python web_app.py --c4       # 强制 Web 档，用系统浏览器打开
 python web_app.py --c3       # 强制 Web 档，用 WebView2 窗口壳
+python web_app.py --portable # 强制用自带便携 Chromium（兼容版外壳）
 python web_app.py --port 8123 --no-browser   # 指定端口 / 不起浏览器
 ```
 
@@ -130,22 +137,23 @@ python web_app.py --port 8123 --no-browser   # 指定端口 / 不起浏览器
 无头模式下由 Windows 计划任务调用 `--run-task <任务名>`，不弹窗。
 
 > `--tk` 是 `file_transfer.__main__` 那条老入口的等价物（同一个 `FileTransferApp`），
-> 但走 `web_app.py` 这个统一入口，省得两处入口各自演化。
-> 冻结在 2026-10-17 的纯 Tk 老代码留在分支 `tk-only`（标签 `v0.9-tk`），**只作存档、不再维护**。
+> 但走 `web_app.py` 这个统一入口。
+> **Tk 界面已于 2026-12-27 封存**：最后一代含 Tk 的完整代码在分支 `legacy/tk-v2.8.0`（标签 `v2.8.0`），
+> 更早的纯 Tk 老代码在 `tk-only`（标签 `v0.9-tk`），两者**只作存档、不再维护**。
 
-## 开发约定：改一处还是改三处
+## 开发约定：改一处还是改两处
+
+**Tk 封存后，新功能与界面改动只做 Web 一处**：不再改 Tk 装配、不再给 `web_host` / `web_kit`
+补替身（这两层只减不增，逐步退役）。
 
 | 你改的东西 | 处数 | 动哪里 |
 |---|---|---|
-| 传输逻辑 / 参数 / 状态 | 1 | `transfer_core` / `config` / `state_db` |
-| 装配逻辑（控件怎么连、点一下干什么） | 1 | `file_transfer` / `transfer_form`（三档共用） |
-| 纯外观（颜色 / 间距 / 字号） | 2 | ttkbootstrap 主题 ↔ `web/app.css` |
-| **新增一个控件或设置项** | **3** | ①Tk 装配 ②`web_host`/`web_kit` 补替身 ③`web/` 三件套 |
-| 新增一个对话框 | 2 | `ui_dialogs`（Tk）+ `web_app._dialog` |
+| 传输 / 同步逻辑、参数、状态 | 1 | `transfer_core` / `sync_core` / `config` / `state_db` |
+| 语义接口（动作与快照） | 1 | `web_app.py`（HTTP 桥 / `_semantic` / 快照） |
+| 纯外观与交互 | 1 | `web/app.css` / `web/app.js` / `web/index.html` |
+| 新增一个控件或设置项 | 2 | ①后端语义接口/快照（如涉及）②`web/` 三件套 |
 
-**铁律：新增控件时三处必须在同一个 commit 里改完。** 否则会出现「Tk 有、Web 没有」的半成品。
-先在 `--tk` 里看效果（启动快），再补 web 侧；替身缺实现会以 `NotImplementedError` 当场报错，
-不会拖到发布才暴露。
+旧表格（「新增控件 = Tk 装配 + 替身 + web 三处」）只适用于 `legacy/tk-v2.8.0` 分支与 `--tk` 调试。
 
 ## 依赖
 
@@ -159,7 +167,7 @@ python web_app.py --port 8123 --no-browser   # 指定端口 / 不起浏览器
 
 | 文件 | 职责 |
 |---|---|
-| `web_app.py` | **打包入口**。三档壳：`--tk` 真窗口 / C3 / C4，外加 HTTP 服务与桥 |
+| `web_app.py` | **打包入口**。自动选壳：C3 WebView2 / C4 系统浏览器 / `--portable` 便携 Chromium；HTTP 服务与桥 |
 | `app_bootstrapper.py` | 启动装配、命令行参数、无头模式 |
 | `file_transfer.py` | 主窗口与交互 |
 | `transfer_core.py` | 传输核心：复制 / 移动 / 断点 / 失败清单 |
@@ -198,8 +206,14 @@ pyinstaller 文件传输工具.spec
 必须用 spec，不能手敲 `pyinstaller -F web_app.py`——手敲出来的包会缺模块，一点开就崩。
 
 出来 `dist\文件传输工具.exe` 后，用 `installer/build.py` 生成 NSIS 安装包（`NSIS_MAKENSIS` 指向
-`makensis.exe`，或用 `--lite` 出不含 WebView2 的轻量版）；产物在 `installer/out/`，交付时把
-安装包、轻量版和 `SHA256SUMS.txt` 一起放进 `delivery\文件传输工具-<版本>\`。
+`makensis.exe`）：默认「完整版」（带 WebView2 离线安装器）、`--lite` 轻量版、`--compat` 兼容版
+（自带便携 Chromium，先跑 `python installer/fetch-chromium.py` 取到 `installer/vendor/chromium\`）；
+产物在 `installer/out/`，交付时把安装包、`SHA256SUMS.txt` 一起放进 `delivery\文件传输工具-<版本>\`。
+
+开机选壳顺序（`web_app._choose_shell`）：WebView2 + .NET 4.7.2+ ⇒ C3；否则系统默认浏览器是
+Edge / Chrome / Firefox 等现代浏览器 ⇒ C4；否则目录里有随包便携 Chromium ⇒ `--portable`；
+都没有 ⇒ 弹窗提示装「兼容版 / 完整版」，**绝不把界面交给 IE 或旧 Edge**。
+探测函数在 `host_probe.py`（`detect` / `default_browser_progid` / `is_modern_browser`）。
 
 ## 文档与归档
 

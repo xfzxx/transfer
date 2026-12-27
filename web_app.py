@@ -28,7 +28,9 @@ pywebview 的 JS 回调线程都只做一件事：把请求**投递**给主线�
 """
 import json
 import os
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -1659,9 +1661,20 @@ def _acquire_instance_mutex():
 
 
 def _open_existing(url):
-    """第二个实例：把已有界面亮出来（C4 用浏览器；C3 已有窗口就在前台）。"""
+    """第二个实例：把已有界面亮出来（现代浏览器；默认是 IE 时用自带便携 Chromium）。"""
     import webbrowser
 
+    import host_probe
+
+    if not host_probe.is_modern_browser(host_probe.default_browser_progid()):
+        exe = _find_portable_browser()
+        if exe:
+            try:
+                subprocess.Popen(_portable_browser_cmd(exe, url), cwd=os.path.dirname(exe))
+                print("已有实例在运行：%s" % url)
+                return
+            except Exception:                   # noqa: BLE001
+                pass
     try:
         webbrowser.open(url)
     except Exception:                           # noqa: BLE001
@@ -1815,6 +1828,123 @@ def run_c3(bridge, port=DEFAULT_PORT, title=None, port_tries=1):
     return 0
 
 
+# =============================================================================
+# 兼容档：自带便携 Chromium（没有 WebView2 / 没有可用系统浏览器时的兜底）
+# =============================================================================
+_PORTABLE_BROWSER_REL = os.path.join("browser", "chrome.exe")
+
+
+def _portable_browser_candidates():
+    """便携 Chromium 的候选路径（按优先级）：环境变量 → 随包 browser\\ → 开发目录。"""
+    cands = []
+    env = os.environ.get("TRANSFER_PORTABLE_BROWSER")
+    if env:
+        cands.append(env)
+    if getattr(sys, "frozen", False):
+        cands.append(os.path.join(os.path.dirname(sys.executable),
+                                  _PORTABLE_BROWSER_REL))
+    cands.append(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "installer", "vendor", "chromium", "chrome.exe"))
+    return cands
+
+
+def _find_portable_browser(paths=None):
+    for p in (_portable_browser_candidates() if paths is None else paths):
+        if p and os.path.isfile(p):
+            return p
+    return None
+
+
+def _portable_browser_profile_dir():
+    base = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
+    d = os.path.join(base, "文件传输工具", "browser-profile")
+    try:
+        os.makedirs(d, exist_ok=True)
+    except OSError:
+        pass
+    return d
+
+
+def _portable_browser_cmd(exe, url):
+    return [exe,
+            "--app=%s" % url,
+            "--user-data-dir=%s" % _portable_browser_profile_dir(),
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-networking",
+            "--disable-component-update",
+            "--disable-sync",
+            "--disable-features=Translate"]
+
+
+def _choose_shell(c3_ok, modern_browser, portable_exe):
+    """自动选壳：C3（WebView2 内嵌）→ C4（系统现代浏览器）→ 便携 Chromium → None。"""
+    if c3_ok:
+        return "c3"
+    if modern_browser:
+        return "c4"
+    if portable_exe:
+        return "portable"
+    return None
+
+
+def _show_no_browser_message():
+    msg = ("这台电脑上没有可用的网页界面引擎：\n\n"
+           "· 没有 WebView2 运行时，或缺少 .NET Framework 4.7.2+；\n"
+           "· 系统默认浏览器不是 Edge / Chrome / Firefox（例如只有 IE）；\n"
+           "· 当前安装的不是「兼容版」，程序目录里没有自带便携 Chromium。\n\n"
+           "解决办法（任选其一）：\n"
+           "1. 安装「兼容版」或「完整版」安装包；\n"
+           "2. 在系统里安装 WebView2 运行时，或 Edge / Chrome 浏览器。")
+    try:
+        if sys.stderr:
+            sys.stderr.write(msg + "\n")
+    except Exception:                           # noqa: BLE001
+        pass
+    try:
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(None, msg, "文件传输工具", 0x10)
+    except Exception:                           # noqa: BLE001
+        pass
+
+
+def run_portable(bridge, port=DEFAULT_PORT, exe=None, port_tries=1):
+    r"""兼容档：本地 HTTP 服务 + 自带便携 Chromium 以 `--app=` 窗口指着前端。
+
+    与 C4 共用同一份 `web/` 与同一套 HTTP 桥，差别只在「谁把 URL 显示出来」：
+    C4 交给系统默认浏览器，这里起随包 Chromium（不依赖系统浏览器 / WebView2 / .NET）。
+    浏览器进程退出即视为关窗：停服务、收尾退出。
+    """
+    exe = exe or _find_portable_browser()
+    if not exe:
+        raise FileNotFoundError("找不到自带便携 Chromium")
+    srv, port = _bind_server(bridge, port, port_tries)
+    bridge.runtime = {"mode": "portable", "port": port}
+    threading.Thread(target=srv.serve_forever, daemon=True,
+                     name="web-http-portable").start()
+    url = "http://127.0.0.1:%d/" % port
+    _write_port_file(port)
+    proc = subprocess.Popen(_portable_browser_cmd(exe, url), cwd=os.path.dirname(exe))
+    root = bridge.root
+    try:
+        while not (root._closed or root._destroyed):
+            if proc.poll() is not None:
+                break
+            root.run_pending()
+            d = root.next_due_in()
+            time.sleep(0.01 if d is None else min(max(d, 0.0), 0.02))
+    finally:
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        srv.shutdown()
+        srv.server_close()
+        _remove_port_file()
+    return 0
+
+
 def _last_run_fields():
     """→ `{"last_run": dict|None, "last_run_text": str}`。读一次盘，供快照与 Tk 档共用。"""
     d = config.load_last_run()
@@ -1897,6 +2027,10 @@ def main(argv=None):
         if a in ("--c3",):
             mode = "c3"
             explicit = True
+        elif a in ("--portable",):
+            # 强制用随包便携 Chromium（兼容档）；开发态可用 TRANSFER_PORTABLE_BROWSER 指路径
+            mode = "portable"
+            explicit = True
         elif a in ("--c4",):
             mode = "c4"
             explicit = True
@@ -1964,15 +2098,31 @@ def main(argv=None):
     if mode == "tk":
         return run_tk()
 
-    bridge = build()
     if mode is None:
-        # 开机自检：.NET FW + WebView2 都满足 ⇒ C3；否则 C4。`detect()` 任何异常
-        # 都回 C4（详见 host_probe 的判据）。
+        # 开机自检：C3（WebView2 + .NET）→ C4（默认浏览器是现代浏览器）→ 便携 Chromium。
+        # 默认浏览器是 IE / 旧 Edge 时绝不走 C4；三档都不行才给提示。
         import host_probe
-        mode = host_probe.detect()
+        mode = _choose_shell(
+            host_probe.detect() == "c3",
+            host_probe.is_modern_browser(host_probe.default_browser_progid()),
+            _find_portable_browser())
+        if mode is None:
+            _show_no_browser_message()
+            return 1
+    if mode == "portable" and _find_portable_browser() is None:
+        _show_no_browser_message()
+        return 1
+
+    bridge = build()
     tries = 1 if explicit else 10
     if mode == "c3":
         return run_c3(bridge, port=port, port_tries=tries)
+    if mode == "portable":
+        try:
+            return run_portable(bridge, port=port, port_tries=tries)
+        except OSError:
+            _show_no_browser_message()
+            return 1
     return run_c4(bridge, port=port, open_browser=not no_browser,
                   port_tries=tries)
 

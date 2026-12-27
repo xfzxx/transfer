@@ -62,10 +62,14 @@ Name "${PRODUCT_NAME} ${PRODUCT_VERSION}"
 !ifdef TESTMODE
   OutFile "out\_test-安装包.exe"
 !else
-  !ifdef LITE
-    OutFile "out\文件传输工具-${PRODUCT_VERSION}-轻量版.exe"
+  !ifdef COMPAT
+    OutFile "out\文件传输工具-${PRODUCT_VERSION}-兼容版.exe"
   !else
-    OutFile "out\文件传输工具-${PRODUCT_VERSION}-安装包.exe"
+    !ifdef LITE
+      OutFile "out\文件传输工具-${PRODUCT_VERSION}-轻量版.exe"
+    !else
+      OutFile "out\文件传输工具-${PRODUCT_VERSION}-安装包.exe"
+    !endif
   !endif
 !endif
 ShowInstDetails show
@@ -140,6 +144,7 @@ Function RemovePrevPayload
   Delete "$INSTDIR\部署说明.txt"
   Delete "$INSTDIR\uninstall.exe"
   RMDir /r "$INSTDIR\vendor"
+  RMDir /r "$INSTDIR\browser"
 FunctionEnd
 
 ; ---------------------------------------------------------------- .onInit
@@ -185,15 +190,27 @@ Section "主程序" SecMain
   File "license.txt"
   File "部署说明.txt"
 
-  ; 把 WebView2 离线安装器随包带上：找不到系统运行时时用它就地静默装。
-  ; 【轻量版没有它】LITE 版省掉这 205MB，代价是缺运行时的机器只能走浏览器模式。
-  !ifndef LITE
-    SetOutPath "$INSTDIR\vendor"
-    File "vendor\${WEBVIEW2_SETUP}"
+  ; 兼容版：随包携带便携 Chromium（解压即用，免安装、不依赖系统浏览器/WebView2）
+  !ifdef COMPAT
+    SetOutPath "$INSTDIR\browser"
+    File /r "vendor\chromium\*.*"
     SetOutPath "$INSTDIR"
   !endif
 
+  ; 把 WebView2 离线安装器随包带上：找不到系统运行时时用它就地静默装。
+  ; 【轻量版没有它】LITE 版省掉这 205MB，代价是缺运行时的机器只能走浏览器模式。
+  !ifndef LITE
+    !ifndef COMPAT
+      SetOutPath "$INSTDIR\vendor"
+      File "vendor\${WEBVIEW2_SETUP}"
+      SetOutPath "$INSTDIR"
+    !endif
+  !endif
+
   ; ---------------- WebView2 ----------------
+  !ifdef COMPAT
+    DetailPrint "兼容版：不自带 WebView2 安装器；缺少运行时将使用自带便携 Chromium"
+  !else
   DetailPrint "检查 WebView2 运行时…"
   Call CheckWebView2
   !ifdef LITE
@@ -226,6 +243,7 @@ Section "主程序" SecMain
     DetailPrint "WebView2 已存在，跳过安装"
   ${EndIf}
   !endif
+  !endif
 
   ; ---------------- 共享数据目录（P2） ----------------
   ; 【为什么要给 Users 写权限】`Program Files` 默认只读，程序 `_writable()` 探不过，
@@ -237,7 +255,8 @@ Section "主程序" SecMain
   ;     专用账号是配套建议，不是可选项。
   CreateDirectory "$INSTDIR\data"
   nsExec::ExecToLog 'icacls "$INSTDIR\data" /grant *S-1-5-32-545:(OI)(CI)M /C'
-  Pop $0                          ; icacls 的退出码只记日志，不让它影响安装成败
+  Pop $4                          ; icacls 的退出码只记日志，不让它影响安装成败
+                                  ; （不能 Pop 到 $0：下面还要用 $0 == "1" 判 WebView2 是否就绪）
 
   ; 运行时已可用 → 删掉安装目录里那份 215MB 离线包，别每台机器白占 205MB。
   ; （将来要修复/重装 WebView2，重跑本安装包即可，包里一直带着它。）
@@ -252,7 +271,7 @@ Section "主程序" SecMain
     DetailPrint "[提示] 未检测到 .NET Framework 4.7.2+，程序将以浏览器模式启动"
     ${IfNot} ${Silent}
       MessageBox MB_ICONINFORMATION|MB_OK \
-        "本机似乎没有 .NET Framework 4.7.2 或更高版本。$\r$\n$\r$\n程序仍可正常使用，但会自动以「浏览器模式」启动（界面开在系统浏览器里），而不是内嵌窗口。Win10 1809 之后的系统一般都自带，无需处理。"
+        "本机似乎没有 .NET Framework 4.7.2 或更高版本。$\r$\n$\r$\n程序仍可正常使用，但不会用内嵌 WebView2 窗口：会改用系统现代浏览器，或兼容版自带的便携 Chromium（不会退回 IE）。Win10 1809 之后的系统一般都自带，无需处理。"
     ${EndIf}
   ${EndIf}
 
@@ -328,6 +347,7 @@ Section "Uninstall"
   Delete "$INSTDIR\部署说明.txt"
   Delete "$INSTDIR\uninstall.exe"
   RMDir /r "$INSTDIR\vendor"
+  RMDir /r "$INSTDIR\browser"
 
   ; ---- 配置与状态数据（询问后才删）----
   ${If} $R0 == "1"

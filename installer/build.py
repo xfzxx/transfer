@@ -7,6 +7,7 @@ r"""构建安装包：读版本号 → 规范化文本编码 → 调 makensis。
 用法：
     python installer/build.py            # 正式包（管理员安装，装到 Program Files）
     python installer/build.py --lite     # 轻量版（不含 205MB WebView2 离线安装器）
+    python installer/build.py --compat   # 兼容版（自带便携 Chromium，不依赖 WebView2/系统浏览器）
     python installer/build.py --test     # 测试包（免管理员，装到 %TEMP%，只验布局）
 
 前置：
@@ -25,6 +26,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 
 WEBVIEW2 = os.path.join(HERE, "vendor", "MicrosoftEdgeWebView2RuntimeInstallerX64.exe")
+CHROMIUM_DIR = os.path.join(HERE, "vendor", "chromium")
+CHROMIUM_EXE = os.path.join(CHROMIUM_DIR, "chrome.exe")
 # 官方 Evergreen 离线独立安装器（x64）的准确字节数 —— 只用来提示，不阻断构建。
 WEBVIEW2_EXPECTED = 215017168
 
@@ -68,9 +71,21 @@ def _sha256(path):
     return h.hexdigest()
 
 
+def _dir_size(path):
+    total = 0
+    for base, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(base, name))
+            except OSError:
+                pass
+    return total
+
+
 def main():
     test = "--test" in sys.argv
     lite = "--lite" in sys.argv
+    compat = "--compat" in sys.argv
 
     ver = app_version()
 
@@ -78,7 +93,10 @@ def main():
     if not os.path.exists(exe):
         raise SystemExit("缺 dist\\文件传输工具.exe —— 先跑 PyInstaller")
 
-    if not lite:
+    if compat and not os.path.isfile(CHROMIUM_EXE):
+        raise SystemExit("缺便携 Chromium：先跑 python installer/fetch-chromium.py")
+
+    if not lite and not compat:
         if not os.path.exists(WEBVIEW2):
             raise SystemExit("缺 WebView2 离线安装器：installer\\vendor\\"
                              "MicrosoftEdgeWebView2RuntimeInstallerX64.exe\n"
@@ -100,12 +118,23 @@ def main():
         cmd.append("/DTESTMODE")
     if lite:
         cmd.append("/DLITE")
+    if compat:
+        cmd.append("/DCOMPAT")
     cmd.append(os.path.join(HERE, "installer.nsi"))
 
-    kind = "测试模式（免管理员）" if test else ("轻量版（不含 WebView2）" if lite else "完整版")
+    if test:
+        kind = "测试模式（免管理员）"
+    elif compat:
+        kind = "兼容版（自带便携 Chromium）"
+    elif lite:
+        kind = "轻量版（不含 WebView2）"
+    else:
+        kind = "完整版"
     print("[构建] 版本 %s · %s" % (ver, kind))
     payload = os.path.getsize(exe) / 1048576.0
-    if not lite:
+    if compat:
+        payload += _dir_size(CHROMIUM_DIR) / 1048576.0
+    elif not lite:
         payload += os.path.getsize(WEBVIEW2) / 1048576.0
     print("[构建] 载荷约 %.1f MB —— LZMA 压缩较慢，请耐心" % payload)
     rc = subprocess.call(cmd, cwd=HERE)
@@ -114,6 +143,8 @@ def main():
 
     if test:
         out_name = "_test-安装包.exe"
+    elif compat:
+        out_name = "文件传输工具-%s-兼容版.exe" % ver
     elif lite:
         out_name = "文件传输工具-%s-轻量版.exe" % ver
     else:

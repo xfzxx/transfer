@@ -60,7 +60,7 @@ _is_chromium()` 的源码（步 0 实测，见 `107` §八）。
 """
 import sys
 
-__all__ = ["detect", "report"]
+__all__ = ["detect", "report", "default_browser_progid", "is_modern_browser"]
 
 # ---------------------------------------------------------------------------
 # 注册表读取点（两个条件、四条 key_path）
@@ -86,6 +86,24 @@ WEBVIEW2_KEY_PATHS = (
 
 # 版本比较只取前 N 段（见坑 1：三段比）。
 VER_SEGMENTS = 3
+
+# 条件 3（只用于决定能不能把界面交给系统默认浏览器 = C4）：
+# 默认浏览器的 ProgId。IE（IE.HTTP）与旧版 Edge（AppX…）不在白名单里 ——
+# 它们渲染不了现代前端，绝不能当 C4 的渲染器。
+URL_ASSOC_HTTP = (r"HKCU\Software\Microsoft\Windows\Shell\Associations"
+                  r"\UrlAssociations\http\UserChoice")
+URL_ASSOC_HTTPS = (r"HKCU\Software\Microsoft\Windows\Shell\Associations"
+                   r"\UrlAssociations\https\UserChoice")
+MODERN_BROWSER_PROGID_PREFIXES = (
+    "msedgehtm",      # Edge（Chromium）
+    "chromehtml",     # Chrome
+    "chromiumhtm",    # Chromium
+    "firefoxurl",     # Firefox
+    "bravehtml",      # Brave
+    "vivaldihtm",     # Vivaldi
+    "operastable",    # Opera
+    "thoriumhtm",     # Thorium
+)
 
 try:                                       # pragma: no cover - 平台分支
     import winreg
@@ -202,6 +220,32 @@ def detect(reader=None):
     except Exception:                      # noqa: BLE001 - 见 docstring 最后一段
         return "c4"
     return "c3"
+
+
+def default_browser_progid(reader=None):
+    r"""系统默认 http 浏览器的 ProgId（读不到返回 `None`，绝不抛异常）。
+
+    只读 `UserChoice\ProgId`；http 读不到再看 https。`reader` 与 `detect` 同款可注入。
+    """
+    read = _default_reader if reader is None else reader
+    try:
+        for key in (URL_ASSOC_HTTP, URL_ASSOC_HTTPS):
+            v = read(key, "ProgId")
+            if v:
+                return str(v).strip()
+    except Exception:                      # noqa: BLE001
+        pass
+    return None
+
+
+def is_modern_browser(progid):
+    r"""ProgId 是否属于能跑本前端的现代浏览器（Chromium 系 / Firefox）。
+
+    IE（`IE.HTTP`）、旧版 Edge（`AppX…`）、空值 ⇒ `False`。
+    """
+    if not progid:
+        return False
+    return str(progid).strip().lower().startswith(MODERN_BROWSER_PROGID_PREFIXES)
 
 
 def report(reader=None):
