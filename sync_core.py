@@ -37,6 +37,7 @@ from concurrent.futures import (FIRST_COMPLETED, ThreadPoolExecutor, as_complete
 import config
 import ftp_client
 import sync_rules as R
+import sync_tmp
 
 _PAIR_OVERRIDE_KEYS = (
     "compare", "symlink_mode", "variant", "custom_rules",
@@ -467,8 +468,8 @@ class _EqualSQLite(object):
     """紧凑 equal 行的磁盘存储（只在大计划溢出时使用）。"""
 
     def __init__(self):
-        fd, self.path = tempfile.mkstemp(prefix=".sync_equal_", suffix=".sqlite",
-                                         dir=config.DATA_DIR)
+        fd, self.path = tempfile.mkstemp(prefix=sync_tmp.pid_prefix("equal"),
+                                         suffix=".sqlite", dir=config.DATA_DIR)
         os.close(fd)
         self._conn = sqlite3.connect(self.path)
         self._conn.execute("PRAGMA journal_mode=OFF")
@@ -1635,7 +1636,7 @@ class LocalEndpoint(object):
             raise SyncCancelled("已停止")
         if reset_cancel and sync_native is not None and hasattr(sync_native, "reset_cancel"):
             sync_native.reset_cancel()
-        fd, path = tempfile.mkstemp(prefix=".sync_scan_", suffix=".bin",
+        fd, path = tempfile.mkstemp(prefix=sync_tmp.pid_prefix("scan"), suffix=".bin",
                                     dir=config.DATA_DIR)
         os.close(fd)
         if self.follow_symlinks:
@@ -2926,6 +2927,8 @@ class SyncEngine(object):
 
     @staticmethod
     def _mk_temp(prefix, suffix):
+        # prefix 形如 ".sync_lsort_" → ".sync_lsort_p<pid>_"（PID 标记供启动清理判断归属）
+        prefix = sync_tmp.pid_prefix(prefix[len(".sync_"):].rstrip("_"))
         fd, path = tempfile.mkstemp(prefix=prefix, suffix=suffix, dir=config.DATA_DIR)
         os.close(fd)
         # 只借 mkstemp 生成唯一名字；原生写出函数自己创建文件，Windows 下对已存在
@@ -3299,8 +3302,8 @@ class SyncEngine(object):
         variant = job["variant"]
         allow_delete = job["allow_delete"]
         equal_rows = [] if equal_rows is None else equal_rows
-        fd, work_path = tempfile.mkstemp(prefix=".sync_large_", suffix=".sqlite",
-                                         dir=config.DATA_DIR)
+        fd, work_path = tempfile.mkstemp(prefix=sync_tmp.pid_prefix("large"),
+                                         suffix=".sqlite", dir=config.DATA_DIR)
         os.close(fd)
         conn = sqlite3.connect(work_path)
         conn.execute("PRAGMA journal_mode=OFF")
@@ -5619,8 +5622,8 @@ class SyncEngine(object):
             return new
         if ep.kind in ("ftp", "sftp"):
             # 远端没有服务端 copy：下载到本机临时区再传回。
-            fd, tmp_path = tempfile.mkstemp(prefix="sync-copy-", suffix=".bin",
-                                            dir=config.DATA_DIR)
+            fd, tmp_path = tempfile.mkstemp(prefix=sync_tmp.pid_prefix("copy"),
+                                            suffix=".bin", dir=config.DATA_DIR)
             os.close(fd)
             try:
                 ep.get_to_local(src_rel, tmp_path, expected_size)

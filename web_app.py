@@ -1879,6 +1879,13 @@ import sched_tab  # noqa: E402 —— 无头入口解析（--run-task）
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    # 启动时清一次同步临时文件的孤儿（上次被强杀/崩溃留下的 `.sync_*`）。
+    # 只删 PID 已退出的，别的实例正在用的不动；任何异常都不许挡住启动。
+    try:
+        import sync_tmp
+        sync_tmp.cleanup_orphan_temp()
+    except Exception:
+        pass
     mode = None                       # None ⇒ 交给 `host_probe` 开机自检
     port = DEFAULT_PORT
     no_browser = False
