@@ -251,11 +251,26 @@ class WebBridge(object):
             self._msg_events[mid] = ev
         return self._await_dialog(mid, ev, name)
 
+    def _on_pump_thread(self):
+        r"""当前线程是否在执行宿主消息泵（C4 = 主线程；C3 = 注册的专用泵线程）。
+
+        C3 里 pywebview 的 GUI 循环占住主线程，回调由 `web-pump-c3` 线程跑
+        `root.run_pending()`；`_dialog` 的应答等待必须在那条线程上泵队列，
+        否则泵线程会被 `ev.wait` 堵死 → 快照/问答都送不出去（表现为
+        `call_on_main` 超时、模态确认框永远不出现）。
+        """
+        cur = threading.current_thread()
+        if cur is threading.main_thread():
+            return True
+        sched = getattr(self.root, "_sched", None)
+        pump = getattr(sched, "_pump_thread", None)
+        return pump is not None and cur is pump
+
     def _await_dialog(self, mid, ev, name):
         default = self._ASK_DEFAULTS.get(name, False)
         deadline = time.monotonic() + self.DIALOG_TIMEOUT_S
-        if threading.current_thread() is threading.main_thread():
-            # 主线程：不能 `Event.wait`（那会停掉主循环，HTTP 线程再投递也没人跑）。
+        if self._on_pump_thread():
+            # 泵线程：不能 `Event.wait`（那会停掉主循环，HTTP 线程再投递也没人跑）。
             # 泵调度器 = Tk 模态框的嵌套事件循环在 Web 档的等价物。
             while (not ev.is_set() and time.monotonic() < deadline
                    and not (self.root._closed or self.root._destroyed)):
