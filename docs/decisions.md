@@ -35,6 +35,7 @@
 | D27 | C3 档应答式弹框等待时识别“泵线程”而不只认 main thread；迁移横幅隐藏时清空 label 文案 | C3 回调跑在专用 `web-pump-c3` 线程，`_await_dialog` 误走 `ev.wait` 堵死泵 → 删除确认框不出现、`call_on_main` 超时；Web 快照无 Frame 可见性，横幅文案不清就永远显示 | `web_app._await_dialog` + `_on_pump_thread`；`sched_tab` 隐藏时 `configure(text="")`；新增 `tests/test_c3_dialog_pump.py`；2.8.2 重打包 |
 | D28 | 2.8.3：原生 `sort_scan`/`merge_plan`/`nonempty_dirs` 释放 GIL；同步类定时任务详情单独显示 `job` | 4,759,008 文件实测：“正在排序扫描结果 100%”时窗口“未响应”，因三个原生函数未释放 GIL 把泵线程与进度轮询饿死，停止按钮也无效；同步类任务 params={kind,job} 套传输参数预览会显示 源（空）/目标（空）/方式？线程？ | `sync_native.cpp` 加 `py::gil_scoped_release`（`merge_plan` 在构造结果前恢复 GIL）；`sched_tab._sched_update_detail` 按 kind 分支；重编 `.pyd` |
 | D29 | 2.8.4：`_same_exe` 比对前剥去首尾引号；横幅文案改为“点上方「全部重新注册」” | Task Scheduler XML `<Command>` 常带外层引号，原比较把同一 exe 判成“指向旧位置”，用户未移动文件也一直出现蓝条；新版横幅本身无右侧按钮，旧文案“点右边”误导 | `sched_tab._same_exe` 加 `_norm` 去空白/成对引号；新增 `tests/test_sched_same_exe.py`；重打 2.8.4 |
+| D30 | 2.8.5：C3 关窗收系统托盘（仅 C3；零新依赖 `tray_win.py` 纯 Win32）；托盘左键还原、右键「显示主界面 / 退出程序」；真正退出仍走原 `request_close`（有任务先确认） | 用户确认「关窗就收托盘」「仅 C3 窗口」。关闭窗口不应中断传输/对比/同步；托盘失败/无通知区域时回退原来的关窗即退出；C4/便携保持现状 | `tray_win.py`（Shell_NotifyIcon + 隐藏窗口消息循环 + 右键菜单 + TaskbarCreated 重加）；`web_app.run_c3` 接入并在退出时 `tray.stop()`；`tests/test_tray_win.py`；真窗口验证隐藏/还原/托盘退出 |
 
 ## 不确定项 / 保守处理
 - `recent_paths`（右键最近路径）只在后端通过原生对话框选择路径时被记录；演示数据为空时右键不弹菜单（与旧版一致）。新前端代码路径与旧版相同（`recent_paths.source/dest` → `set_var target=...`）。

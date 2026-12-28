@@ -38,3 +38,5 @@
 **2.8.3（2026-12-28）**：原生 `sort_scan`/`merge_plan`/`nonempty_dirs` 释放 GIL，修复百万文件排序/合并时界面未响应与进度停摆；同步类定时任务详情显示 `job` 而非空的传输参数；重打 exe 与三档安装包到 `delivery\文件传输工具-v2.8.3\`。
 
 **2.8.4（2026-12-28）**：修复计划任务 XML `<Command>` 带引号导致同路径误报「工具已移动」；横幅文案改为「点上方全部重新注册」；重打 exe 与三档安装包到 `delivery\文件传输工具-v2.8.4\`。
+
+**2.8.5（2026-12-28）**：C3 窗口新增系统托盘图标（零依赖 `tray_win.py`）：关窗只隐藏继续跑任务，左键还原，右键「显示主界面 / 退出程序」；托盘先于 import webview 创建以修复打包 exe 下 Shell_NotifyIcon E_FAIL；`tests/test_tray_win.py` + `web-next/e2e/smoke_tray_c3.py`（源码/`--exe` 各 7/7）；重打 exe 与三档安装包到 `delivery\文件传输工具-v2.8.5\`。
