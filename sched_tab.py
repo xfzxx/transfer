@@ -628,9 +628,14 @@ class SchedTab(object):
                    "missing": "**系统里没有这条任务**",
                    "error": "注册状态查不到：%s" % (st[1] if st else ""),
                    None: "注册状态未检查"}[st[0] if st else None]
+        if rec.get("kind") == "sync":
+            # 同步类任务没有传输参数（源/目标/模式/线程/过滤）；只有 job=同步任务名
+            preview = "同步任务：%s（按同步页当前任务设置执行）" % (rec.get("job") or "（未指定）")
+        else:
+            preview = self._params_preview(rec.get("params"))
         self.sched_detail.configure(
             text="%s\n注册：%s\n上次运行：%s\n日志：%s\n%s"
-                 % (self._params_preview(rec.get("params")),
+                 % (preview,
                     reg_txt, _sched_last_text(rec) or "从未运行过",
                     rec.get("last_log") or "（无）",
                     "上次检查：%s" % (self.sched_checked_at or "还没检查过")))

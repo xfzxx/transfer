@@ -743,6 +743,8 @@ static std::tuple<long long, long long> sort_scan(
     if (run_limit < 1000) run_limit = 1000;
     std::vector<std::string> runs;
     long long total = 0;
+    // 百万级外部排序可能跑几十秒；不释放 GIL 会让界面泵线程/进度轮询全部停摆（窗口未响应）。
+    py::gil_scoped_release release;
     try {
         BinReader in(in_path);
         ScanRec rec;
@@ -840,6 +842,7 @@ static std::tuple<long long, long long> sort_scan(
 // 扫描结果里“下面确实有文件”的目录集合。用来找真正的空目录，避免对每个文件
 // 在 Python 里重复拆祖先路径。
 static std::vector<std::string> nonempty_dirs(const std::string& scan_path) {
+    py::gil_scoped_release release;   // 百万级扫描记录的目录归并同样不应占住 GIL
     std::unordered_set<std::string> parents;
     BinReader r(scan_path);
     ScanRec rec;
@@ -1259,6 +1262,9 @@ static py::dict merge_plan(
     bool have_l = read_scan_rec(lr, lrec);
     bool have_r = read_scan_rec(rr, rrec);
     try {
+        // 三路归并 + 分类是百万文件对比最重的一段：释放 GIL，泵线程才能刷新进度/响应停止。
+        {
+        py::gil_scoped_release release;
         while (have_l || have_r || have_base) {
             check_cancel();
             long long ls = NO_SIZE, lm = BASE_NO_TIME, rs = NO_SIZE, rm = BASE_NO_TIME;
@@ -1399,6 +1405,7 @@ static py::dict merge_plan(
         gonew.close(); gonexi.close();
         if (base_reader) base_reader->close();
         g_plan_phase.store(0);
+        }
         py::dict out;
         out["merged"] = merged;
         out["equal"] = equal_n;
