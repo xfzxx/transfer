@@ -121,6 +121,8 @@
   2.8.0 同步临时文件治理：`.sync_*` 带 PID 标记，启动时自动清理死进程遗留的孤儿文件。
   2.8.1 新前端（React/TS/Vite/Tailwind/Radix）成为默认界面；Web 档定时任务保存修复、传输 KPI 补齐；
   Firefox / 真实计划任务 / C3 与便携窗口验收补齐；版本号升至 2.8.1。
+  2.8.2 修复 C3（WebView2 窗口）下确认框/问答框阻塞消息泵导致「主循环没有在跑」；
+  修复「工具已移动」提示条重新注册成功后不消失；版本号升 2.8.2。
 - FreeFileSync 对齐（2.7.36–2.8.0）：`.ffs_batch` / `.ffs_gui` XML 导入导出（含 FTP/SFTP 远程 URL）；
   每目录对可覆盖 Compare / Synchronize 设置；版本目录命名（时间戳文件 / 文件夹 / 替换）、
   `MaxAge` / `MaxCount` / `MinCount` 保留策略与自定义目录名/日期宏；复制后二进制校验；

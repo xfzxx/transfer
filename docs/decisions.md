@@ -32,6 +32,7 @@
 | D24 | 补齐 P7 遗留验证（均不改生产契约）：`smoke_extra.py`（21 项）、`smoke_firefox.py`（11 项）、`smoke_sched_real.py`（12 项）、`capture_windows.py`/`capture_printwindow.py` | 用户要求把「未做/降级」尽量做完；能以隔离演示数据自动化就不靠人工 | 拖放（合成 DataTransfer 同样走 `dataTransfer.getData`）、缩略图（PNG/JPG）、双向冲突人工选择、清理备份独有真实删除、picker 回退（拦截 `/api/pick` 失败）、Firefox 实机基本可用、真实 schtasks 新建/查询/删除（唯一临时任务 `wb-selftest-*`，`finally` 无条件 `/Delete /F`）、C3/便携真实窗口抓图 |
 | D25 | `demo_data.py` 增补演示素材：`preview.png`/`photo.jpg`（缩略图）、`conflict-case.dcm`（双向冲突：左右同名同 mtime 不同大小，仅 job2 的 pair 使用） | 用于让缩略图与冲突选择可自动化，不碰真实 `data/` | 仅 e2e 演示数据脚本；19 张截图按新数据重拍，另存 20/21 两张真实窗口截图 |
 | D26 | 真实窗口抓图在锁屏桌面下用 `PrintWindow(PW_RENDERFULLCONTENT)` 而非 `ImageGrab` | 实测 `ImageGrab` 抓到的是锁屏壁纸；`PrintWindow` 拿到了 WebView2/Chromium 窗口内容（`docs/screenshots/20-shell-c3-window.png`、`21-shell-portable-window.png`） | 仅验证脚本手段；不涉及产品代码。C3/便携窗口尺寸由窗口自身/上次记忆决定，非 1280×800 基准视口 |
+| D27 | C3 档应答式弹框等待时识别“泵线程”而不只认 main thread；迁移横幅隐藏时清空 label 文案 | C3 回调跑在专用 `web-pump-c3` 线程，`_await_dialog` 误走 `ev.wait` 堵死泵 → 删除确认框不出现、`call_on_main` 超时；Web 快照无 Frame 可见性，横幅文案不清就永远显示 | `web_app._await_dialog` + `_on_pump_thread`；`sched_tab` 隐藏时 `configure(text="")`；新增 `tests/test_c3_dialog_pump.py`；2.8.2 重打包 |
 
 ## 不确定项 / 保守处理
 - `recent_paths`（右键最近路径）只在后端通过原生对话框选择路径时被记录；演示数据为空时右键不弹菜单（与旧版一致）。新前端代码路径与旧版相同（`recent_paths.source/dest` → `set_var target=...`）。
