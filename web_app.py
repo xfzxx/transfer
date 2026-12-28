@@ -1787,9 +1787,49 @@ def run_c3(bridge, port=DEFAULT_PORT, title=None, port_tries=1):
 
     ⚠️ 没有 pywebview 的环境抛 ImportError（响亮失败，绝不静默退回 C4）。
     """
-    import webview                                       # 没有就 ImportError
-
     import ui_channel
+
+    # C3 托盘：点 × 隐藏到右下角继续跑任务；托盘左键还原，右键「显示主界面 / 退出程序」。
+    # ⚠️ 必须在 import webview 之前创建：打包 exe 里 import webview 之后
+    #    Shell_NotifyIcon(NIM_ADD) 会返回 E_FAIL（实测 2.8.5 初版 exe 托盘创建失败）；
+    #    先建托盘再导入 webview/创建窗口则正常，之后导入不影响已建图标。
+    # 托盘创建失败（无通知区域等）时回退到原来的关窗即退出流程。
+    tray = None
+    _win_ref = {"win": None}
+
+    def _tray_show():
+        w = _win_ref.get("win")
+        if w is not None:
+            try:
+                w.show()
+            except Exception:                    # noqa: BLE001
+                pass
+
+    def _tray_exit():
+        _tray_show()                             # 有任务时 _on_close 弹确认框，窗口需先可见
+        threading.Thread(target=bridge.request_close, daemon=True,
+                         name="web-tray-exit").start()
+
+    try:
+        import tray_win
+        _tray = tray_win.TrayIcon(
+            tooltip="文件传输工具 v%s" % config.APP_VERSION,
+            icon_path=os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.ico"),
+            on_show=_tray_show, on_exit=_tray_exit)
+        if _tray.start():
+            tray = _tray
+    except Exception:                            # noqa: BLE001 — 托盘失败不拦启动
+        tray = None
+
+    try:
+        import webview                                   # 没有就 ImportError
+    except Exception:
+        if tray is not None:
+            try:
+                tray.stop()
+            except Exception:                    # noqa: BLE001
+                pass
+        raise
 
     old_assert = getattr(ui_channel, "_DEBUG_UI_THREAD_ASSERT", True)
     ui_channel._DEBUG_UI_THREAD_ASSERT = False
@@ -1818,32 +1858,7 @@ def run_c3(bridge, port=DEFAULT_PORT, title=None, port_tries=1):
     window = webview.create_window(
         title or root._title or ("文件传输工具 v%s" % config.APP_VERSION),
         url=url)
-
-    # C3 托盘：点 × 隐藏到右下角继续跑任务；托盘左键还原，右键「显示主界面 / 退出程序」。
-    # 托盘创建失败（无通知区域等）时回退到原来的关窗即退出流程。
-    tray = None
-
-    def _tray_show():
-        try:
-            window.show()
-        except Exception:                        # noqa: BLE001
-            pass
-
-    def _tray_exit():
-        _tray_show()                             # 有任务时 _on_close 弹确认框，窗口需先可见
-        threading.Thread(target=bridge.request_close, daemon=True,
-                         name="web-tray-exit").start()
-
-    try:
-        import tray_win
-        _tray = tray_win.TrayIcon(
-            tooltip="文件传输工具 v%s" % config.APP_VERSION,
-            icon_path=os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.ico"),
-            on_show=_tray_show, on_exit=_tray_exit)
-        if _tray.start():
-            tray = _tray
-    except Exception:                            # noqa: BLE001 — 托盘失败不拦启动
-        tray = None
+    _win_ref["win"] = window
 
     def _on_closing():
         """点 ×/Alt+F4：有托盘时隐藏窗口（任务继续）；真正退出走托盘或「退出程序」。

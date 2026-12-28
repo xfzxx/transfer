@@ -223,6 +223,13 @@ class TrayIcon(object):
     def _run(self):
         global _active
         try:
+            try:
+                ole32 = ctypes.windll.ole32
+                ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+                ole32.CoInitializeEx.restype = ctypes.c_long
+                ole32.CoInitializeEx(None, 2)      # COINIT_APARTMENTTHREADED
+            except Exception:                      # noqa: BLE001
+                pass
             if not _ensure_class():
                 return
             hwnd = _user32.CreateWindowExW(
