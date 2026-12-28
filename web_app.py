@@ -1819,12 +1819,45 @@ def run_c3(bridge, port=DEFAULT_PORT, title=None, port_tries=1):
         title or root._title or ("文件传输工具 v%s" % config.APP_VERSION),
         url=url)
 
-    def _on_closing():
-        """用户点窗口 ×/Alt+F4：走与 Tk 档**同一份** `_on_close`。
+    # C3 托盘：点 × 隐藏到右下角继续跑任务；托盘左键还原，右键「显示主界面 / 退出程序」。
+    # 托盘创建失败（无通知区域等）时回退到原来的关窗即退出流程。
+    tray = None
 
-        返回 False = 先别关（传输中，前端模态框正在问"确定退出吗"）。
-        确认后 `_on_close` 自己 `root.destroy()`，下面的看门线程随即销毁窗口。
+    def _tray_show():
+        try:
+            window.show()
+        except Exception:                        # noqa: BLE001
+            pass
+
+    def _tray_exit():
+        _tray_show()                             # 有任务时 _on_close 弹确认框，窗口需先可见
+        threading.Thread(target=bridge.request_close, daemon=True,
+                         name="web-tray-exit").start()
+
+    try:
+        import tray_win
+        _tray = tray_win.TrayIcon(
+            tooltip="文件传输工具 v%s" % config.APP_VERSION,
+            icon_path=os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.ico"),
+            on_show=_tray_show, on_exit=_tray_exit)
+        if _tray.start():
+            tray = _tray
+    except Exception:                            # noqa: BLE001 — 托盘失败不拦启动
+        tray = None
+
+    def _on_closing():
+        """点 ×/Alt+F4：有托盘时隐藏窗口（任务继续）；真正退出走托盘或「退出程序」。
+
+        无托盘时沿用原流程（`request_close`：空闲直接退，传输中弹确认框）。
         """
+        if root._destroyed or root._closed:
+            return True
+        if tray is not None and tray.available:
+            try:
+                window.hide()
+                return False
+            except Exception:                    # noqa: BLE001 — 隐藏失败退回原关闭流程
+                pass
         return bool(bridge.request_close())
 
     try:
@@ -1849,6 +1882,11 @@ def run_c3(bridge, port=DEFAULT_PORT, title=None, port_tries=1):
         webview.start()
     finally:
         stop.set()
+        if tray is not None:
+            try:
+                tray.stop()
+            except Exception:                    # noqa: BLE001
+                pass
         ui_channel._DEBUG_UI_THREAD_ASSERT = old_assert
         srv.shutdown()
         srv.server_close()
