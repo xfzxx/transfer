@@ -874,6 +874,9 @@ class SchedTab(object):
                      "必须你点这一下。" % (len(moved), "、".join(moved)))
             self.sched_banner.grid()
         else:
+            # Web 快照没有「Frame 是否 grid_remove」的可见性字段，只读 label 文本；
+            # 不清空的话横幅文案会留在快照里，界面永远消不掉（Tk 档本就隐藏，无影响）。
+            self.sched_banner_label.configure(text="")
             self.sched_banner.grid_remove()
         self._sched_redraw(select=self._sched_selected_name())
         if self._headless_task is None:
@@ -921,6 +924,9 @@ class SchedTab(object):
                      % (len(moved), "、".join(moved)))
             self.sched_banner.grid()
         else:
+            # Web 快照没有「Frame 是否 grid_remove」的可见性字段，只读 label 文本；
+            # 不清空的话横幅文案会留在快照里，界面永远消不掉（Tk 档本就隐藏，无影响）。
+            self.sched_banner_label.configure(text="")
             self.sched_banner.grid_remove()
         self._sched_redraw(select=self._sched_selected_name())
 
