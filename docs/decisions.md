@@ -33,6 +33,7 @@
 | D25 | `demo_data.py` 增补演示素材：`preview.png`/`photo.jpg`（缩略图）、`conflict-case.dcm`（双向冲突：左右同名同 mtime 不同大小，仅 job2 的 pair 使用） | 用于让缩略图与冲突选择可自动化，不碰真实 `data/` | 仅 e2e 演示数据脚本；19 张截图按新数据重拍，另存 20/21 两张真实窗口截图 |
 | D26 | 真实窗口抓图在锁屏桌面下用 `PrintWindow(PW_RENDERFULLCONTENT)` 而非 `ImageGrab` | 实测 `ImageGrab` 抓到的是锁屏壁纸；`PrintWindow` 拿到了 WebView2/Chromium 窗口内容（`docs/screenshots/20-shell-c3-window.png`、`21-shell-portable-window.png`） | 仅验证脚本手段；不涉及产品代码。C3/便携窗口尺寸由窗口自身/上次记忆决定，非 1280×800 基准视口 |
 | D27 | C3 档应答式弹框等待时识别“泵线程”而不只认 main thread；迁移横幅隐藏时清空 label 文案 | C3 回调跑在专用 `web-pump-c3` 线程，`_await_dialog` 误走 `ev.wait` 堵死泵 → 删除确认框不出现、`call_on_main` 超时；Web 快照无 Frame 可见性，横幅文案不清就永远显示 | `web_app._await_dialog` + `_on_pump_thread`；`sched_tab` 隐藏时 `configure(text="")`；新增 `tests/test_c3_dialog_pump.py`；2.8.2 重打包 |
+| D28 | 2.8.3：原生 `sort_scan`/`merge_plan`/`nonempty_dirs` 释放 GIL；同步类定时任务详情单独显示 `job` | 4,759,008 文件实测：“正在排序扫描结果 100%”时窗口“未响应”，因三个原生函数未释放 GIL 把泵线程与进度轮询饿死，停止按钮也无效；同步类任务 params={kind,job} 套传输参数预览会显示 源（空）/目标（空）/方式？线程？ | `sync_native.cpp` 加 `py::gil_scoped_release`（`merge_plan` 在构造结果前恢复 GIL）；`sched_tab._sched_update_detail` 按 kind 分支；重编 `.pyd` |
 
 ## 不确定项 / 保守处理
 - `recent_paths`（右键最近路径）只在后端通过原生对话框选择路径时被记录；演示数据为空时右键不弹菜单（与旧版一致）。新前端代码路径与旧版相同（`recent_paths.source/dest` → `set_var target=...`）。

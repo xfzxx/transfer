@@ -34,3 +34,5 @@
 - 安装包本次只校验 SHA256 与布局沿用，未再次走真实安装/卸载；真实服务器（无 WebView2/Server 2016）与真实 FTP/SFTP/VSS/ACL 现场验收不在自动化范围。
 
 **2.8.2（2026-12-28）**：修复 C3 档 `_await_dialog` 在专用泵线程上误用 `ev.wait` 导致确认框不出现/`call_on_main` 超时（`tests/test_c3_dialog_pump.py` 回归）；迁移提示条隐藏时清空文案；重打 exe 与三档安装包到 `delivery\文件传输工具-v2.8.2\`。
+
+**2.8.3（2026-12-28）**：原生 `sort_scan`/`merge_plan`/`nonempty_dirs` 释放 GIL，修复百万文件排序/合并时界面未响应与进度停摆；同步类定时任务详情显示 `job` 而非空的传输参数；重打 exe 与三档安装包到 `delivery\文件传输工具-v2.8.3\`。
