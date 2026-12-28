@@ -165,10 +165,18 @@ def _join_argv(argv):
     return subprocess.list2cmdline([str(a) for a in argv])
 
 def _same_exe(target, exe):
-    """`<Command>` 里的那个路径，是不是"当前这个程序"。"""
+    """`<Command>` 里的那个路径，是不是"当前这个程序"。
+
+    计划任务 XML 的 `<Command>` 常带外层引号（`"D:\\...\\文件传输工具.exe"`），
+    直接比较会把同一路径判成“指向旧位置”；比对前去掉首尾空白与成对引号。
+    """
+    def _norm(p):
+        s = str(p or "").strip()
+        if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+            s = s[1:-1].strip()
+        return os.path.normcase(os.path.abspath(s))
     try:
-        return os.path.normcase(os.path.abspath(target)) == \
-            os.path.normcase(os.path.abspath(exe))
+        return _norm(target) == _norm(exe)
     except Exception:
         return False
 
@@ -875,7 +883,7 @@ class SchedTab(object):
         if moved:
             self.sched_banner_label.configure(
                 text="本工具已移动（或在别的机器上打开过）：有 %d 条任务仍指向旧位置"
-                     "——%s。点右边可以一次性改到当前位置。「任务计划程序」里不会自动改，"
+                     "——%s。点上方「全部重新注册」可以一次性改到当前位置。「任务计划程序」里不会自动改，"
                      "必须你点这一下。" % (len(moved), "、".join(moved)))
             self.sched_banner.grid()
         else:
@@ -925,7 +933,7 @@ class SchedTab(object):
         if moved:
             self.sched_banner_label.configure(
                 text="本工具已移动（或在别的机器上打开过）：有 %d 条任务仍指向旧位置"
-                     "——%s。点右边可以一次性改到当前位置。"
+                     "——%s。点上方「全部重新注册」可以一次性改到当前位置。"
                      % (len(moved), "、".join(moved)))
             self.sched_banner.grid()
         else:
