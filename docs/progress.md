@@ -24,6 +24,8 @@
 | 19 张截图 | ✅ 重拍 | 新前端+新演示数据重拍 1280×800 截图；额外保留 20/21 窗口证据 | `shoot_screenshots.py` 重跑成功 |
 | 打包与交付 | ✅ 完成 | `web-next/dist` → `web/dist`；PyInstaller exe 重打；三档 NSIS 重打；delivery 与 SHA256SUMS 更新 | 三档 `sha256sum -c` OK；exe `--c4` 实测新前端 + 新逻辑关键字 |
 
+**版本号（2026-12-28）**：按用户要求把 `config.APP_VERSION` 等 bump 到 **2.8.1**，重打 exe 与三档安装包到 `delivery\文件传输工具-v2.8.1\`（旧 `v2.8.0` 目录保留）；打附注 tag `v2.8.1` 并推送。
+
 ## 仍未做 / 非范围（如实保留）
 - Tk 代码仅封存（`legacy/tk-v2.8.0`），未删除/退役。
 - C3 / 便携壳内鼠标级点击未另做自动化（同一前端交互已由 Playwright Chromium 验收；两壳已抓图确认加载与渲染）。

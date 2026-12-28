@@ -119,6 +119,8 @@
   2.7.86–2.7.92 FFS XML 远程 FTP/SFTP URL、Tk/Web 导入导出按钮、SFTP keyfile/agent、timeout=、每对 Compare/Synchronize 覆盖；
   2.7.93 `ftp|ssl` 证书策略对齐；2.7.94 高级 UI（拖入 / 右键排除 / 外部程序与宏 / 缩略图）；2.8.0 版本号定为 2.8.0；
   2.8.0 同步临时文件治理：`.sync_*` 带 PID 标记，启动时自动清理死进程遗留的孤儿文件。
+  2.8.1 新前端（React/TS/Vite/Tailwind/Radix）成为默认界面；Web 档定时任务保存修复、传输 KPI 补齐；
+  Firefox / 真实计划任务 / C3 与便携窗口验收补齐；版本号升至 2.8.1。
 - FreeFileSync 对齐（2.7.36–2.8.0）：`.ffs_batch` / `.ffs_gui` XML 导入导出（含 FTP/SFTP 远程 URL）；
   每目录对可覆盖 Compare / Synchronize 设置；版本目录命名（时间戳文件 / 文件夹 / 替换）、
   `MaxAge` / `MaxCount` / `MinCount` 保留策略与自定义目录名/日期宏；复制后二进制校验；
