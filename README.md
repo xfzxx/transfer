@@ -262,6 +262,19 @@ Edge / Chrome / Firefox 等现代浏览器 ⇒ C4；否则目录里有随包便�
 都没有 ⇒ 弹窗提示装「兼容版 / 完整版」，**绝不把界面交给 IE 或旧 Edge**。
 探测函数在 `host_probe.py`（`detect` / `default_browser_progid` / `is_modern_browser`）。
 
+### Win7 兼容包（仅传输，一次性）
+
+主安装包基于 Python 3.12，**不能**在 Win7 运行。给 Win7 x64 的单独交付包用
+`win7_entry.py`（`config.TRANSFER_ONLY=True`，只有传输/设置/定时任务，无同步、无网页界面）
+配合 `win7_transfer.spec`，在 D 盘的 Python 3.8.10 环境里打包：
+
+```bash
+D:\AI\08-env\python38\python.exe -m PyInstaller --noconfirm --workpath build\win7 --distpath dist-win7 win7_transfer.spec
+```
+
+产物 `dist-win7\文件传输工具-Win7.exe`（Python 3.8 + ttkbootstrap 1.11 + 内置 UCRT），
+交付到 `delivery\文件传输工具-<版本>-win7\`。
+
 ## 文档与归档
 
 - `README_FINAL.md` — 使用者说明（版本历史、界面变化、打包步骤）

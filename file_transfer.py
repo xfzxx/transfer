@@ -723,16 +723,18 @@ class FileTransferApp:
         #   任务的勾选状态、命令行框里显示的那条命令、顶部那条"工具已移动"的提示，
         #   切走再切回来一个字都不会变，因为没有任何代码有本事去重置它们。
         self.tab_schedule = ttkbootstrap.Frame(self.notebook)
-        # 【同步】第 4 个 Tab。与前三页同一条纪律：一次建好、永不销毁。
-        self.tab_sync = ttkbootstrap.Frame(self.notebook)
         self.notebook.add(self.tab_transfer, text="传输")
         self.notebook.add(self.tab_settings, text="设置")
         self.notebook.add(self.tab_schedule, text="定时任务")
-        self.notebook.add(self.tab_sync, text="同步")
+        if not config.TRANSFER_ONLY:
+            # 【同步】第 4 个 Tab。与前三页同一条纪律：一次建好、永不销毁。
+            self.tab_sync = ttkbootstrap.Frame(self.notebook)
+            self.notebook.add(self.tab_sync, text="同步")
         self._form._build_transfer_tab(self.tab_transfer)
         self._form._build_settings_tab(self.tab_settings)
         self._build_task_tab(self.tab_schedule)
-        self._sync._build_sync_tab(self.tab_sync)
+        if not config.TRANSFER_ONLY:
+            self._sync._build_sync_tab(self.tab_sync)
 
     # ==================== 阶段四：Tab3「定时任务」 ====================
     def _build_task_tab(self, main):

@@ -145,8 +145,9 @@ class FTPSettingsDialog(tk.Toplevel):
         btn_frame.pack(pady=15, fill="x", padx=10)
         ttkbootstrap.Button(btn_frame, text="测试 FTP", width=10, command=self._test_connection,
                             bootstyle="secondary-outline").pack(side="left", expand=True, padx=3)
-        ttkbootstrap.Button(btn_frame, text="测试 SFTP", width=10, command=self._test_sftp,
-                            bootstyle="secondary-outline").pack(side="left", expand=True, padx=3)
+        if not app_config.TRANSFER_ONLY:              # Win7 传输专用包不含 SFTP
+            ttkbootstrap.Button(btn_frame, text="测试 SFTP", width=10, command=self._test_sftp,
+                                bootstyle="secondary-outline").pack(side="left", expand=True, padx=3)
         ttkbootstrap.Button(btn_frame, text="保存", width=10, command=self._on_save,
                             bootstyle="primary").pack(side="left", expand=True, padx=3)
         ttkbootstrap.Button(btn_frame, text="取消", width=10, command=self.destroy,

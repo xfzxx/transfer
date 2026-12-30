@@ -90,6 +90,11 @@ MAX_LOG_LINES = 1000
 # 换了包版本号也不会变；集中到这里之后，改版本只需改这一行。
 APP_VERSION = "2.8.5"
 
+# Win7 兼容包专用开关：只由 win7_entry.py 在导入业务模块前设为 True。
+# 正常 2.8.x 构建始终 False。True 时不装配「同步」页，也不 import 任何同步模块
+# （Win7 版用 Python 3.8 打包，不带 sync_native / watchdog / paramiko）。
+TRANSFER_ONLY = False
+
 # ===================== 阶段1：线程安全 UI 通道参数 =====================
 # 【回滚开关】置 False 即整体退回"后台线程直接 root.after"的旧行为。
 # 保留至阶段3压测通过；阶段6摘除 False 分支时，本常量定义仍保留（历史回滚开关，已废弃）。

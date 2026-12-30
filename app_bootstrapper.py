@@ -46,7 +46,8 @@ import ftp_transfer
 import maintenance_worker
 import sched_tab
 import state_db
-import sync_tab
+if not config.TRANSFER_ONLY:          # Win7 传输专用包：不导入同步模块
+    import sync_tab
 import transfer_core
 import transfer_form
 import ui_channel
@@ -998,8 +999,11 @@ class AppBootstrapper:
         # 【同步】第 4 个 Tab（L6）。位置：_db 已建好（构造参数要用）、_build_ui 之前
         #   （_build_ui 里调它的 _build_sync_tab）。它自己起后台线程做对比/执行，
         #   抢的是同一把任务锁（tasks 表 src_type='sync'）。
-        self._app._sync = sync_tab.SyncTab(
-            host=self._app, root=self._app.root, db=self._app._db)
+        if config.TRANSFER_ONLY:
+            self._app._sync = None
+        else:
+            self._app._sync = sync_tab.SyncTab(
+                host=self._app, root=self._app.root, db=self._app._db)
         self._app._build_ui()
         # 【第 2 步】补挂那 5 个"构造时还不存在"的对象（`_ui` 与 4 个按钮）。
         #   点必须在这儿：`_ui` 在它上面建、4 个按钮在 `_build_transfer_tab` 里建

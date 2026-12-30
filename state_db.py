@@ -41,6 +41,15 @@ import time
 
 import config
 
+
+def _zip_strict(*iterables):
+    """`zip(..., strict=True)` 的 3.8 兼容版（Win7 包用 Python 3.8 打包）。"""
+    seqs = [tuple(it) for it in iterables]
+    if len({len(s) for s in seqs}) > 1:
+        raise ValueError("zip() argument lengths differ")
+    return zip(*seqs)  # noqa: B905 — Python 3.8 无 strict，长度已在上方校验
+
+
 # 【2026-11-03 加固】**判重记录的列序只写一次**。
 #
 # 原来 `get_file_state` 里 SELECT 的列名和 `keys` 元组是**两份手写清单**，
@@ -729,7 +738,7 @@ class TransferStateDB:
                 "SELECT " + _SYNC_STATE_COLS_SQL +
                 " FROM sync_state WHERE pair_id=?", (str(pair_id),))
             for row in cur:
-                d = dict(zip(_SYNC_STATE_COLS, row, strict=True))
+                d = dict(_zip_strict(_SYNC_STATE_COLS, row))
                 out[d["rel_path"]] = d
         return out
 
@@ -996,7 +1005,7 @@ class TransferStateDB:
                 (src_path,)).fetchone()
             if row is None:
                 return None
-            return dict(zip(_FILE_STATE_COLS, row, strict=True))
+            return dict(_zip_strict(_FILE_STATE_COLS, row))
 
     # 【P1 新增】把**该 src_root 的全部判重记录**一次读进内存。
     #

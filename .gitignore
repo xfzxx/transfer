@@ -38,3 +38,6 @@ __pycache__/
 # ============ 新前端（React + Vite）开发依赖与 TS 缓存（构建产物 web-next/dist 与 web/dist 入库）============
 /web-next/node_modules/
 *.tsbuildinfo
+
+# Win7 兼容包构建产物（交付物在 delivery/ 下，已被忽略）
+/dist-win7/
