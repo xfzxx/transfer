@@ -275,6 +275,9 @@ D:\AI\08-env\python38\python.exe -m PyInstaller --noconfirm --workpath build\win
 产物 `dist-win7\文件传输工具-Win7.exe`（Python 3.8 + ttkbootstrap 1.11 + 内置 UCRT），
 交付到 `delivery\文件传输工具-<版本>-win7\`。
 
+> Win7 目标机**必须**先装微软补丁 `KB2533623`（x64）。缺它时 Python 3.8 加载扩展模块
+> 会失败，启动报 `DLL load failed while importing pyexpat: 参数错误`（与程序本身无关）。
+
 ## 文档与归档
 
 - `README_FINAL.md` — 使用者说明（版本历史、界面变化、打包步骤）
