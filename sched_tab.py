@@ -866,7 +866,14 @@ class SchedTab(object):
         return False, (out or "schtasks 返回 %r" % (rc,)).strip()
 
     def _sched_refresh_status(self):
-        """逐条查系统里注册成什么样了，刷新列表与顶部提示条。"""
+        """重读磁盘上的任务记录（拿到定时任务写回的上次运行痕迹），再逐条查系统注册状态。
+
+        【为什么必须先 load_schedules()】界面可能开了好几天不关，而定时任务在后台
+        以无头进程跑完只改磁盘上的 `.ftp_transfer_schedules.json`。只对内存里的旧
+        列表查注册状态，界面就会一直显示"从未运行过"、参数也停在旧值。
+        """
+        sel = self._sched_selected_name()
+        self.sched_tasks = config.load_schedules()
         self.sched_status = {}
         exe = self._launch_argv_prefix()[0]
         moved = []
@@ -891,7 +898,7 @@ class SchedTab(object):
             # 不清空的话横幅文案会留在快照里，界面永远消不掉（Tk 档本就隐藏，无影响）。
             self.sched_banner_label.configure(text="")
             self.sched_banner.grid_remove()
-        self._sched_redraw(select=self._sched_selected_name())
+        self._sched_redraw(select=sel)
         if self._headless_task is None:
             self._ui._update_log("[定时任务] 已检查 %d 条任务的注册状态%s。"
                              % (len(self.sched_tasks),

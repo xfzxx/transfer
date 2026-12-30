@@ -57,11 +57,15 @@ def _emit_json(payload):
         pass
 
 
+def _log_path(name):
+    """这条同步任务的日志文件路径（`<SCHEDULE_LOG_DIR>/sync-<任务名>.log`）。"""
+    return os.path.join(config.SCHEDULE_LOG_DIR, "sync-%s.log" % _safe_name(name))
+
+
 def _log(name, msg):
     try:
         os.makedirs(config.SCHEDULE_LOG_DIR, exist_ok=True)
-        path = os.path.join(config.SCHEDULE_LOG_DIR,
-                            "sync-%s.log" % _safe_name(name))
+        path = _log_path(name)
         try:
             if os.path.exists(path) and os.path.getsize(path) > 2 * 1024 * 1024:
                 rotated = path[:-4] + "-" + time.strftime("%Y%m%d-%H%M%S") + ".log"
@@ -81,14 +85,28 @@ def _find_job(name):
     return None
 
 
-def _record_run(job_name, status, counts=None, when=None):
+_EXIT_BY_STATUS = {
+    "ok": config.SCHEDULE_EXIT_OK,
+    "partial": config.SCHEDULE_EXIT_PARTIAL,
+    "aborted": config.SCHEDULE_EXIT_PARTIAL,
+    "skipped": config.SCHEDULE_EXIT_LOCKED,
+    "failed": config.SCHEDULE_EXIT_FAILED,
+    "error": config.SCHEDULE_EXIT_CANNOT_START,
+}
+
+
+def _record_run(job_name, status, counts=None, when=None, exit_code=None):
     """把这次结果写进「定时任务」页里对应的同步计划任务记录（如果存在）。"""
     try:
+        if exit_code is None:
+            exit_code = _EXIT_BY_STATUS.get(status, config.SCHEDULE_EXIT_FAILED)
         for rec in config.load_schedules():
             if rec.get("kind") != "sync" or rec.get("job") != job_name:
                 continue
             fields = {"last_run": when or config._now_text(),
-                      "last_status": status}
+                      "last_status": status,
+                      "last_log": _log_path(job_name),
+                      "exit_code": exit_code}
             if counts is not None:
                 fields["last_counts"] = counts
             config.update_schedule_run(rec["name"], **fields)
@@ -163,7 +181,8 @@ def run_sync_job(job_name, job_override=None, record_schedule=True):
     except state_db.TaskLockedError:
         _log(job_name, "已有任务在运行，本次让路")
         if record_schedule:
-            _record_run(job_name, "skipped", {"copied": 0, "skipped": 0, "failed": 0})
+            _record_run(job_name, "skipped", {"copied": 0, "skipped": 0, "failed": 0},
+                        exit_code=config.SCHEDULE_EXIT_LOCKED)
         _emit_json({"ok": False, "status": "locked", "job": job_name,
                     "exit_code": config.SCHEDULE_EXIT_LOCKED,
                     "error": "已有任务在运行", "duration_s": round(time.time() - t0, 3)})
@@ -171,7 +190,8 @@ def run_sync_job(job_name, job_override=None, record_schedule=True):
     except sync_core.SyncError as e:
         _log(job_name, "失败：%s" % e)
         if record_schedule:
-            _record_run(job_name, "failed", {"copied": 0, "skipped": 0, "failed": 1})
+            _record_run(job_name, "failed", {"copied": 0, "skipped": 0, "failed": 1},
+                        exit_code=config.SCHEDULE_EXIT_FAILED)
         _emit_json({"ok": False, "status": "failed", "job": job_name,
                     "exit_code": config.SCHEDULE_EXIT_FAILED,
                     "error": str(e), "duration_s": round(time.time() - t0, 3)})
@@ -180,7 +200,8 @@ def run_sync_job(job_name, job_override=None, record_schedule=True):
         _log(job_name, "异常：%s" % e)
         _log(job_name, traceback.format_exc())
         if record_schedule:
-            _record_run(job_name, "failed", {"copied": 0, "skipped": 0, "failed": 1})
+            _record_run(job_name, "failed", {"copied": 0, "skipped": 0, "failed": 1},
+                        exit_code=config.SCHEDULE_EXIT_FAILED)
         _emit_json({"ok": False, "status": "failed", "job": job_name,
                     "exit_code": config.SCHEDULE_EXIT_FAILED,
                     "error": str(e), "duration_s": round(time.time() - t0, 3)})
@@ -190,17 +211,18 @@ def run_sync_job(job_name, job_override=None, record_schedule=True):
               "skipped": res.skipped, "failed": res.failed + res.dirs_failed}
     status_map = {"done": "ok", "partial": "partial", "stopped": "aborted",
                   "error": "failed"}
-    if record_schedule:
-        _record_run(job_name, status_map.get(res.status, "failed"), counts)
-    _log(job_name, "结束：%s（复制 %d / 删除 %d / 改名 %d / 跳过 %d / 失败 %d）" % (
-        res.status, res.copied, res.deleted, res.renamed, res.skipped,
-        res.failed))
     if res.status == "done":
         code = config.SCHEDULE_EXIT_OK
     elif res.status in ("partial", "stopped"):
         code = config.SCHEDULE_EXIT_PARTIAL
     else:
         code = config.SCHEDULE_EXIT_FAILED
+    if record_schedule:
+        _record_run(job_name, status_map.get(res.status, "failed"), counts,
+                    exit_code=code)
+    _log(job_name, "结束：%s（复制 %d / 删除 %d / 改名 %d / 跳过 %d / 失败 %d）" % (
+        res.status, res.copied, res.deleted, res.renamed, res.skipped,
+        res.failed))
     payload = {"ok": code == config.SCHEDULE_EXIT_OK, "job": job_name,
                "exit_code": code, "duration_s": round(time.time() - t0, 3)}
     payload.update(res.to_dict())
