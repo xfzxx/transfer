@@ -266,17 +266,19 @@ Edge / Chrome / Firefox 等现代浏览器 ⇒ C4；否则目录里有随包便�
 
 主安装包基于 Python 3.12，**不能**在 Win7 运行。给 Win7 x64 的单独交付包用
 `win7_entry.py`（`config.TRANSFER_ONLY=True`，只有传输/设置/定时任务，无同步、无网页界面）
-配合 `win7_transfer.spec`，在 D 盘的 Python 3.8.10 环境里打包：
+配合 `win7_transfer.spec`，在 D 盘的 Python 3.7.9 环境（`D:\AI\08-env\python37`，
+ttkbootstrap 1.10.1 + Pillow 9.5.0 + PyInstaller 5.13.2）里打包：
 
 ```bash
-D:\AI\08-env\python38\python.exe -m PyInstaller --noconfirm --workpath build\win7 --distpath dist-win7 win7_transfer.spec
+D:\AI\08-env\python37\python.exe -m PyInstaller --noconfirm --workpath build\win7py37 --distpath dist-win7 win7_transfer.spec
 ```
 
-产物 `dist-win7\文件传输工具-Win7.exe`（Python 3.8 + ttkbootstrap 1.11 + 内置 UCRT），
+产物 `dist-win7\文件传输工具-Win7.exe`（Python 3.7 + ttkbootstrap 1.10.1 + 内置 UCRT），
 交付到 `delivery\文件传输工具-<版本>-win7\`。
 
-> Win7 目标机**必须**先装微软补丁 `KB2533623`（x64）。缺它时 Python 3.8 加载扩展模块
-> 会失败，启动报 `DLL load failed while importing pyexpat: 参数错误`（与程序本身无关）。
+> 为什么用 Python 3.7 而不是 3.8：Python 3.8 在 Win7 上加载扩展模块依赖补丁 `KB2533623`，
+> 缺它时报 `DLL load failed while importing pyexpat: 参数错误`；3.7.9 走旧的扩展加载方式，
+> **不需要该补丁**，适合不让打补丁的 Win7 机器。
 
 ## 文档与归档
 
