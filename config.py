@@ -88,7 +88,7 @@ MAX_LOG_LINES = 1000
 
 # 程序版本（窗口标题 / 「关于」/ 诊断包共用这一份）。以前标题里写死 "v2.4"，
 # 换了包版本号也不会变；集中到这里之后，改版本只需改这一行。
-APP_VERSION = "2.8.5"
+APP_VERSION = "2.8.6"
 
 # Win7 兼容包专用开关：只由 win7_entry.py 在导入业务模块前设为 True。
 # 正常 2.8.x 构建始终 False。True 时不装配「同步」页，也不 import 任何同步模块
@@ -1546,7 +1546,9 @@ def _clean_schedule(d):
     if isinstance(lc, dict):
         out["last_counts"] = {
             k: (v if isinstance(v, int) and not isinstance(v, bool) else 0)
-            for k, v in lc.items() if k in ("copied", "skipped", "failed")}
+            for k, v in lc.items()
+            if k in ("copied", "skipped", "failed", "deleted", "renamed",
+                     "bytes", "duration_ms")}
     ec = d.get("exit_code")
     if isinstance(ec, int) and not isinstance(ec, bool):
         out["exit_code"] = ec

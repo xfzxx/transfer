@@ -41,11 +41,19 @@ def test_run_sync_job_writes_last_run_log_and_exit_code(tmp_path, monkeypatch):
     rec = config.load_schedules()[0]
     assert rec.get("last_run"), "无头跑完应把上次运行时间写回计划任务记录"
     assert rec.get("last_status") == "ok"
-    assert rec.get("last_counts") == {"copied": 1, "skipped": 0, "failed": 0}
+    counts = rec.get("last_counts") or {}
+    assert counts.get("copied") == 1 and counts.get("skipped") == 0
+    assert counts.get("failed") == 0 and counts.get("deleted") == 0
+    assert counts.get("bytes") == 4 and counts.get("duration_ms") is not None
     assert rec.get("exit_code") == 0
     expected_log = os.path.join(str(logs), "sync-默认同步.log")
     assert rec.get("last_log") == expected_log
     assert os.path.isfile(expected_log)
+    # 详情展示带耗时/传输量/退出码；列表行保持精简
+    full = sched_tab._sched_last_text(rec)
+    assert "耗时" in full and "传输 4 B" in full and "退出码 0" in full
+    brief = sched_tab._sched_last_text(rec, brief=True)
+    assert "耗时" not in brief and "退出码" not in brief
 
 
 def test_locked_run_records_skipped_status(tmp_path, monkeypatch):
@@ -62,6 +70,7 @@ def test_locked_run_records_skipped_status(tmp_path, monkeypatch):
     assert rec.get("exit_code") == config.SCHEDULE_EXIT_LOCKED
     assert rec.get("last_run")
     assert rec.get("last_log")
+    assert (rec.get("last_counts") or {}).get("duration_ms") is not None
 
 
 def test_refresh_status_reloads_schedule_records_from_disk(tmp_path, monkeypatch):

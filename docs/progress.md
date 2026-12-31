@@ -40,3 +40,5 @@
 **2.8.4（2026-12-28）**：修复计划任务 XML `<Command>` 带引号导致同路径误报「工具已移动」；横幅文案改为「点上方全部重新注册」；重打 exe 与三档安装包到 `delivery\文件传输工具-v2.8.4\`。
 
 **2.8.5（2026-12-28）**：C3 窗口新增系统托盘图标（零依赖 `tray_win.py`）：关窗只隐藏继续跑任务，左键还原，右键「显示主界面 / 退出程序」；托盘先于 import webview 创建以修复打包 exe 下 Shell_NotifyIcon E_FAIL；`tests/test_tray_win.py` + `web-next/e2e/smoke_tray_c3.py`（源码/`--exe` 各 7/7）；重打 exe 与三档安装包到 `delivery\文件传输工具-v2.8.5\`。
+
+**2.8.6（2026-12-31）**：修复长开界面下定时任务详情一直显示「从未运行过」——「刷新状态」先重读磁盘任务记录再查注册状态；同步定时任务跑完补写 `last_log`/`exit_code`，并记录删除/改名/传输量/耗时，详情行展示这些基本信息；新增 `tests/test_sync_schedule_trace.py`；重打 exe 与三档安装包到 `delivery\文件传输工具-v2.8.6\`。

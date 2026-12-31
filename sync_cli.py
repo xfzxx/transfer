@@ -181,7 +181,9 @@ def run_sync_job(job_name, job_override=None, record_schedule=True):
     except state_db.TaskLockedError:
         _log(job_name, "已有任务在运行，本次让路")
         if record_schedule:
-            _record_run(job_name, "skipped", {"copied": 0, "skipped": 0, "failed": 0},
+            _record_run(job_name, "skipped",
+                        {"copied": 0, "skipped": 0, "failed": 0,
+                         "duration_ms": int((time.time() - t0) * 1000)},
                         exit_code=config.SCHEDULE_EXIT_LOCKED)
         _emit_json({"ok": False, "status": "locked", "job": job_name,
                     "exit_code": config.SCHEDULE_EXIT_LOCKED,
@@ -190,7 +192,9 @@ def run_sync_job(job_name, job_override=None, record_schedule=True):
     except sync_core.SyncError as e:
         _log(job_name, "失败：%s" % e)
         if record_schedule:
-            _record_run(job_name, "failed", {"copied": 0, "skipped": 0, "failed": 1},
+            _record_run(job_name, "failed",
+                        {"copied": 0, "skipped": 0, "failed": 1,
+                         "duration_ms": int((time.time() - t0) * 1000)},
                         exit_code=config.SCHEDULE_EXIT_FAILED)
         _emit_json({"ok": False, "status": "failed", "job": job_name,
                     "exit_code": config.SCHEDULE_EXIT_FAILED,
@@ -200,15 +204,21 @@ def run_sync_job(job_name, job_override=None, record_schedule=True):
         _log(job_name, "异常：%s" % e)
         _log(job_name, traceback.format_exc())
         if record_schedule:
-            _record_run(job_name, "failed", {"copied": 0, "skipped": 0, "failed": 1},
+            _record_run(job_name, "failed",
+                        {"copied": 0, "skipped": 0, "failed": 1,
+                         "duration_ms": int((time.time() - t0) * 1000)},
                         exit_code=config.SCHEDULE_EXIT_FAILED)
         _emit_json({"ok": False, "status": "failed", "job": job_name,
                     "exit_code": config.SCHEDULE_EXIT_FAILED,
                     "error": str(e), "duration_s": round(time.time() - t0, 3)})
         return config.SCHEDULE_EXIT_FAILED
 
+    duration_ms = int((time.time() - t0) * 1000)
     counts = {"copied": res.copied + res.deleted + res.renamed,
-              "skipped": res.skipped, "failed": res.failed + res.dirs_failed}
+              "skipped": res.skipped, "failed": res.failed + res.dirs_failed,
+              "deleted": res.deleted, "renamed": res.renamed,
+              "bytes": int(getattr(res, "bytes_done", 0) or 0),
+              "duration_ms": duration_ms}
     status_map = {"done": "ok", "partial": "partial", "stopped": "aborted",
                   "error": "failed"}
     if res.status == "done":

@@ -180,15 +180,60 @@ def _same_exe(target, exe):
     except Exception:
         return False
 
-def _sched_last_text(rec):
-    """一条任务的"上次运行"说成一句话。从没跑过时返回空串（调用方决定怎么说）。"""
+def _fmt_bytes(n):
+    """字节数说成一句人话：B / KB / MB / GB。"""
+    try:
+        n = float(n)
+    except (TypeError, ValueError):
+        return str(n)
+    for unit, scale in (("GB", 1 << 30), ("MB", 1 << 20), ("KB", 1 << 10)):
+        if n >= scale:
+            return "%.1f %s" % (n / scale, unit)
+    return "%d B" % int(n)
+
+
+def _fmt_duration(ms):
+    """毫秒耗时说成一句人话。"""
+    try:
+        ms = int(ms)
+    except (TypeError, ValueError):
+        return str(ms)
+    if ms < 1000:
+        return "%d ms" % ms
+    if ms < 60000:
+        return "%.1f 秒" % (ms / 1000.0)
+    return "%d 分 %d 秒" % (ms // 60000, (ms % 60000) // 1000)
+
+
+def _sched_last_text(rec, brief=False):
+    """一条任务的"上次运行"说成一句话。从没跑过时返回空串（调用方决定怎么说）。
+
+    `brief=True` 只给列表行用（时间/状态/成功跳过失败）；详情与启动日志用完整版，
+    带上耗时、删除/改名、传输量、退出码（有哪项说哪项，老记录缺字段就不显示）。
+    """
     when = rec.get("last_run")
     if not when:
         return ""
     st = _SCHED_STATUS_CN.get(rec.get("last_status"), rec.get("last_status") or "?")
     c = rec.get("last_counts") or {}
-    return "%s %s（成功 %s / 跳过 %s / 失败 %s）" % (
+    txt = "%s %s（成功 %s / 跳过 %s / 失败 %s）" % (
         when, st, c.get("copied", "?"), c.get("skipped", "?"), c.get("failed", "?"))
+    if brief:
+        return txt
+    extras = []
+    if c.get("deleted"):
+        extras.append("删除 %s" % c["deleted"])
+    if c.get("renamed"):
+        extras.append("改名 %s" % c["renamed"])
+    if c.get("bytes"):
+        extras.append("传输 %s" % _fmt_bytes(c["bytes"]))
+    if c.get("duration_ms") is not None:
+        extras.append("耗时 %s" % _fmt_duration(c["duration_ms"]))
+    if rec.get("exit_code") is not None:
+        extras.append("退出码 %s" % rec["exit_code"])
+    if extras:
+        txt += " · " + " · ".join(extras)
+    return txt
 
 def _schtasks_query_target(name):
     r"""查一条任务**当前指向哪个可执行文件**。返回 `(state, text)`。
@@ -600,7 +645,7 @@ class SchedTab(object):
         return "%-16s %-22s %s　[%s]　%s" % (
             name, _format_trigger(rec.get("trigger") or {}),
             "启用" if rec.get("enabled", True) else "停用",
-            reg, _sched_last_text(rec))
+            reg, _sched_last_text(rec, brief=True))
 
     def _sched_on_select(self, _event=None):
         self._sched_update_detail()
