@@ -888,6 +888,13 @@ class WebBridge(object):
                 self.vars["log_export_dir"].get()
                 if "log_export_dir" in self.vars else ""),
         ]
+        if "tray" in rt:
+            _tray_obj = rt.get("tray")
+            if _tray_obj is not None:
+                env_lines.append("托盘：%s" % _tray_obj.describe())
+            else:
+                env_lines.append("托盘：未创建%s" % (
+                    "（%s）" % rt.get("tray_error") if rt.get("tray_error") else ""))
         try:
             import host_probe
             env_lines.append("")
@@ -1816,10 +1823,14 @@ def run_c3(bridge, port=DEFAULT_PORT, title=None, port_tries=1):
             tooltip="文件传输工具 v%s" % config.APP_VERSION,
             icon_path=os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.ico"),
             on_show=_tray_show, on_exit=_tray_exit)
-        if _tray.start():
-            tray = _tray
-    except Exception:                            # noqa: BLE001 — 托盘失败不拦启动
+        _tray.start()
+        if _tray.available or _tray.alive():
+            tray = _tray          # 首次没建成也会后台重试，对象要留着
+    except Exception as _exc:                    # noqa: BLE001 — 托盘失败不拦启动
         tray = None
+        _tray_err = str(_exc)
+    else:
+        _tray_err = ""
 
     try:
         import webview                                   # 没有就 ImportError
@@ -1835,7 +1846,20 @@ def run_c3(bridge, port=DEFAULT_PORT, title=None, port_tries=1):
     ui_channel._DEBUG_UI_THREAD_ASSERT = False
 
     srv, port = _bind_server(bridge, port, port_tries)
-    bridge.runtime = {"mode": "c3", "port": port}
+    bridge.runtime = {"mode": "c3", "port": port, "tray": tray,
+                      "tray_error": _tray_err}
+    try:
+        _ui_log = bridge.app._ui._update_log
+    except Exception:                            # noqa: BLE001
+        _ui_log = lambda _m: None                 # noqa: E731
+    if tray is not None:
+        if tray.available:
+            _ui_log("[托盘] 已就绪：关窗后收进右下角通知区域继续运行；左键还原，右键可退出程序。")
+        else:
+            _ui_log("[托盘] 暂未创建成功（%s），正在后台重试；创建成功前关窗会直接退出。"
+                    % (tray.last_error or "等待任务栏就绪"))
+    else:
+        _ui_log("[托盘] 创建失败（%s）；关窗将直接退出。" % (_tray_err or "未知原因"))
     threading.Thread(target=srv.serve_forever, daemon=True,
                      name="web-http-c3").start()
     url = "http://127.0.0.1:%d/" % port
@@ -2196,6 +2220,13 @@ def main(argv=None):
 
     bridge = build()
     tries = 1 if explicit else 10
+    if mode != "c3":
+        try:
+            _mode_cn = {"c4": "系统浏览器", "portable": "自带便携 Chromium"}.get(mode, mode)
+            bridge.app._ui._update_log(
+                "[界面] 当前运行方式：%s（无右下角托盘，关闭即退出）。" % _mode_cn)
+        except Exception:                            # noqa: BLE001
+            pass
     if mode == "c3":
         return run_c3(bridge, port=port, port_tries=tries)
     if mode == "portable":

@@ -75,6 +75,8 @@ from PyInstaller.utils.hooks import collect_data_files as _cdf
 # `SPECPATH` 由 PyInstaller 注入 = 本 spec 所在目录（可靠）；老版本没有时退回 cwd。
 _here = globals().get("SPECPATH") or os.path.abspath(os.getcwd())
 _web_datas = [(os.path.join(_here, 'web'), 'web')]
+# 托盘图标要在 frozen 态按 `_MEIPASS/app.ico` 找得到（否则只能退到从 exe 抠图标）
+_app_datas = [(os.path.join(_here, 'app.ico'), '.')]
 _pv_datas = _cdf('webview')
 # pywebview 按**平台名**动态 import（如 `webview.platforms.edgechromium`），
 # 静态分析跟不到 ⇒ 显式 collect_submodules。
@@ -139,7 +141,7 @@ a = Analysis(
     ['web_app.py'],
     pathex=[],
     binaries=[],
-    datas=_tb_datas + _dnd_datas + _web_datas + _pv_datas,
+    datas=_tb_datas + _dnd_datas + _web_datas + _pv_datas + _app_datas,
     # 【2026-11-04 记一笔】`notify_win` 是函数内 import（`_notify_run_end` 里），
     # 特意验证过 PyInstaller **能自动识别函数级 import**：不登记 hiddenimports 时
     # `build\...\Analysis-00.toc` 里也能查到它（实测 1 条）。所以这里**不加**登记

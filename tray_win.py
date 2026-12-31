@@ -28,6 +28,9 @@ WM_NULL = 0x0000
 WM_LBUTTONUP = 0x0202
 WM_LBUTTONDBLCLK = 0x0203
 WM_RBUTTONUP = 0x0205
+WM_TIMER = 0x0113
+_RETRY_TIMER_ID = 1
+_RETRY_MS = 500
 
 NIM_ADD, NIM_MODIFY, NIM_DELETE = 0, 1, 2
 NIF_MESSAGE, NIF_ICON, NIF_TIP = 0x01, 0x02, 0x04
@@ -45,9 +48,9 @@ _CMD_EXIT = 2
 _WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT,
                               wintypes.WPARAM, wintypes.LPARAM)
 
-_user32 = ctypes.windll.user32 if _IS_WIN else None
-_kernel32 = ctypes.windll.kernel32 if _IS_WIN else None
-_shell32 = ctypes.windll.shell32 if _IS_WIN else None
+_user32 = ctypes.WinDLL("user32", use_last_error=True) if _IS_WIN else None
+_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True) if _IS_WIN else None
+_shell32 = ctypes.WinDLL("shell32", use_last_error=True) if _IS_WIN else None
 
 _protos_ready = False
 _class_lock = threading.Lock()
@@ -107,6 +110,12 @@ def _setup_protos():
     u.GetCursorPos.restype = wintypes.BOOL
     u.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
     u.RegisterWindowMessageW.restype = wintypes.UINT
+    u.RegisterClassW.argtypes = [ctypes.c_void_p]
+    u.RegisterClassW.restype = wintypes.ATOM
+    u.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p]
+    u.SetTimer.restype = wintypes.UINT
+    u.KillTimer.argtypes = [wintypes.HWND, ctypes.c_size_t]
+    u.KillTimer.restype = wintypes.BOOL
     k.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
     k.GetModuleHandleW.restype = wintypes.HMODULE
     sh.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.c_void_p]
@@ -192,6 +201,7 @@ class TrayIcon(object):
         self.on_show = on_show
         self.on_exit = on_exit
         self.available = False
+        self.last_error = ""
         self._thread = None
         self._ready = threading.Event()
         self._hwnd = None
@@ -208,6 +218,30 @@ class TrayIcon(object):
         self._thread.start()
         self._ready.wait(4.0)
         return bool(self.available)
+
+    def alive(self):
+        """托盘线程还活着（可能正在重试创建，稍后才 available）。"""
+        return bool(self._thread is not None and self._thread.is_alive())
+
+    def describe(self):
+        """状态一句话（写界面日志与诊断包用）。"""
+        if self.available:
+            return "已创建（关窗收进右下角托盘）"
+        if self.alive():
+            return "创建中/重试中%s" % ("：" + self.last_error if self.last_error else "")
+        return "未创建" + ("：" + self.last_error if self.last_error else "")
+
+    def _try_add(self):
+        """尝试 NIM_ADD；失败时记录错误原因并返回 False。"""
+        try:
+            if _shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(self._nid)):
+                self.available = True
+                self.last_error = ""
+                return True
+            self.last_error = "Shell_NotifyIcon(NIM_ADD) 失败（WinError %s）" % ctypes.get_last_error()
+        except Exception as exc:                   # noqa: BLE001
+            self.last_error = "Shell_NotifyIcon 调用异常：%s" % exc
+        return False
 
     def stop(self):
         h = self._hwnd
@@ -231,11 +265,13 @@ class TrayIcon(object):
             except Exception:                      # noqa: BLE001
                 pass
             if not _ensure_class():
+                self.last_error = "RegisterClassW 失败（WinError %s）" % ctypes.get_last_error()
                 return
             hwnd = _user32.CreateWindowExW(
                 0, "TransferToolTrayWnd", "TransferToolTray", 0,
                 0, 0, 0, 0, None, None, _kernel32.GetModuleHandleW(None), None)
             if not hwnd:
+                self.last_error = "CreateWindowExW 失败（WinError %s）" % ctypes.get_last_error()
                 return
             self._hwnd = hwnd
             _active = self
@@ -249,12 +285,10 @@ class TrayIcon(object):
             nid.szTip = self.tooltip
             nid.hIcon = _load_icon(self.icon_path)
             self._nid = nid
-            if not _shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(self._nid)):
-                if _active is self:
-                    _active = None
-                _user32.DestroyWindow(hwnd)
-                return
-            self.available = True
+            # 首次创建失败不放弃：登录早期任务栏可能尚未就绪（或 explorer 正在重启），
+            # 用窗口定时器每 0.5 秒重试，成功后自动出现图标（任务栏重建时同样重试）。
+            if not self._try_add():
+                _user32.SetTimer(hwnd, _RETRY_TIMER_ID, _RETRY_MS, None)
             self._ready.set()
             msg = wintypes.MSG()
             while _user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
@@ -314,7 +348,15 @@ class TrayIcon(object):
             elif cmd == _CMD_EXIT:
                 self._call(self.on_exit)
             return 0
+        if msg == WM_TIMER:
+            if self._try_add():
+                _user32.KillTimer(hwnd, _RETRY_TIMER_ID)
+            return 0
         if msg == WM_CLOSE:
+            try:
+                _user32.KillTimer(hwnd, _RETRY_TIMER_ID)
+            except Exception:                      # noqa: BLE001
+                pass
             try:
                 if self._nid is not None:
                     _shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(self._nid))
@@ -326,9 +368,7 @@ class TrayIcon(object):
             _user32.PostQuitMessage(0)
             return 0
         if self._taskbar_msg and msg == self._taskbar_msg:
-            try:
-                _shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(self._nid))
-            except Exception:                      # noqa: BLE001
-                pass
+            if not self._try_add():
+                _user32.SetTimer(hwnd, _RETRY_TIMER_ID, _RETRY_MS, None)
             return 0
         return None

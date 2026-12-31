@@ -33,3 +33,14 @@ def test_tray_icon_callbacks_and_stop():
     finally:
         t.stop()
     assert t.available is False
+
+
+def test_try_add_failure_records_error(monkeypatch):
+    t = tray_win.TrayIcon()
+    t._nid = tray_win._NOTIFYICONDATAW()
+    fake_shell = type("FakeShell", (), {"Shell_NotifyIconW": staticmethod(lambda *a: 0)})()
+    monkeypatch.setattr(tray_win, "_shell32", fake_shell)
+    assert t._try_add() is False
+    assert t.available is False
+    assert "NIM_ADD" in t.last_error
+    assert t.describe() == "未创建：" + t.last_error

@@ -42,3 +42,5 @@
 **2.8.5（2026-12-28）**：C3 窗口新增系统托盘图标（零依赖 `tray_win.py`）：关窗只隐藏继续跑任务，左键还原，右键「显示主界面 / 退出程序」；托盘先于 import webview 创建以修复打包 exe 下 Shell_NotifyIcon E_FAIL；`tests/test_tray_win.py` + `web-next/e2e/smoke_tray_c3.py`（源码/`--exe` 各 7/7）；重打 exe 与三档安装包到 `delivery\文件传输工具-v2.8.5\`。
 
 **2.8.6（2026-12-31）**：修复长开界面下定时任务详情一直显示「从未运行过」——「刷新状态」先重读磁盘任务记录再查注册状态；同步定时任务跑完补写 `last_log`/`exit_code`，并记录删除/改名/传输量/耗时，详情行展示这些基本信息；新增 `tests/test_sync_schedule_trace.py`；重打 exe 与三档安装包到 `delivery\文件传输工具-v2.8.6\`。
+
+**2.8.7（2026-12-31）**：C3 托盘增强——`tray_win` 改用 `use_last_error` 记录失败步骤与 WinError，`NIM_ADD` 失败不再退出而是窗口定时器每 0.5 秒重试（任务栏就绪/`TaskbarCreated` 后自动出现）；`run_c3` 保留重试中的托盘对象并把托盘状态写进界面日志、诊断包「诊断.txt」；spec 打包 `app.ico` 供托盘直接加载；`tests/test_tray_win.py` 补失败原因用例；重打 exe 与三档安装包到 `delivery\文件传输工具-v2.8.7\`。
