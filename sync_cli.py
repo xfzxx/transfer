@@ -11,6 +11,7 @@ import time
 import traceback
 
 import config
+import run_history
 import state_db
 import sync_core
 
@@ -114,6 +115,17 @@ def _record_run(job_name, status, counts=None, when=None, exit_code=None):
         pass
 
 
+def _history_failure(job_name, job, message, t0):
+    """无头同步失败也写进运行历史（写明原因，不带可重传明细）。"""
+    try:
+        run_history.append_sync_failure(
+            job_name, message, job_id=(job or {}).get("id") or "",
+            trigger="headless", elapsed_s=time.time() - t0,
+            pairs=len((job or {}).get("pairs") or []))
+    except Exception:                      # noqa: BLE001
+        pass
+
+
 def run_sync_job(job_name, job_override=None, record_schedule=True):
     """无头执行一条命名同步任务。返回进程退出码。"""
     t0 = time.time()
@@ -196,6 +208,7 @@ def run_sync_job(job_name, job_override=None, record_schedule=True):
                         {"copied": 0, "skipped": 0, "failed": 1,
                          "duration_ms": int((time.time() - t0) * 1000)},
                         exit_code=config.SCHEDULE_EXIT_FAILED)
+        _history_failure(job_name, job, str(e), t0)
         _emit_json({"ok": False, "status": "failed", "job": job_name,
                     "exit_code": config.SCHEDULE_EXIT_FAILED,
                     "error": str(e), "duration_s": round(time.time() - t0, 3)})
@@ -208,6 +221,7 @@ def run_sync_job(job_name, job_override=None, record_schedule=True):
                         {"copied": 0, "skipped": 0, "failed": 1,
                          "duration_ms": int((time.time() - t0) * 1000)},
                         exit_code=config.SCHEDULE_EXIT_FAILED)
+        _history_failure(job_name, job, str(e), t0)
         _emit_json({"ok": False, "status": "failed", "job": job_name,
                     "exit_code": config.SCHEDULE_EXIT_FAILED,
                     "error": str(e), "duration_s": round(time.time() - t0, 3)})
@@ -230,6 +244,13 @@ def run_sync_job(job_name, job_override=None, record_schedule=True):
     if record_schedule:
         _record_run(job_name, status_map.get(res.status, "failed"), counts,
                     exit_code=code)
+    try:
+        hist_job = dict(job) if isinstance(job, dict) else {"name": job_name}
+        hist_job["name"] = job_name
+        run_history.append_sync_result(
+            hist_job, res, trigger="headless", elapsed_s=time.time() - t0)
+    except Exception:                      # noqa: BLE001
+        pass
     _log(job_name, "结束：%s（复制 %d / 删除 %d / 改名 %d / 跳过 %d / 失败 %d）" % (
         res.status, res.copied, res.deleted, res.renamed, res.skipped,
         res.failed))

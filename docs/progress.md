@@ -44,3 +44,5 @@
 **2.8.6（2026-12-31）**：修复长开界面下定时任务详情一直显示「从未运行过」——「刷新状态」先重读磁盘任务记录再查注册状态；同步定时任务跑完补写 `last_log`/`exit_code`，并记录删除/改名/传输量/耗时，详情行展示这些基本信息；新增 `tests/test_sync_schedule_trace.py`；重打 exe 与三档安装包到 `delivery\文件传输工具-v2.8.6\`。
 
 **2.8.7（2026-12-31）**：C3 托盘增强——`tray_win` 改用 `use_last_error` 记录失败步骤与 WinError，`NIM_ADD` 失败不再退出而是窗口定时器每 0.5 秒重试（任务栏就绪/`TaskbarCreated` 后自动出现）；`run_c3` 保留重试中的托盘对象并把托盘状态写进界面日志、诊断包「诊断.txt」；spec 打包 `app.ico` 供托盘直接加载；`tests/test_tray_win.py` 补失败原因用例；重打 exe 与三档安装包到 `delivery\文件传输工具-v2.8.7\`。
+
+**2.9.1（2027-01-01）**：`--run-sync` / `--run-sync-file` 写入运行历史（trigger=headless，记录 id/job_id 与失败项明细）；手动同步与无头同步历史保存失败项 `failed_items`；运行历史弹窗与同步页新增「按历史重传失败项」（只重传失败项，可停止，写 trigger=retry 历史）；新增 `tests/test_sync_history_retry.py` 与 `web-next/e2e/smoke_sync_history_retry.py`；重打 exe 与三档安装包到 `delivery\文件传输工具-v2.9.1\`。

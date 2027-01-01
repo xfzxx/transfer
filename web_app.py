@@ -1096,6 +1096,14 @@ class WebBridge(object):
                 payload.get("command"))
             return {"ok": bool(ok), "error": "" if ok else msg,
                     "path": msg if ok else ""}
+        if action == "sync_retry_history":
+            rid = payload.get("id") or ""
+            if rid:
+                ok, msg = app._sync.retry_from_history(rid)
+            else:
+                ok, msg = app._sync.retry_latest_failed()
+            return {"ok": bool(ok), "error": "" if ok else msg,
+                    "message": msg if ok else ""}
         # ---- 传输增强：预检 / 方案 / 历史 ----
         if action == "preflight_start":
             return self._start_preflight()

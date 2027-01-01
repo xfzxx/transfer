@@ -10,16 +10,22 @@ import json
 import os
 import tempfile
 import time
+import uuid
 
 import config
 
 HISTORY_FILE = os.path.join(config.DATA_DIR, ".ftp_transfer_history.jsonl")
 MAX_RECORDS = 1000
 MAX_AGE_DAYS = 90
+MAX_FAILED_ITEMS = 500           # 每条记录最多保留的失败项明细（供「按历史重传」用）
 
 _STATUS_LABELS = {
     "ok": "成功", "partial": "部分失败", "failed": "失败", "stopped": "已停止",
 }
+
+
+def _new_id():
+    return "%s-%s" % (time.strftime("%Y%m%d%H%M%S"), uuid.uuid4().hex[:8])
 
 
 def status_label(status):
@@ -53,14 +59,42 @@ def _normalize(rec):
     except (TypeError, ValueError):
         out["elapsed_s"] = 0.0
     out["stopped"] = bool(out.get("stopped"))
+    out["id"] = str(out.get("id") or "")
     out["status"] = str(out.get("status") or "")
     out["kind"] = str(out.get("kind") or "transfer")
     out["trigger"] = str(out.get("trigger") or "manual")
     out["task"] = str(out.get("task") or "")
+    out["job_id"] = str(out.get("job_id") or "")[:80]
     out["source"] = str(out.get("source") or "")[:1000]
     out["dest"] = str(out.get("dest") or "")[:1000]
     out["summary"] = str(out.get("summary") or "")[:1000]
+    out["failed_items"], out["failed_truncated"] = _clean_failed_items(
+        out.get("failed_items"), bool(out.get("failed_truncated")))
     return out
+
+
+def _clean_failed_items(raw, truncated=False):
+    """把失败项明细裁成稳定结构 [{pair_id, rel, error}]，最多 MAX_FAILED_ITEMS 条。"""
+    clean = []
+    if not isinstance(raw, (list, tuple)):
+        return clean, truncated
+    for x in raw:
+        if isinstance(x, dict):
+            rel = str(x.get("rel") or "")
+            if not rel:
+                continue
+            clean.append({"pair_id": str(x.get("pair_id") or ""),
+                          "rel": rel,
+                          "error": str(x.get("error") or "")[:400]})
+        elif isinstance(x, (list, tuple)) and len(x) >= 2:
+            rel = str(x[0] or "")
+            if rel:
+                clean.append({"pair_id": "", "rel": rel,
+                              "error": str(x[1] or "")[:400]})
+        if len(clean) >= MAX_FAILED_ITEMS:
+            truncated = True
+            break
+    return clean, truncated
 
 
 def load_records(limit=200, kind=None, status=None):
@@ -101,6 +135,8 @@ def append_record(rec):
     r = _normalize(rec)
     if r is None:
         return False
+    if not r.get("id"):
+        r["id"] = _new_id()
     try:
         rows = []
         if os.path.exists(HISTORY_FILE):
@@ -154,6 +190,76 @@ def clear_records():
         return True
     except OSError:
         return False
+
+
+def find_record(rec_id):
+    """按记录 id 取一条历史（最新在前）。找不到返回 None。"""
+    rid = str(rec_id or "")
+    if not rid:
+        return None
+    for r in load_records(MAX_RECORDS):
+        if r.get("id") == rid:
+            return r
+    return None
+
+
+def sync_status_of_result(res):
+    """把 RunResult 映射成历史状态：ok / partial / failed / stopped。"""
+    st = str(getattr(res, "status", "") or "")
+    if st == "stopped":
+        return "stopped"
+    failed = int(getattr(res, "failed", 0) or 0) + int(getattr(res, "dirs_failed", 0) or 0)
+    if st == "done":
+        return "ok" if failed == 0 else "partial"
+    if (int(getattr(res, "copied", 0) or 0) + int(getattr(res, "deleted", 0) or 0)
+            + int(getattr(res, "skipped", 0) or 0)) > 0:
+        return "partial"
+    return "failed"
+
+
+def append_sync_result(job, res, *, trigger="manual", elapsed_s=0.0, extra=None):
+    """同步引擎跑完后写一条历史。手动同步 / --run-sync / 按历史重传共用这一份口径。"""
+    jb = job if isinstance(job, dict) else {}
+    name = str(jb.get("name") or "")
+    pairs = len(jb.get("pairs") or [])
+    copied = int(getattr(res, "copied", 0) or 0)
+    deleted = int(getattr(res, "deleted", 0) or 0)
+    skipped = int(getattr(res, "skipped", 0) or 0)
+    failed = int(getattr(res, "failed", 0) or 0) + int(getattr(res, "dirs_failed", 0) or 0)
+    rec = {
+        "kind": "sync",
+        "trigger": str(trigger or "manual"),
+        "task": name,
+        "job_id": str(jb.get("id") or ""),
+        "status": sync_status_of_result(res),
+        "stopped": str(getattr(res, "status", "") or "") == "stopped",
+        "sources": pairs,
+        "copied": copied,
+        "skipped": skipped,
+        "failed": failed,
+        "elapsed_s": round(float(elapsed_s or 0.0), 1),
+        "source": name,
+        "dest": "%d 对目录" % pairs,
+        "summary": "复制 %d / 删除 %d / 失败 %d" % (copied, deleted, failed),
+        "failed_items": list(getattr(res, "errors", None) or []),
+    }
+    if extra:
+        rec.update(extra)
+    return append_record(rec)
+
+
+def append_sync_failure(job_name, message, *, job_id="", trigger="headless",
+                        elapsed_s=0.0, pairs=0):
+    """同步没跑起来 / 执行抛异常时也留一条失败历史。"""
+    return append_record({
+        "kind": "sync", "trigger": str(trigger or "headless"),
+        "task": str(job_name or ""), "job_id": str(job_id or ""),
+        "status": "failed", "stopped": False,
+        "sources": int(pairs or 0), "copied": 0, "skipped": 0, "failed": 1,
+        "elapsed_s": round(float(elapsed_s or 0.0), 1),
+        "source": str(job_name or ""), "dest": "%d 对目录" % int(pairs or 0),
+        "summary": str(message or "")[:1000], "failed_items": [],
+    })
 
 
 _CSV_COLS = ("ts", "kind", "trigger", "task", "status", "sources",

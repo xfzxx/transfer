@@ -2,7 +2,7 @@ import React from "react";
 import {
   RefreshCcw, Play, Square, Plus, Pencil, Trash2, ArrowLeftRight, FolderSync, Settings2,
   ChevronDown, ChevronRight, Search, Download, Copy, FolderOpen, ExternalLink, Terminal,
-  Ban, FileWarning, RotateCcw, Radio, CalendarClock, ArrowUpDown, Save, X, FileSpreadsheet,
+  Ban, FileWarning, RotateCcw, Radio, CalendarClock, ArrowUpDown, Save, X, FileSpreadsheet, History,
 } from "lucide-react";
 import { Button, Check, Badge, ProgressBar, Switch, Segmented } from "../ui";
 import { useApp, runSemantic, setVar, selectList, clickBtn } from "../store";
@@ -343,6 +343,7 @@ export default function SyncPage() {
             <Button size="sm" disabled={!s.can_realtime} onClick={() => clickBtn("sync_realtime_btn")}>
               <Radio size={12} />{s.realtime ? "停止实时监控" : "开始实时监控"}
             </Button>
+            <Button size="sm" onClick={() => openOverlay("history")}><History size={12} />运行历史</Button>
           </div>
         </div>
 
@@ -455,6 +456,14 @@ export default function SyncPage() {
               <span className="strong">上次执行：{SYNC_STATUS_CN[s.result.status] || s.result.status || ""}</span>
               <span className="ok">复制 {s.result.copied || 0} / 删除 {s.result.deleted || 0} / 改名 {s.result.renamed || 0}</span>
               {s.result.failed > 0 && <span className="err">失败 {s.result.failed}</span>}
+              {s.result.failed > 0 && (
+                <Button size="xs" title="按运行历史里最近一次带失败明细的记录，只重传这些失败项"
+                  onClick={async () => {
+                    const res = await runSemantic(SEMANTIC.syncRetryHistory, {}, true);
+                    if (!res || res.ok !== true) { toast((res && res.error) || "重传启动失败", "err"); return; }
+                    toast(res.message || "已开始按历史重传失败项");
+                  }}><RotateCcw size={11} />按历史重传失败项</Button>
+              )}
               {s.result.skipped > 0 && <span>跳过 {s.result.skipped}</span>}
             </>)}
           </div>

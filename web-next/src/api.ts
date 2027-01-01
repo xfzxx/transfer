@@ -92,6 +92,7 @@ export const SEMANTIC = {
   syncJobExportFfs: "sync_job_export_ffs",
   syncExcludeRel: "sync_exclude_rel",
   syncFileAction: "sync_file_action",
+  syncRetryHistory: "sync_retry_history",
   preflightStart: "preflight_start",
   preflightCancel: "preflight_cancel",
   presetSave: "preset_save",

@@ -1,6 +1,6 @@
 import React from "react";
 import { create } from "zustand";
-import { X, FolderOpen, HardDrive, ChevronUp, Search, RefreshCw, Download, History } from "lucide-react";
+import { X, FolderOpen, HardDrive, ChevronUp, Search, RefreshCw, Download, History, RotateCcw } from "lucide-react";
 import { Button, Check, Modal, Badge } from "./ui";
 import { useApp, runSemantic, runInvoke, selectList, setVar, sameValue } from "./store";
 import {
@@ -836,6 +836,7 @@ function HistoryModal() {
   const kind = useOverlay((s) => s.kind);
   const [status, setStatus] = React.useState("");
   const [knd, setKnd] = React.useState("");
+  const [busy, setBusy] = React.useState("");
   const [state, setState] = React.useState<{ loading: boolean; items: any[]; error: string }>({ loading: false, items: [], error: "" });
   const load = React.useCallback(async () => {
     setState((st) => ({ ...st, loading: true, error: "" }));
@@ -858,10 +859,25 @@ function HistoryModal() {
     }
     downloadText(timestampName("run_history_", ".csv"), "\ufeff" + lines.join("\r\n") + "\r\n", "text/csv;charset=utf-8");
   };
+  const retryFromHistory = async (r: any) => {
+    const n = (r.failed_items || []).length;
+    const ok = await useApp.getState().askConfirm(
+      "按历史重传失败项",
+      `将按同步任务「${r.task || "当前任务"}」重新扫描对比，只重传这条记录里失败的 ${n} 项。\n继续吗？`,
+      { confirmText: "重传" });
+    if (!ok) return;
+    setBusy(r.id);
+    const res = await runSemantic(SEMANTIC.syncRetryHistory, { id: r.id }, true);
+    setBusy("");
+    if (!res || res.ok !== true) { toast((res && res.error) || "重传启动失败", "err"); return; }
+    toast(res.message || "已开始按历史重传");
+    closeOverlay();
+    try { window.dispatchEvent(new CustomEvent("app-goto-tab", { detail: "sync" })); } catch { /* ignore */ }
+  };
   return (
     <Modal open onOpenChange={(v) => { if (!v) closeOverlay(); }} size="lg" title="运行历史"
       footer={<>
-        <span className="muted" style={{ fontSize: 12 }}>保留最近 1000 条 / 90 天（放在 data 目录）</span>
+        <span className="muted" style={{ fontSize: 12 }}>保留最近 1000 条 / 90 天（放在 data 目录）；同步失败可按历史只重传失败项</span>
         <div className="grow" />
         <Button onClick={() => load()}><RefreshCw size={13} />刷新</Button>
         <Button disabled={!state.items.length} onClick={exportCsv}><Download size={13} />导出 CSV</Button>
@@ -886,19 +902,27 @@ function HistoryModal() {
       <div style={{ maxHeight: 420, overflow: "auto" }}>
         <table className="tbl" style={{ width: "100%", fontSize: 12 }}>
           <thead><tr>
-            <th>时间</th><th>类型</th><th>结果</th><th>文件（复制/跳过/失败）</th><th>耗时</th><th>源 / 目标</th>
+            <th>时间</th><th>类型</th><th>结果</th><th>文件（复制/跳过/失败）</th><th>耗时</th><th>源 / 目标</th><th>操作</th>
           </tr></thead>
           <tbody>
             {state.items.map((r, i) => (
-              <tr key={i}>
+              <tr key={r.id || i}>
                 <td className="mono" style={{ whiteSpace: "nowrap" }}>{r.ts}</td>
-                <td>{({ transfer: "传输", retry: "重传", sync: "同步" } as any)[r.kind] || r.kind}{r.trigger === "headless" ? "·定时" : ""}</td>
+                <td>{({ transfer: "传输", retry: "重传", sync: "同步" } as any)[r.kind] || r.kind}{r.trigger === "headless" ? "·定时" : r.trigger === "retry" ? "·重传" : ""}</td>
                 <td><Badge color={r.status === "ok" ? "green" : r.status === "partial" ? "orange" : "red"}>{HISTORY_STATUS[r.status] || r.status}</Badge></td>
                 <td style={{ whiteSpace: "nowrap" }}>{r.copied} / {r.skipped} / {r.failed}</td>
                 <td style={{ whiteSpace: "nowrap" }}>{Number(r.elapsed_s || 0).toFixed(1)}s</td>
-                <td style={{ maxWidth: 360, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                <td style={{ maxWidth: 320, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
                   title={(r.source || "") + (r.dest ? " → " + r.dest : "")}>
                   {r.task ? r.task + "：" : ""}{r.source || "—"}{r.dest ? " → " + r.dest : ""}
+                </td>
+                <td style={{ whiteSpace: "nowrap" }}>
+                  {r.kind === "sync" && r.id && (r.failed_items || []).length > 0 ? (
+                    <Button size="sm" disabled={busy === r.id} onClick={() => void retryFromHistory(r)}
+                      title={(r.failed_items || []).slice(0, 6).map((x: any) => (x.rel || "") + "：" + (x.error || "")).join("\n")}>
+                      <RotateCcw size={12} />{busy === r.id ? "启动中…" : `重传失败项 (${(r.failed_items || []).length})`}
+                    </Button>
+                  ) : r.kind === "sync" && r.failed > 0 ? <span className="muted" style={{ fontSize: 11 }}>无明细</span> : null}
                 </td>
               </tr>
             ))}

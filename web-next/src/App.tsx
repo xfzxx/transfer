@@ -35,6 +35,15 @@ export default function App() {
 
   React.useEffect(() => { initApp(); }, []);
   React.useEffect(() => {
+    // 浮层（如运行历史）要跳到别的页签：window.dispatchEvent(new CustomEvent("app-goto-tab", { detail: "sync" }))
+    const h = (e: Event) => {
+      const t = (e as CustomEvent).detail;
+      if (t === "transfer" || t === "settings" || t === "schedule" || t === "sync") setTab(t);
+    };
+    window.addEventListener("app-goto-tab", h);
+    return () => window.removeEventListener("app-goto-tab", h);
+  }, []);
+  React.useEffect(() => {
     const h = (e: BeforeUnloadEvent) => {
       if (Object.keys(useApp.getState().drafts).length) { e.preventDefault(); e.returnValue = ""; }
     };

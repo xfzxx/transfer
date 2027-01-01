@@ -24,6 +24,7 @@ import ttkbootstrap
 
 import config
 import notify_win
+import run_history
 import state_db
 import sync_core
 import sync_realtime
@@ -981,26 +982,8 @@ class SyncTab(object):
                     pass
                 dt = max(0.001, time.perf_counter() - t0)
                 try:
-                    import run_history
-                    if res.status == "stopped":
-                        _st = "stopped"
-                    elif res.status == "done":
-                        _st = "ok" if not res.failed else "partial"
-                    else:
-                        _st = "partial" if (res.copied + res.deleted + res.skipped) else "failed"
-                    run_history.append_record({
-                        "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
-                        "kind": "sync", "trigger": "manual",
-                        "task": str(job.get("name") or ""),
-                        "status": _st, "stopped": res.status == "stopped",
-                        "sources": len(job.get("pairs") or []),
-                        "copied": int(res.copied), "skipped": int(res.skipped),
-                        "failed": int(res.failed), "elapsed_s": round(dt, 1),
-                        "source": str(job.get("name") or ""),
-                        "dest": "%d 对目录" % len(job.get("pairs") or []),
-                        "summary": "复制 %d / 删除 %d / 失败 %d" % (
-                            res.copied, res.deleted, res.failed),
-                    })
+                    run_history.append_sync_result(
+                        job, res, trigger="manual", elapsed_s=dt)
                 except Exception:                      # noqa: BLE001
                     pass
                 self._log_line(
@@ -1025,6 +1008,159 @@ class SyncTab(object):
         self._worker = threading.Thread(target=work, name="sync-run", daemon=True)
         self._worker.start()
         return True
+
+    # ---------- 按运行历史重传失败项 ----------
+
+    def retry_latest_failed(self):
+        """用当前任务最近一条带失败明细的历史记录重传。返回 (ok, msg)。"""
+        job = self._active_job()
+        jid = str(job.get("id") or "")
+        name = str(job.get("name") or "")
+        for rec in run_history.load_records(run_history.MAX_RECORDS, kind="sync"):
+            if not (rec.get("failed_items") or []):
+                continue
+            if (rec.get("job_id") and rec.get("job_id") == jid) or \
+                    (not rec.get("job_id") and rec.get("task") == name):
+                return self.retry_from_history(rec.get("id"))
+        return False, "最近没有带失败明细的同步记录可重传"
+
+    def retry_from_history(self, rec_id):
+        """按历史记录里保存的失败项（pair_id + rel），只重传这些项。返回 (ok, msg)。"""
+        if self._realtime_watcher is not None:
+            return False, "实时监控中，请先停止实时监控"
+        if self._is_busy():
+            return False, "任务运行中，请等它结束再试"
+        rec = run_history.find_record(rec_id)
+        if rec is None:
+            return False, "历史记录不存在（可能已被清理）"
+        if rec.get("kind") != "sync":
+            return False, "只有同步记录支持按历史重传"
+        target = set()
+        for x in (rec.get("failed_items") or []):
+            if isinstance(x, dict) and x.get("rel"):
+                target.add((str(x.get("pair_id") or ""), str(x.get("rel") or "")))
+        if not target:
+            return False, "这条记录没有失败项明细，无法按项重传"
+        job = None
+        if rec.get("job_id"):
+            job = self._job_by_id(rec.get("job_id"))
+        if job is None:
+            job = self._job_by_name(rec.get("task") or "")
+        if job is None:
+            return False, "历史记录对应的同步任务已不存在：%s" % (rec.get("task") or "?")
+        if job.get("id") != self._doc.get("active"):
+            ok, msg = self.select_job(job.get("id"))
+            if not ok:
+                return False, msg
+        job = self._persist_options()
+        if not job.get("pairs"):
+            return False, "这个同步任务还没有目录对"
+        profiles = self._profiles()
+        with self._lock:
+            self._result = None
+            self._progress = {}
+            self._status = "comparing"
+            self._message = "按历史重传：正在重新扫描对比…"
+            self._stop_event = threading.Event()
+        self._begin_run_log("run", job)
+        self._log_line("按历史重传：记录 %s 的 %d 个失败项（任务 %s）" % (
+            rec.get("ts") or "", len(target), job.get("name") or ""))
+        self._notify_state()
+        stop_event = self._stop_event
+
+        def work():
+            t0 = time.perf_counter()
+            plan = None
+            try:
+                engine = self._make_engine()
+                plan = engine.build_plan(job, profiles, stop_event=stop_event,
+                                         progress=self._on_progress)
+                wanted = []
+                skipped_action = 0
+                for it in plan.real_items:
+                    if (it.pair_id, it.rel) not in target:
+                        continue
+                    if it.action not in (
+                            R.ACT_COPY_L2R, R.ACT_COPY_R2L, R.ACT_COPY_DATED,
+                            R.ACT_DELETE_L, R.ACT_DELETE_R, R.ACT_KEEP_BOTH,
+                            R.ACT_RENAME_R, R.ACT_RENAME_L):
+                        skipped_action += 1
+                        continue
+                    it.status = "pending"
+                    it.error = None
+                    wanted.append(it)
+                if not wanted:
+                    with self._lock:
+                        self._status = "idle"
+                        self._result = None
+                        self._plan_valid = False
+                        self._progress = {}
+                        self._message = ("按历史重传：失败项当前都不需要再处理"
+                                         "（可能已修复或已删除）")
+                    self._log_line(self._message)
+                    self._notify_state()
+                    return
+                with self._lock:
+                    self._status = "running"
+                    self._message = "按历史重传：%d 个失败项" % len(wanted)
+                self._log_line("开始按历史重传 %d 项…" % len(wanted))
+                if skipped_action:
+                    self._log_line("另有 %d 项失败记录当前不是可执行动作，已跳过"
+                                   % skipped_action)
+                pair_ids = {it.pair_id for it in wanted}
+                retry_plan = sync_core.SyncPlan(
+                    plan.job_token, job, wanted, plan.pair_infos,
+                    {pid: dirs for pid, dirs in (plan.dirs_to_create or {}).items()
+                     if pid in pair_ids},
+                    {}, plan.created_at, elapsed_s=0.0,
+                    dirs_to_delete=None, equal_rows=None)
+                self._notify_state()
+                res = engine.execute(job, retry_plan, profiles,
+                                     stop_event=stop_event,
+                                     progress=self._on_progress)
+                dt = max(0.001, time.perf_counter() - t0)
+                with self._lock:
+                    self._result = res
+                    self._plan_valid = False
+                    self._progress = {}
+                    self._status = res.status
+                    msg = self._run_summary(res)
+                    self._message = "按历史重传：" + msg
+                    if res.status == "stopped":
+                        self._message += " · 已停止"
+                self._notify_state()
+                try:
+                    run_history.append_sync_result(
+                        job, res, trigger="retry", elapsed_s=dt)
+                except Exception:                      # noqa: BLE001
+                    pass
+                self._log_line("按历史重传结束：%s（耗时 %.3fs）" % (
+                    self._run_summary(res), dt))
+            except state_db.TaskLockedError:
+                self._set_error("已有任务在运行（传输或同步），请等它结束再试")
+            except sync_core.SyncCancelled:
+                with self._lock:
+                    self._status = "stopped"
+                    self._progress = {}
+                    self._message = "按历史重传已停止"
+                self._log_line("按历史重传已停止")
+                self._notify_state()
+            except sync_core.SyncError as e:
+                self._set_error("按历史重传失败：%s" % e)
+            except Exception as e:          # noqa: BLE001
+                self._set_error("按历史重传异常：%s" % e)
+                self._log_line(traceback.format_exc())
+            finally:
+                if plan is not None:
+                    try:
+                        plan.close()
+                    except Exception:                  # noqa: BLE001
+                        pass
+
+        self._worker = threading.Thread(target=work, name="sync-retry-history",
+                                        daemon=True)
+        self._worker.start()
+        return True, "已开始按历史重传 %d 个失败项" % len(target)
 
     def stop(self):
         ev = self._stop_event
