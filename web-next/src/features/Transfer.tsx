@@ -3,12 +3,13 @@ import {
   FolderOpen, FolderInput, Plus, Trash2, ArrowUp, ArrowDown, ListX, ClipboardCheck,
   Play, Square, Pause, RotateCcw, Download, Eraser, Settings2, HardDrive,
   ChevronDown, ChevronRight, FileWarning, Gauge, Clock, Activity,
+  History, Save, Timer,
 } from "lucide-react";
 import { Button, Check, Badge, ProgressBar, Switch } from "../ui";
-import { useApp, runSemantic, runInvoke, setVar, selectList, clickBtn, sameValue } from "../store";
+import { useApp, runSemantic, runInvoke, setVar, selectList, clickBtn, sameValue, tick } from "../store";
 import { SEMANTIC, fetchFailed } from "../api";
-import { wtext, selIndices, profileSelection, openActiveProfileForm, openPicker, browseSource, openFailedDrawer, exportTransferLog, addSourcePath } from "../overlays";
-import { LOG_ERR_RE, parseSpeedText, parseTransferSummary } from "../utils";
+import { wtext, selIndices, profileSelection, openActiveProfileForm, openPicker, browseSource, openFailedDrawer, exportTransferLog, addSourcePath, openOverlay } from "../overlays";
+import { LOG_ERR_RE, parseSpeedText, parseTransferSummary, fmtBytes } from "../utils";
 
 function useSnap() {
   const snap = useApp((s) => s.snapshot);
@@ -58,8 +59,40 @@ export default function TransferPage() {
   const [logErrOnly, setLogErrOnly] = React.useState(false);
   const [dragOver, setDragOver] = React.useState(false);
   const [failedCount, setFailedCount] = React.useState<number | null>(null);
+  const [presetName, setPresetName] = React.useState("");
   const logRef = React.useRef<HTMLPreElement>(null);
   const autoScroll = React.useRef(true);
+  const snap = useApp((st) => st.snapshot);
+  const presets = snap?.transfer_presets || [];
+  const pre: any = snap?.preflight || {};
+  const preRunning = !!pre.running;
+  const preFinished = !preRunning && Object.prototype.hasOwnProperty.call(pre, "ok");
+  const startPreflight = () => void runSemantic(SEMANTIC.preflightStart);
+  const cancelPreflight = () => void runSemantic(SEMANTIC.preflightCancel);
+  const applyPreset = async () => {
+    if (!presetName) return;
+    const r = await runSemantic(SEMANTIC.presetApply, { name: presetName });
+    if (r && r.ok) { useApp.getState().toast("已套用方案：" + presetName); await tick(); }
+  };
+  const savePreset = async () => {
+    const name = await useApp.getState().askText("保存传输方案", "给当前传输设置起个名字（最多 60 字）：", presetName);
+    if (!name || !name.trim()) return;
+    const r = await runSemantic(SEMANTIC.presetSave, { name: name.trim() }, true);
+    if (r && r.ok) {
+      useApp.getState().toast("已保存方案：" + name.trim());
+      setPresetName(name.trim());
+      await tick();
+    } else {
+      useApp.getState().toast((r && r.error) || "保存失败", "err");
+    }
+  };
+  const deletePreset = async () => {
+    if (!presetName) return;
+    const ok = await useApp.getState().askConfirm("删除传输方案", "确定删除方案「" + presetName + "」？", { danger: true, confirmText: "删除" });
+    if (!ok) return;
+    const r = await runSemantic(SEMANTIC.presetDelete, { name: presetName });
+    if (r && r.ok) { useApp.getState().toast("已删除方案"); setPresetName(""); await tick(); }
+  };
 
   // 失败数：复用已有只读端点 /api/failed（状态库最近失败记录，跨任务；最多取 1000 条）
   React.useEffect(() => {
@@ -162,6 +195,7 @@ export default function TransferPage() {
               <Button size="sm" onClick={() => runSemantic(SEMANTIC.sourceMoveDown)} title="下移"><ArrowDown size={12} /></Button>
               <Button size="sm" onClick={() => runSemantic(SEMANTIC.sourceDedupe)} title="去掉重复项"><ListX size={12} />去重</Button>
               <Button size="sm" onClick={openFailedDrawer}><FileWarning size={12} />失败清单</Button>
+              <Button size="sm" onClick={() => openOverlay("history")}><History size={12} />运行历史</Button>
               <button className="icon-btn" title="FTP 设置（当前激活配置）" onClick={openActiveProfileForm}><Settings2 size={15} /></button>
             </div>
           </div>
@@ -229,7 +263,36 @@ export default function TransferPage() {
             <Button disabled={wdis(widgets, "stop_btn")} onClick={() => clickBtn("stop_btn")}><Square size={12} />{wtextIn(widgets, "stop_btn") || "停止"}</Button>
             <Button disabled={wdis(widgets, "retry_btn")} onClick={() => clickBtn("retry_btn")}><RotateCcw size={13} />{wtextIn(widgets, "retry_btn") || "重传失败"}</Button>
             <Button onClick={() => runSemantic(SEMANTIC.resetSyncpoint)} title="清空本源的断点/已传记录"><RotateCcw size={13} />重置同步点</Button>
+            <Button disabled={!preRunning && wdis(widgets, "start_btn")} onClick={preRunning ? cancelPreflight : startPreflight}
+              title="只扫描并统计待传/可跳过/将覆盖/空间，不实际复制"><Timer size={13} />{preRunning ? "停止预检" : "预检（试运行）"}</Button>
           </div>
+          {preRunning && (
+            <div className="notice" style={{ marginTop: 8 }}>
+              正在预检（只扫描不传输）……已发现 {Number(pre.progress?.files || 0)} 个文件 / {fmtBytes(Number(pre.progress?.bytes || 0))}
+            </div>
+          )}
+          {preFinished && pre.ok && (
+            <div className="card" style={{ boxShadow: "none", background: "#fafafa", marginTop: 8 }}>
+              <div className="row between">
+                <strong style={{ fontSize: 12.5 }}>预检结果{pre.canceled ? "（已取消，结果不完整）" : ""}</strong>
+                <span className="muted" style={{ fontSize: 11 }}>耗时 {Number(pre.elapsed_s || 0).toFixed(1)}s</span>
+              </div>
+              <div className="grid-2" style={{ marginTop: 6, fontSize: 12.5 }}>
+                <div>扫描文件：{pre.scanned_files} 个 / {fmtBytes(Number(pre.scanned_bytes || 0))}</div>
+                <div>待传输：<b>{pre.transfer_files}</b> 个 / {fmtBytes(Number(pre.transfer_bytes || 0))}</div>
+                <div>可跳过（已传过）：{pre.skip_files} 个 / {fmtBytes(Number(pre.skip_bytes || 0))}</div>
+                <div>未稳定（跳过）：{pre.unstable_files} 个 / {fmtBytes(Number(pre.unstable_bytes || 0))}</div>
+                <div>将覆盖目标已有：{pre.overwrite_files} 个</div>
+                <div>读取失败：{pre.error_files} 个</div>
+                {pre.dest_type === "local" && (
+                  <div>目标剩余空间：{pre.free_bytes != null ? fmtBytes(Number(pre.free_bytes)) : "—"}{pre.insufficient_space ? "（不足！）" : ""}</div>
+                )}
+              </div>
+              {pre.insufficient_space && <div className="notice error" style={{ marginTop: 6 }}>目标剩余空间小于待传输体积，请先清理空间或更换目标。</div>}
+              {pre.note && <p className="hint">{pre.note}</p>}
+            </div>
+          )}
+          {preFinished && !pre.ok && <div className="notice error" style={{ marginTop: 8 }}>预检失败：{pre.error || "未知错误"}</div>}
         </section>
 
         <section className="card">
@@ -278,6 +341,16 @@ export default function TransferPage() {
 
         <section className="card">
           <div className="card-head"><span className="card-title"><Clock size={14} className="ico" />传输选项</span></div>
+          <div className="row wrap" style={{ marginBottom: 8 }}>
+            <span className="lbl">传输方案</span>
+            <select className="select" style={{ width: 150 }} value={presetName} onChange={(e) => setPresetName(e.target.value)}>
+              <option value="">（未选择）</option>
+              {presets.map((p) => <option key={p.name} value={p.name}>{p.name}</option>)}
+            </select>
+            <Button size="sm" disabled={!presetName} onClick={applyPreset}>套用</Button>
+            <Button size="sm" onClick={savePreset}><Save size={12} />保存为方案…</Button>
+            <Button size="sm" disabled={!presetName} onClick={deletePreset}>删除</Button>
+          </div>
           <div className="row wrap">
             <span className="lbl">传输模式</span>
             <Check radio checked={modeCopy} onChange={() => setVar("transfer_mode", "copy")} label="复制" />
@@ -293,7 +366,34 @@ export default function TransferPage() {
           <div className="row wrap">
             <Check checked={!!vars.flatten} onChange={(v) => setVar("flatten", v)} label="扁平化传输（不保留目录结构）" />
           </div>
-          <p className="hint">移动盘 / 机械盘建议 1 线程；多线程仅本地传输有效。第二目标只支持本地目录且仅「复制」模式。</p>
+          <div className="row wrap">
+            <span className="lbl">稳定检测</span>
+            <input className="input input-num" type="number" min={0} max={10080} value={Number(vars.min_file_age_min ?? 0)}
+              onChange={(e) => setVar("min_file_age_min", Number(e.target.value) || 0)} />
+            <span className="muted" style={{ fontSize: 11.5 }}>分钟内不改动的文件才传（0=关闭）</span>
+          </div>
+          <div className="row wrap">
+            <span className="lbl">限速</span>
+            <input className="input input-num" type="number" min={0} max={1000000} value={Number(vars.speed_limit_kbps ?? 0)}
+              onChange={(e) => setVar("speed_limit_kbps", Number(e.target.value) || 0)} />
+            <span className="muted" style={{ fontSize: 11.5 }}>KB/s（0=不限；FTP 上传/下载共用）</span>
+          </div>
+          <div className="row wrap">
+            <span className="lbl">允许传输时段</span>
+            <input className="input" type="time" style={{ width: 104 }} value={String(vars.window_start ?? "")}
+              onChange={(e) => setVar("window_start", e.target.value)} />
+            <span className="muted">至</span>
+            <input className="input" type="time" style={{ width: 104 }} value={String(vars.window_end ?? "")}
+              onChange={(e) => setVar("window_end", e.target.value)} />
+            <span className="muted" style={{ fontSize: 11.5 }}>留空=不限；支持跨午夜（如 22:00-06:00）</span>
+          </div>
+          <div className="row wrap">
+            <span className="lbl">重试退避(秒)</span>
+            <input className="input" style={{ width: 120 }} placeholder="1,3,9" value={String(vars.retry_backoff ?? "")}
+              onChange={(e) => setVar("retry_backoff", e.target.value)} />
+            <span className="muted" style={{ fontSize: 11.5 }}>逗号分隔，按次递增、末段复用</span>
+          </div>
+          <p className="hint">移动盘 / 机械盘建议 1 线程；多线程仅本地传输有效。第二目标只支持本地目录且仅「复制」模式。限速/稳定检测/时间窗/重试退避写进「传输方案」并可被定时任务记住。</p>
         </section>
 
         <section className="card">

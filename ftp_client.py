@@ -299,9 +299,23 @@ class _WatchdogFTP(ftplib.FTP):
 
 
 
+class _ThrottledReader(object):
+    """给 ftplib.storbinary 的限速读包装：读一块就消耗一段令牌。"""
+    def __init__(self, fp, throttle):
+        self._fp = fp
+        self._t = throttle
+    def read(self, n=-1):
+        data = self._fp.read(n)
+        if data:
+            self._t.consume(len(data))
+        return data
+
+
 class FTPHelper:
     def __init__(self, host, user='', password='', port=21, timeout=10,
-                 data_idle_timeout=None, tls_mode="none", allow_selfsigned=False):
+                 data_idle_timeout=None, tls_mode="none", allow_selfsigned=False,
+                 throttle=None):
+        self.throttle = throttle
         self.host = host
         self._mlsd_ok = True
         self.user = user
@@ -770,10 +784,15 @@ class FTPHelper:
             self._log("[续传] %s：%s" % (_base_name(remote_path), why))
         save_dl_ctx(local_path, remote_path, remote_size, mtime, offset)
         with open(local_path, 'ab' if offset else 'wb') as f:
+            sink = f.write
+            if self.throttle is not None and getattr(self.throttle, 'enabled', False):
+                def sink(chunk, _w=f.write, _t=self.throttle):
+                    _t.consume(len(chunk))
+                    return _w(chunk)
             if offset:
-                self.ftp.retrbinary(f'RETR {remote_path}', f.write, rest=offset)
+                self.ftp.retrbinary(f'RETR {remote_path}', sink, rest=offset)
             else:
-                self.ftp.retrbinary(f'RETR {remote_path}', f.write)
+                self.ftp.retrbinary(f'RETR {remote_path}', sink)
         # 【全文件强校验】续传后**不能只校验追加的那一截**：两截来自不同时点，
         #   只有整份对得上才算对。有 SIZE 就按大小核，比看片段可靠得多。
         if remote_size is not None:
@@ -820,7 +839,10 @@ class FTPHelper:
         with open(local_path, 'rb') as f:
             if rest:
                 f.seek(rest)
-            self.ftp.storbinary(f'STOR {remote_path}', f, rest=rest)
+            src = f
+            if self.throttle is not None and getattr(self.throttle, 'enabled', False):
+                src = _ThrottledReader(f, self.throttle)
+            self.ftp.storbinary(f'STOR {remote_path}', src, rest=rest)
 
     def _plan_upload_resume(self, part_remote, local_path):
         r"""→ `(偏移, 原因)`。**任何不确定都返回 0（从头传）** —— 慢一点可以接受，
@@ -994,7 +1016,9 @@ class FTPPooledConn:
     """
 
     def __init__(self, host, user, password, port=21, timeout=10, log_callback=None,
-                 reconnect_attempts=None, tls_mode="none", allow_selfsigned=False):
+                 reconnect_attempts=None, tls_mode="none", allow_selfsigned=False,
+                 throttle=None):
+        self._throttle = throttle
         self._args = (host, user, password, port, timeout)
         self._log_cb = log_callback
         self._helper = None
@@ -1023,7 +1047,8 @@ class FTPPooledConn:
         self.close()
         helper = FTPHelper(*self._args, data_idle_timeout=config.FTP_DATA_IDLE_TIMEOUT_S,
                            tls_mode=self._tls_mode,
-                           allow_selfsigned=self._allow_selfsigned)
+                           allow_selfsigned=self._allow_selfsigned,
+                           throttle=self._throttle)
         helper.set_log_callback(self._log_cb)
         helper.connect()
         self._helper = helper
@@ -1306,7 +1331,7 @@ class FTPConnectionPool:
 
     def __init__(self, host, user, password, port=21, size=config.FTP_POOL_DEFAULT_SIZE,
                  timeout=10, log_callback=None, reconnect_attempts=None,
-                 tls_mode="none", allow_selfsigned=False):
+                 tls_mode="none", allow_selfsigned=False, throttle=None):
         self.size = max(1, int(size))
         self._log_cb = log_callback
         self._tls_mode = tls_mode or "none"
@@ -1320,7 +1345,8 @@ class FTPConnectionPool:
                                          log_callback,
                                          reconnect_attempts=reconnect_attempts,
                                          tls_mode=self._tls_mode,
-                                         allow_selfsigned=self._allow_selfsigned))
+                                         allow_selfsigned=self._allow_selfsigned,
+                                         throttle=throttle))
         self._closed = False
 
     def acquire(self):

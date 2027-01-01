@@ -23,6 +23,8 @@ import tempfile
 import time
 import uuid
 
+import secure_store
+
 
 # ===================== 数据落点（DATA_DIR） =====================
 # 【改这个的原因】原先这 5 个文件写死在 os.path.expanduser("~")，也就是
@@ -88,7 +90,7 @@ MAX_LOG_LINES = 1000
 
 # 程序版本（窗口标题 / 「关于」/ 诊断包共用这一份）。以前标题里写死 "v2.4"，
 # 换了包版本号也不会变；集中到这里之后，改版本只需改这一行。
-APP_VERSION = "2.8.7"
+APP_VERSION = "2.9.0"
 
 # Win7 兼容包专用开关：只由 win7_entry.py 在导入业务模块前设为 True。
 # 正常 2.8.x 构建始终 False。True 时不装配「同步」页，也不 import 任何同步模块
@@ -1083,11 +1085,43 @@ def _is_remote_path(path):
 #   * 裸 `except:` 不动：改它属于"改逻辑"，不属本刀。
 #     **但它是这个 bug 藏了两轮的放大器**（AttributeError 被静默吞掉），
 #     已记入 PROJECT_STATE 技术债。
+def _migrate_secret_file(path):
+    """把一份 JSON 配置里的明文 password 改成 DPAPI 密文；无变化返回 False。"""
+    if not os.path.exists(path):
+        return False
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return False
+    if not secure_store.has_plaintext_password(d):
+        return False
+    try:
+        if os.path.getsize(path) > 50 * 1024 * 1024:      # 异常大的文件不碰
+            return False
+    except OSError:
+        return False
+    return bool(_write_json_atomic(path, secure_store.encrypt_tree(d), ensure_ascii=False))
+
+
+def migrate_plaintext_secrets():
+    """启动时把旧版明文口令配置就地迁移为 DPAPI 密文。返回迁移的文件份数。"""
+    n = 0
+    for p in (CONFIG_FILE, SYNC_JOBS_FILE):
+        try:
+            if _migrate_secret_file(p):
+                n += 1
+        except Exception:                              # noqa: BLE001
+            pass
+    return n
+
+
 def load_last_config():
     if os.path.exists(CONFIG_FILE):
         try:
             with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
-                return json.load(f)
+                d = json.load(f)
+            return secure_store.decrypt_tree(d)
         except (OSError, ValueError):  # JSON 读失败：文件不可读 / 内容不是合法 JSON
             return None
     return None
@@ -1139,7 +1173,7 @@ def _write_json_atomic(path, payload, **dump_kw):
 
 
 def save_config(config):
-    return _write_json_atomic(CONFIG_FILE, config)
+    return _write_json_atomic(CONFIG_FILE, secure_store.encrypt_tree(config))
 
 
 # ===================== 功能A：界面状态（上次用的路径 / 模式 / 过滤 / 线程数） =====================
@@ -1324,6 +1358,7 @@ def load_profiles():
     try:
         with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
             d = json.load(f)
+        d = secure_store.decrypt_tree(d)
     except (OSError, ValueError):  # 配置读失败同上
         return [], ""
     if not isinstance(d, dict):
@@ -1362,10 +1397,8 @@ def save_profiles(profiles, active):
     原子写：这份文件里有 FTP 口令。写坏一次 = 全部配置消失，而用户只看到
     "配置列表是空的"，没有任何一行错误可查。
     """
-    return _write_json_atomic(CONFIG_FILE,
-                              {"version": CONFIG_VERSION,
-                               "active": active,
-                               "profiles": list(profiles)})
+    return _write_json_atomic(CONFIG_FILE, secure_store.encrypt_tree(
+        {"version": CONFIG_VERSION, "active": active, "profiles": list(profiles)}))
 
 
 def save_profile(name, cfg):
@@ -2462,6 +2495,7 @@ def load_sync_jobs():
     try:
         with open(SYNC_JOBS_FILE, 'r', encoding='utf-8') as f:
             d = json.load(f)
+        d = secure_store.decrypt_tree(d)
     except (OSError, ValueError, UnicodeDecodeError):
         return default_sync_jobs()
     if not isinstance(d, dict):
@@ -2503,5 +2537,6 @@ def save_sync_jobs(data):
         active = jobs[0]["id"]
     return _write_json_atomic(
         SYNC_JOBS_FILE,
-        {"version": SYNC_JOBS_VERSION, "active": active, "jobs": jobs},
+        secure_store.encrypt_tree(
+            {"version": SYNC_JOBS_VERSION, "active": active, "jobs": jobs}),
         ensure_ascii=False)

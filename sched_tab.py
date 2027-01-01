@@ -392,6 +392,26 @@ class SchedTab(object):
         return self._host.date_template
 
     @property
+    def min_file_age_min(self):
+        return self._host.min_file_age_min
+
+    @property
+    def speed_limit_kbps(self):
+        return self._host.speed_limit_kbps
+
+    @property
+    def window_start(self):
+        return self._host.window_start
+
+    @property
+    def window_end(self):
+        return self._host.window_end
+
+    @property
+    def retry_backoff(self):
+        return self._host.retry_backoff
+
+    @property
     def db_keep_days(self):
         return self._host.db_keep_days
 
@@ -568,6 +588,13 @@ class SchedTab(object):
         —— 用户在界面上设了、任务跑起来不生效，且没有任何提示。
         所以这份清单是从 `_apply_ux_state_dict` 逐行抄下来的，一个不多一个不少。
         """
+        def _val(attr, default):
+            var = getattr(self, attr, None)
+            try:
+                return var.get()
+            except Exception:                          # noqa: BLE001
+                return default
+
         return {
             "source_path": self.source_path.get(),
             "source_type": self.source_type.get(),
@@ -592,6 +619,11 @@ class SchedTab(object):
             # 少了这一个键，定时任务就是"界面上设了日期分层、跑起来全量重扫"，
             # 而这条路**恰恰是无人值守的那条**，没人会看见它没生效。
             "date_template": self.date_template.get(),
+            "min_file_age_min": int(_val("min_file_age_min", 0)),
+            "speed_limit_kbps": int(_val("speed_limit_kbps", 0)),
+            "window_start": str(_val("window_start", "")).strip(),
+            "window_end": str(_val("window_end", "")).strip(),
+            "retry_backoff": str(_val("retry_backoff", "")).strip(),
         }
 
     def _params_preview(self, params):

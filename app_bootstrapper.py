@@ -43,6 +43,7 @@ import ttkbootstrap
 
 import config
 import ftp_transfer
+import transfer_policy
 import maintenance_worker
 import sched_tab
 import state_db
@@ -541,6 +542,10 @@ class AppBootstrapper:
         # 必须在任何可能读库的动作之前取，所以放在 __init__ 第一行。
         self._app._boot_time = int(time.time())
         self._app.root = root
+        try:
+            config.migrate_plaintext_secrets()      # 旧明文口令就地迁移为 DPAPI 密文
+        except Exception:                           # noqa: BLE001
+            pass
 
         # ---- 阶段四：无头模式的两个部分（实例状态 + 日志文件 sink） ----
         # 【第 1 步-搬走】`_log_sink` / `_log_sink_lock` / `_log_sink_path` 已归
@@ -726,6 +731,14 @@ class AppBootstrapper:
         #   以及下面那个同步点标签。三处都从这一个变量取，才有唯一一份真相。
         #   **默认空串 = 功能关闭** ⇒ 没填模板的用户与本次改动之前逐字节相同。
         self._app.date_template = StringVar(value="")
+        # ---- 传输策略（稳定检测 / 限速 / 时间窗 / 重试退避）----
+        # Web 传输页与定时任务共用这些变量；Tk 界面已封存，不再为它们加控件。
+        self._app.min_file_age_min = IntVar(value=0)
+        self._app.speed_limit_kbps = IntVar(value=0)
+        self._app.window_start = StringVar(value="")
+        self._app.window_end = StringVar(value="")
+        self._app.retry_backoff = StringVar(
+            value=transfer_policy.format_backoff(config.RETRY_BACKOFF_S))
         # 【P0-1】本次源正在用的剪枝器（`config.DateLayerPruner`），空模板时恒为 None。
         #   由 `_launch_source` 建、由 `_dispatch_task_end` 收；**每个源各一个** ——
         #   多源串行时每个源的根不同，共用一个会把上一个源的同步点算到下一个头上。
@@ -891,7 +904,12 @@ class AppBootstrapper:
             source_path=self._app.source_path,
             source_type=self._app.source_type,
             thread_count=self._app.thread_count,
-            transfer_mode=self._app.transfer_mode)
+            transfer_mode=self._app.transfer_mode,
+            min_file_age_min=self._app.min_file_age_min,
+            speed_limit_kbps=self._app.speed_limit_kbps,
+            window_start=self._app.window_start,
+            window_end=self._app.window_end,
+            retry_backoff=self._app.retry_backoff)
 
         # 【第 1 步-搬走】UI 通道成了独立对象。构造点选在 `_build_ui()` **之前**：
         #   `_ui` 的构造器不碰控件（控件由 `_build_transfer_tab` 在建造过程中
@@ -1256,6 +1274,11 @@ class AppBootstrapper:
             # 所以一个手改的 `{"date_template": 123}` 或者 `"YYYY/XX"` 都只回落到默认空串，
             # 不会让程序带着一个非法模板跑起来（那会让剪枝判据整段失效）。
             "date_template": self._app.date_template.get().strip(),
+            "min_file_age_min": int(self._app.min_file_age_min.get()),
+            "speed_limit_kbps": int(self._app.speed_limit_kbps.get()),
+            "window_start": self._app.window_start.get().strip(),
+            "window_end": self._app.window_end.get().strip(),
+            "retry_backoff": self._app.retry_backoff.get().strip(),
             # 【2026-11-05】最近用过的源/目标路径（各 ≤5）。放这里而不是另开一个文件：
             #   这份 ux JSON 本来就是"下次启动要记住的东西"的集合，多一个落点只是
             #   让用户目录里多一样要清理的东西。
@@ -1409,6 +1432,28 @@ class AppBootstrapper:
             _segs, _err = config.parse_date_template(_tpl)
             if _err is None:
                 self._app.date_template.set(config.format_date_template(_segs))
+        # ---- 传输策略变量（与 _collect_task_params / 传输页同白名单）----
+        _v = st.get("min_file_age_min")
+        if (isinstance(_v, int) and not isinstance(_v, bool)
+                and transfer_policy.MIN_AGE_RANGE[0] <= _v <= transfer_policy.MIN_AGE_RANGE[1]):
+            self._app.min_file_age_min.set(_v)
+        _v = st.get("speed_limit_kbps")
+        if (isinstance(_v, int) and not isinstance(_v, bool)
+                and transfer_policy.SPEED_LIMIT_RANGE[0] <= _v <= transfer_policy.SPEED_LIMIT_RANGE[1]):
+            self._app.speed_limit_kbps.set(_v)
+        for _key, _var in (("window_start", self._app.window_start),
+                           ("window_end", self._app.window_end)):
+            _v = st.get(_key)
+            if isinstance(_v, str) and (_v.strip() == ""
+                                        or transfer_policy.parse_hhmm(_v) is not None):
+                _var.set(_v.strip())
+        _v = st.get("retry_backoff")
+        if isinstance(_v, str):
+            try:
+                self._app.retry_backoff.set(
+                    transfer_policy.format_backoff(transfer_policy.parse_backoff(_v)))
+            except ValueError:
+                pass
 
         # 【`filled` 的口径一个字没改】它数的仍然只有"源/目标路径"那两项
         #   （设置页那几项从头到尾都没进过这个计数）—— 抽出本函数时**刻意没顺手改**：

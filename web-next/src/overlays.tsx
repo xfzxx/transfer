@@ -1,11 +1,11 @@
 import React from "react";
 import { create } from "zustand";
-import { X, FolderOpen, HardDrive, ChevronUp, Search, RefreshCw } from "lucide-react";
+import { X, FolderOpen, HardDrive, ChevronUp, Search, RefreshCw, Download, History } from "lucide-react";
 import { Button, Check, Modal, Badge } from "./ui";
 import { useApp, runSemantic, runInvoke, selectList, setVar, sameValue } from "./store";
 import {
   SEMANTIC, pickNative, fetchFs, fetchDrives, fetchFtp, fetchFailed, saveSettingsApi,
-  fetchState, type FtpProfile,
+  fetchState, fetchHistory, type FtpProfile,
 } from "./api";
 import { fmtBytes, copyText, downloadText, timestampName, syncEndpointTitle, fmtEpoch } from "./utils";
 
@@ -764,11 +764,12 @@ function CleanupModalInner() {
 function FailedDrawer() {
   const kind = useOverlay((s) => s.kind);
   const [state, setState] = React.useState<{ loading: boolean; items: any[]; error: string }>({ loading: true, items: [], error: "" });
+  const [cat, setCat] = React.useState("all");
   React.useEffect(() => {
     if (kind !== "failed") return;
     let alive = true;
     setState({ loading: true, items: [], error: "" });
-    fetchFailed(200).then((j) => {
+    fetchFailed(500).then((j) => {
       if (!alive) return;
       if (!j.ok) setState({ loading: false, items: [], error: "读取失败：" + (j.error || "未知错误") });
       else setState({ loading: false, items: j.items || [], error: "" });
@@ -776,22 +777,49 @@ function FailedDrawer() {
     return () => { alive = false; };
   }, [kind]);
   if (kind !== "failed") return null;
+  const allItems = state.items;
+  const cats = Array.from(new Map(allItems.map((it) => [it.category || "other", it.category_label || "其他"])).entries());
+  const items = cat === "all" ? allItems : allItems.filter((it) => (it.category || "other") === cat);
+  const exportCsv = () => {
+    const esc = (v: any) => '"' + String(v ?? "").replace(/"/g, '""') + '"';
+    const lines = ["时间,文件名,源路径,类别,错误"];
+    for (const it of items) {
+      lines.push([it.at, it.name, it.src, it.category_label || "其他", it.error].map(esc).join(","));
+    }
+    downloadText(timestampName("failed_list_", ".csv"), "\ufeff" + lines.join("\r\n") + "\r\n", "text/csv;charset=utf-8");
+  };
   return (
     <>
       <div className="drawer-overlay" onClick={closeOverlay} />
       <aside className="drawer" role="dialog" aria-label="失败清单">
         <div className="dlg-head">
-          <span className="dlg-title">最近失败的条目</span>
+          <span className="dlg-title">最近失败的条目（{items.length}/{allItems.length}）</span>
           <button className="icon-btn" onClick={closeOverlay} aria-label="关闭"><X size={15} /></button>
         </div>
-        <div className="dlg-body" style={{ flex: 1 }}>
+        <div className="dlg-body" style={{ flex: 1, overflow: "auto" }}>
+          <div className="row wrap" style={{ marginBottom: 8 }}>
+            <select className="select" style={{ width: 150, height: 28 }} value={cat} onChange={(e) => setCat(e.target.value)}>
+              <option value="all">全部类别（{allItems.length}）</option>
+              {cats.map(([k, label]) => (
+                <option key={k} value={k}>{label}（{allItems.filter((x) => (x.category || "other") === k).length}）</option>
+              ))}
+            </select>
+            <Button size="sm" disabled={!items.length} onClick={exportCsv}><Download size={12} />导出 CSV</Button>
+          </div>
           {state.loading && <p className="hint">读取中…</p>}
           {state.error && <div className="notice error">{state.error}</div>}
-          {!state.loading && !state.error && state.items.length === 0 && <p className="hint">最近没有失败的记录。</p>}
+          {!state.loading && !state.error && allItems.length === 0 && <p className="hint">最近没有失败的记录。</p>}
+          {!state.loading && !state.error && allItems.length > 0 && items.length === 0 && <p className="hint">该类别下没有失败记录。</p>}
           <div className="stack" style={{ gap: 8 }}>
-            {state.items.map((it, i) => (
+            {items.map((it, i) => (
               <div className="card" key={i} style={{ boxShadow: "none", padding: "9px 10px" }}>
-                <div className="row between"><strong style={{ fontSize: 12.5 }}>{it.name}</strong><span className="muted" style={{ fontSize: 11 }}>{it.at || ""}</span></div>
+                <div className="row between">
+                  <strong style={{ fontSize: 12.5 }}>{it.name}</strong>
+                  <span className="row" style={{ gap: 6 }}>
+                    <Badge color="red">{it.category_label || "其他"}</Badge>
+                    <span className="muted" style={{ fontSize: 11 }}>{it.at || ""}</span>
+                  </span>
+                </div>
                 <div className="mono" style={{ fontSize: 11.5, color: "var(--text-2)", marginTop: 3 }}>{it.src}</div>
                 <div style={{ fontSize: 12, color: "#c22d25", marginTop: 4, whiteSpace: "pre-wrap" }}>{it.error || "（无错误信息）"}</div>
               </div>))}
@@ -799,6 +827,85 @@ function FailedDrawer() {
         </div>
       </aside>
     </>
+  );
+}
+
+/* ============================ 运行历史 ============================ */
+const HISTORY_STATUS: Record<string, string> = { ok: "成功", partial: "部分失败", failed: "失败", stopped: "已停止" };
+function HistoryModal() {
+  const kind = useOverlay((s) => s.kind);
+  const [status, setStatus] = React.useState("");
+  const [knd, setKnd] = React.useState("");
+  const [state, setState] = React.useState<{ loading: boolean; items: any[]; error: string }>({ loading: false, items: [], error: "" });
+  const load = React.useCallback(async () => {
+    setState((st) => ({ ...st, loading: true, error: "" }));
+    try {
+      const j = await fetchHistory(300, knd, status);
+      if (!j || j.ok === false) setState({ loading: false, items: [], error: (j && j.error) || "读取失败" });
+      else setState({ loading: false, items: j.items || [], error: "" });
+    } catch (e: any) {
+      setState({ loading: false, items: [], error: "读取失败：" + (e?.message || e) });
+    }
+  }, [knd, status]);
+  React.useEffect(() => { if (kind === "history") void load(); }, [kind, load]);
+  if (kind !== "history") return null;
+  const exportCsv = () => {
+    const esc = (v: any) => '"' + String(v ?? "").replace(/"/g, '""') + '"';
+    const lines = ["时间,类型,触发,任务名,结果,源数量,复制,跳过,失败,耗时秒,源,目标,说明"];
+    for (const r of state.items) {
+      lines.push([r.ts, r.kind, r.trigger, r.task, HISTORY_STATUS[r.status] || r.status, r.sources,
+        r.copied, r.skipped, r.failed, r.elapsed_s, r.source, r.dest, r.summary].map(esc).join(","));
+    }
+    downloadText(timestampName("run_history_", ".csv"), "\ufeff" + lines.join("\r\n") + "\r\n", "text/csv;charset=utf-8");
+  };
+  return (
+    <Modal open onOpenChange={(v) => { if (!v) closeOverlay(); }} size="lg" title="运行历史"
+      footer={<>
+        <span className="muted" style={{ fontSize: 12 }}>保留最近 1000 条 / 90 天（放在 data 目录）</span>
+        <div className="grow" />
+        <Button onClick={() => load()}><RefreshCw size={13} />刷新</Button>
+        <Button disabled={!state.items.length} onClick={exportCsv}><Download size={13} />导出 CSV</Button>
+        <Button onClick={closeOverlay}>关闭</Button>
+      </>}>
+      <div className="row wrap" style={{ marginBottom: 8 }}>
+        <span className="lbl">类型</span>
+        <select className="select" style={{ width: 110 }} value={knd} onChange={(e) => setKnd(e.target.value)}>
+          <option value="">全部</option><option value="transfer">传输</option>
+          <option value="retry">重传</option><option value="sync">同步</option>
+        </select>
+        <span className="lbl" style={{ marginLeft: 8 }}>结果</span>
+        <select className="select" style={{ width: 120 }} value={status} onChange={(e) => setStatus(e.target.value)}>
+          <option value="">全部</option>
+          {Object.entries(HISTORY_STATUS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+        </select>
+        <span className="muted" style={{ fontSize: 11.5 }}>共 {state.items.length} 条</span>
+      </div>
+      {state.loading && <p className="hint">读取中…</p>}
+      {state.error && <div className="notice error">{state.error}</div>}
+      {!state.loading && !state.error && state.items.length === 0 && <p className="hint">还没有运行记录。完成一次传输/重传/同步后会出现在这里。</p>}
+      <div style={{ maxHeight: 420, overflow: "auto" }}>
+        <table className="tbl" style={{ width: "100%", fontSize: 12 }}>
+          <thead><tr>
+            <th>时间</th><th>类型</th><th>结果</th><th>文件（复制/跳过/失败）</th><th>耗时</th><th>源 / 目标</th>
+          </tr></thead>
+          <tbody>
+            {state.items.map((r, i) => (
+              <tr key={i}>
+                <td className="mono" style={{ whiteSpace: "nowrap" }}>{r.ts}</td>
+                <td>{({ transfer: "传输", retry: "重传", sync: "同步" } as any)[r.kind] || r.kind}{r.trigger === "headless" ? "·定时" : ""}</td>
+                <td><Badge color={r.status === "ok" ? "green" : r.status === "partial" ? "orange" : "red"}>{HISTORY_STATUS[r.status] || r.status}</Badge></td>
+                <td style={{ whiteSpace: "nowrap" }}>{r.copied} / {r.skipped} / {r.failed}</td>
+                <td style={{ whiteSpace: "nowrap" }}>{Number(r.elapsed_s || 0).toFixed(1)}s</td>
+                <td style={{ maxWidth: 360, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                  title={(r.source || "") + (r.dest ? " → " + r.dest : "")}>
+                  {r.task ? r.task + "：" : ""}{r.source || "—"}{r.dest ? " → " + r.dest : ""}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </Modal>
   );
 }
 
@@ -973,6 +1080,7 @@ export function OverlayHost() {
       <RulesModal />
       <CleanupModal />
       <FailedDrawer />
+      <HistoryModal />
       <FallbackPickerModal />
       <FtpPickerModal />
       <SrcMenu />

@@ -26,6 +26,7 @@ r"""Web 宿主的**运行时**：装配（替身工具包 + 装配器）+ 双模
 pywebview 的 JS 回调线程都只做一件事：把请求**投递**给主线程（`WebBridge.call_on_main`），
 然后等结果。`SchedulerStub.run_pending()` 只在主线程被调（它自己断言）。
 """
+import base64
 import json
 import os
 import subprocess
@@ -37,6 +38,11 @@ import urllib.parse
 import urllib.request
 
 import config
+import config_pack
+import run_history
+import transfer_policy
+import transfer_preflight
+import transfer_presets
 import ui_dnd
 import web_host
 import web_kit
@@ -153,6 +159,10 @@ class WebBridge(object):
         self._clients_lock = threading.Lock()
         self._empty_since = None
         self._seen_client = False          # 没见过 hello 就收到 bye？那是外来的，不算数
+        # 传输预检（试运行）状态：后台线程更新，快照读取；前端按需轮询/SSE 展示
+        self._preflight = {"running": False}
+        self._preflight_lock = threading.Lock()
+        self._preflight_cancel = None
         if app is not None:
             self.attach(app)
 
@@ -659,7 +669,27 @@ class WebBridge(object):
             # 【同步】状态摘要（不含计划大列表；计划页走 /api/sync/plan）
             "sync": (self.app._sync.public_state()
                      if getattr(self.app, "_sync", None) is not None else {}),
+            "preflight": self._preflight_snapshot(),
+            "transfer_presets": self._preset_rows(),
         }
+
+    def _preflight_snapshot(self):
+        with self._preflight_lock:
+            return self._jsonable(dict(self._preflight))
+
+    @staticmethod
+    def _preset_rows():
+        out = []
+        try:
+            for p in transfer_presets.load_presets():
+                prm = p.get("params") or {}
+                out.append({"name": p["name"],
+                            "source": prm.get("source_path", ""),
+                            "dest": prm.get("dest_path", ""),
+                            "mode": prm.get("transfer_mode", "copy")})
+        except Exception:                              # noqa: BLE001
+            pass
+        return out
 
     def snapshot(self):
         return self.call_on_main(self._snapshot)
@@ -677,9 +707,12 @@ class WebBridge(object):
             rows = self.app._db.recent_failed(limit)
         except Exception as e:                       # noqa: BLE001
             return {"ok": False, "error": str(e), "items": []}
-        return {"ok": True,
-                "items": [{"name": r[0], "src": r[1], "error": r[2], "at": r[3]}
-                          for r in rows]}
+        items = []
+        for r in rows:
+            cat = transfer_policy.classify_error(r[2])
+            items.append({"name": r[0], "src": r[1], "error": r[2], "at": r[3],
+                          "category": cat["key"], "category_label": cat["label"]})
+        return {"ok": True, "items": items}
 
     def sync_plan_page(self, offset=0, limit=200, category=None, hide_equal=False):
         """同步计划的一页（只读；不走主线程 —— 引擎用锁保护 plan，读它不碰 Tk）。"""
@@ -1063,7 +1096,94 @@ class WebBridge(object):
                 payload.get("command"))
             return {"ok": bool(ok), "error": "" if ok else msg,
                     "path": msg if ok else ""}
+        # ---- 传输增强：预检 / 方案 / 历史 ----
+        if action == "preflight_start":
+            return self._start_preflight()
+        if action == "preflight_cancel":
+            return self._cancel_preflight()
+        if action == "preset_save":
+            params = app._sched._collect_task_params()
+            ok, msg = transfer_presets.save_preset(payload.get("name") or "", params)
+            return {"ok": bool(ok), "error": "" if ok else msg}
+        if action == "preset_apply":
+            p = transfer_presets.get_preset(payload.get("name") or "")
+            if p is None:
+                return {"ok": False, "error": "方案不存在"}
+            filled = app._boot._apply_ux_state_dict(p.get("params") or {})
+            try:
+                app._core._hooks.on_ux_changed()
+            except Exception:                          # noqa: BLE001
+                pass
+            return {"ok": True, "applied": filled}
+        if action == "preset_delete":
+            ok = transfer_presets.delete_preset(payload.get("name") or "")
+            return {"ok": bool(ok)}
+        if action == "history_clear":
+            return {"ok": bool(run_history.clear_records())}
         raise ValueError("未知语义动作：%r" % (action,))
+
+    # ---- 传输预检（试运行）----
+    def _start_preflight(self):
+        with self._preflight_lock:
+            if self._preflight.get("running"):
+                return {"ok": False, "error": "预检正在进行中"}
+        def v(k, d=""):
+            return self._vars_value(k, d) if k in self.vars else d
+        params = {
+            "source_path": v("source_path"),
+            "source_type": v("source_type", "local"),
+            "dest_path": v("dest_path"),
+            "dest_type": v("dest_type", "local"),
+            "dest_path2": v("dest_path2"),
+            "multi_dest": bool(v("multi_dest", False)),
+            "transfer_mode": v("transfer_mode", "copy"),
+            "file_filter": v("file_filter"),
+            "flatten": bool(v("flatten", False)),
+            "min_file_age_min": v("min_file_age_min", 0),
+            "date_template": v("date_template"),
+        }
+        app = self.app
+        cancel = threading.Event()
+        with self._preflight_lock:
+            self._preflight = {"running": True, "started_at": time.time(),
+                               "progress": {"files": 0, "bytes": 0}}
+            self._preflight_cancel = cancel
+        state = self._preflight
+
+        def _work():
+            try:
+                res = transfer_preflight.run_preflight(
+                    params, db=getattr(app, "_db", None),
+                    progress=lambda pr: self._preflight_update(state, {"progress": pr}),
+                    cancel=cancel)
+            except Exception as e:                     # noqa: BLE001
+                res = {"ok": False, "error": "预检异常：%s" % e}
+            res["finished_at"] = time.time()
+            with self._preflight_lock:
+                state.update(res)
+                state["running"] = False
+            self._state_wakeup.set()
+
+        threading.Thread(target=_work, daemon=True, name="transfer-preflight").start()
+        return {"ok": True, "started": True}
+
+    def _preflight_update(self, state, patch):
+        with self._preflight_lock:
+            state.update(patch)
+
+    def _cancel_preflight(self):
+        with self._preflight_lock:
+            ev = self._preflight_cancel
+        if ev is None:
+            return {"ok": False, "error": "当前没有正在运行的预检"}
+        ev.set()
+        return {"ok": True}
+
+    def _vars_value(self, key, default=None):
+        try:
+            return self.vars[key].get()
+        except Exception:                              # noqa: BLE001
+            return default
 
     def _invoke(self, req):
         action = req.get("action")
@@ -1377,6 +1497,26 @@ def _make_handler(bridge):
                 return self._send(200, json.dumps(
                     {"ok": True, "last": d, "text": config.format_last_run(d)},
                     ensure_ascii=False))
+            if path == "/api/history":
+                qs = urllib.parse.parse_qs(query)
+                try:
+                    lim = int((qs.get("limit") or ["200"])[0])
+                except (TypeError, ValueError):
+                    lim = 200
+                kind = (qs.get("kind") or [""])[0] or None
+                status = (qs.get("status") or [""])[0] or None
+                return self._send(200, json.dumps(
+                    {"ok": True, "items": run_history.load_records(lim, kind, status)},
+                    ensure_ascii=False))
+            if path == "/api/config/export":
+                qs = urllib.parse.parse_qs(query)
+                secrets = (qs.get("secrets") or ["0"])[0] in ("1", "true", "yes")
+                try:
+                    name, blob = config_pack.export_pack(include_secrets=secrets)
+                    return self._send_binary(blob, "application/zip", name)
+                except Exception as e:                  # noqa: BLE001
+                    return self._send(200, json.dumps(
+                        {"ok": False, "error": str(e)}, ensure_ascii=False))
             if path == "/api/failed":
                 qs = urllib.parse.parse_qs(query)
                 try:
@@ -1482,6 +1622,15 @@ def _make_handler(bridge):
                     return self._send(200, json.dumps(
                         {"ok": False, "errors": {"_": str(e)}},
                         ensure_ascii=False))
+            if path == "/api/config/import":
+                try:
+                    req = self._read_json()
+                    raw = base64.b64decode((req.get("data") or "").encode("ascii"))
+                    res = config_pack.import_pack(raw)
+                    return self._send(200, json.dumps(res, ensure_ascii=False))
+                except Exception as e:                  # noqa: BLE001
+                    return self._send(200, json.dumps(
+                        {"ok": False, "error": str(e)}, ensure_ascii=False))
             if path == "/api/hello" or path == "/api/bye":
                 try:
                     req = self._read_json()

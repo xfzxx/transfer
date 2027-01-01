@@ -18,6 +18,8 @@ export type Snapshot = {
   data_dir?: string;
   messages?: DialogMessage[];
   sync?: SyncState;
+  preflight?: any;
+  transfer_presets?: { name: string; source?: string; dest?: string; mode?: string }[];
 };
 
 export type FtpProfile = {
@@ -90,6 +92,12 @@ export const SEMANTIC = {
   syncJobExportFfs: "sync_job_export_ffs",
   syncExcludeRel: "sync_exclude_rel",
   syncFileAction: "sync_file_action",
+  preflightStart: "preflight_start",
+  preflightCancel: "preflight_cancel",
+  presetSave: "preset_save",
+  presetApply: "preset_apply",
+  presetDelete: "preset_delete",
+  historyClear: "history_clear",
 } as const;
 export type SemanticName = (typeof SEMANTIC)[keyof typeof SEMANTIC];
 const SEMANTIC_SET = new Set<string>(Object.values(SEMANTIC));
@@ -264,4 +272,25 @@ export function clientBye(): void {
       body: JSON.stringify({ client: CLIENT_ID }), keepalive: true,
     });
   } catch { /* ignore */ }
+}
+
+
+export async function fetchHistory(limit = 200, kind = "", status = ""): Promise<any> {
+  const q = new URLSearchParams({ limit: String(limit) });
+  if (kind) q.set("kind", kind);
+  if (status) q.set("status", status);
+  const r = await fetch("/api/history?" + q.toString(), { cache: "no-store" });
+  return r.json();
+}
+
+export function configExportUrl(secrets: boolean): string {
+  return "/api/config/export" + (secrets ? "?secrets=1" : "");
+}
+
+export async function importConfigApi(dataB64: string): Promise<any> {
+  const r = await fetch("/api/config/import", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ data: dataB64 }),
+  });
+  return r.json();
 }

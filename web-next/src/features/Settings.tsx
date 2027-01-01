@@ -1,11 +1,11 @@
 import React from "react";
 import {
   Server, ScrollText, SlidersHorizontal, Database, Wrench, Plus, Pencil, Trash2, CheckCircle2,
-  Download, FolderOpen, LogOut, Star, RefreshCw, ShieldAlert,
+  Download, FolderOpen, LogOut, Star, RefreshCw, ShieldAlert, PackageOpen, Upload,
 } from "lucide-react";
 import { Button, Check, Badge } from "../ui";
 import { useApp, runSemantic, setVar, selectList, clickBtn, sameValue, tick } from "../store";
-import { SEMANTIC, fetchState, openFolderApi, quitApi, DIAGNOSTICS_URL } from "../api";
+import { SEMANTIC, fetchState, openFolderApi, quitApi, DIAGNOSTICS_URL, configExportUrl, importConfigApi } from "../api";
 import { openProfileForm, withSelectedProfile, openPicker, profileSelection, wtext } from "../overlays";
 
 type SectionKey = "ftp" | "log" | "defaults" | "db" | "maint";
@@ -62,6 +62,38 @@ export default function SettingsPage() {
   const toast = useApp((s) => s.toast);
   const setNotice = useApp((s) => s.setNotice);
   const dirty = Object.keys(drafts).length > 0;
+  const fileRef = React.useRef<HTMLInputElement>(null);
+
+  const exportPack = async (secrets: boolean) => {
+    if (secrets) {
+      const ok = await useApp.getState().askConfirm("导出含口令的配置包",
+        "导出包里的 FTP/SFTP 口令是明文，请仅在可信环境保存和传递。确定继续吗？",
+        { danger: true, confirmText: "继续导出" });
+      if (!ok) return;
+    }
+    window.location.href = configExportUrl(secrets);
+  };
+
+  const importPack = async (file: File) => {
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      let bin = "";
+      const chunk = 0x8000;
+      for (let i = 0; i < bytes.length; i += chunk) {
+        bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+      }
+      const j = await importConfigApi(btoa(bin));
+      if (j && j.ok) {
+        const msg = "配置包已导入，请关闭并重新打开程序后生效。" + (j.backup ? "原配置已备份到：" + j.backup : "");
+        toast(msg);
+        setNotice({ kind: "showinfo", text: msg });
+      } else {
+        toast((j && j.error) || "导入失败", "err");
+      }
+    } catch (e: any) {
+      toast("导入失败：" + (e?.message || e), "err");
+    }
+  };
 
   const saveSettings = React.useCallback(async () => {
     const values: Record<string, any> = { ...useApp.getState().drafts };
@@ -276,6 +308,14 @@ export default function SettingsPage() {
                   }}><LogOut size={13} />退出程序</Button>
                 </div>
                 <p className="hint">诊断包含版本 / 环境 / 日志 / 配置（FTP 口令已隐去），出问题时直接发回即可。</p>
+                <div className="row wrap">
+                  <Button size="sm" onClick={() => exportPack(false)}><PackageOpen size={12} />导出配置包</Button>
+                  <Button size="sm" onClick={() => exportPack(true)}><PackageOpen size={12} />导出（含口令）</Button>
+                  <Button size="sm" onClick={() => fileRef.current?.click()}><Upload size={12} />导入配置包…</Button>
+                  <input ref={fileRef} type="file" accept=".zip" style={{ display: "none" }}
+                    onChange={(e) => { const f = e.target.files?.[0]; e.currentTarget.value = ""; if (f) void importPack(f); }} />
+                </div>
+                <p className="hint">配置包含 FTP 配置、默认参数、定时任务、同步任务与传输方案（不含状态库/日志/同步基线）。导出默认不含口令；导入前会自动备份当前配置到 data\backups\，导入后需重启程序生效。</p>
                 <div className="row"><Button size="sm" onClick={() => tick()}><RefreshCw size={12} />立即刷新状态</Button></div>
               </div>
               <div className="card" style={{ boxShadow: "none", background: "#fafafa" }}>

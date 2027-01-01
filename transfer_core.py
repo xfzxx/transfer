@@ -33,7 +33,9 @@ import tkinter.messagebox as messagebox
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import config
+import run_history
 import state_db
+import transfer_policy
 # ===================== 【2026-11-05】续传偏移的读取规则 =====================
 def resume_offset_from_ctx(ctx, part_path):
     r"""→ 应从第几字节续。**老记录（没有 `transferred_bytes`）退回 .part 实际长度。**
@@ -192,7 +194,7 @@ class TransferCore(object):
     _OVERWRITE_LOG_EVERY = 500
 
 
-    def __init__(self, *, hooks, launcher, live, headless_task, local_like_src, is_unc_path, db, lock, pause_event, stop_event, date_template, dest_path, dest_path2, dest_type, file_filter, flatten, ftp_timeout, multi_dest, reconnect_count, retry_count, source_path, source_type, thread_count, transfer_mode):
+    def __init__(self, *, hooks, launcher, live, headless_task, local_like_src, is_unc_path, db, lock, pause_event, stop_event, date_template, dest_path, dest_path2, dest_type, file_filter, flatten, ftp_timeout, multi_dest, reconnect_count, retry_count, source_path, source_type, thread_count, transfer_mode, min_file_age_min=None, speed_limit_kbps=None, window_start=None, window_end=None, retry_backoff=None):
         """构造。**全部按关键字传**（24 个参数，位置传太容易错）。
         
         `hooks` / `launcher` 是**必填**且逐个断言 callable：漏挂一个立刻 `TypeError`，
@@ -248,6 +250,11 @@ class TransferCore(object):
         self.source_type = source_type
         self.thread_count = thread_count
         self.transfer_mode = transfer_mode
+        self.min_file_age_min = min_file_age_min
+        self.speed_limit_kbps = speed_limit_kbps
+        self.window_start = window_start
+        self.window_end = window_end
+        self.retry_backoff = retry_backoff
 
         # ---- 以下 26 条是 `FileTransferApp.__init__` 里**原样搬来**的字段初始化 ----
         self._date_pruner = None
@@ -278,6 +285,18 @@ class TransferCore(object):
         self._task_retry_attempts = config.DEFAULT_RETRY_COUNT + 1
         self._task_reconnect_attempts = config.DEFAULT_RECONNECT_COUNT + 1
         self._task_ftp_timeout = config.DEFAULT_TIMEOUT_S
+        # ---- 传输策略快照（稳定检测 / 限速 / 时间窗 / 重试退避 / 运行历史）----
+        self._task_min_age_s = 0
+        self._task_window = None
+        self._task_backoff_s = tuple(config.RETRY_BACKOFF_S)
+        self._rate_limiter = transfer_policy.BandwidthLimiter(0)
+        self._window_paused = False
+        self._window_thread = None
+        self._unstable_skipped = 0
+        self._seq_started_ts = None
+        self._seq_source_count = 1
+        self._hist_src = ""
+        self._hist_dst = ""
         self._state_db_degraded = False       # 降级后不再尝试写库，且终态仍由 db-writer 投递
         self._db_title_changed = False        # 标题栏只改一次（Q11）
 
@@ -641,6 +660,143 @@ class TransferCore(object):
         self._hooks.on_path_problem(text)
         return False
 
+    @staticmethod
+    def _get_var(var, default=None):
+        if var is None:
+            return default
+        try:
+            return var.get()
+        except Exception:                              # noqa: BLE001
+            return default
+
+    def _is_file_stable(self, path):
+        """稳定文件检测：mtime 距今不足阈值 → 视为还在写入，跳过。"""
+        if not self._task_min_age_s:
+            return True
+        try:
+            mtime = os.stat(path).st_mtime
+        except OSError:
+            return True
+        return self._is_mtime_stable(mtime)
+
+    def _is_remote_stable(self, mtime, precision):
+        """FTP 侧稳定检测：拿不到 mtime/精度时不做判断（照常传，不冒险漏传）。"""
+        if not self._task_min_age_s:
+            return True
+        if mtime is None or precision is None:
+            return True
+        return self._is_mtime_stable(mtime)
+
+    def _is_mtime_stable(self, mtime):
+        if transfer_policy.is_file_stable(mtime, time.time(),
+                                          self._task_min_age_s / 60.0):
+            return True
+        first = False
+        with self._lock:
+            self._unstable_skipped += 1
+            first = (self._unstable_skipped == 1)
+        if first:
+            self._ui._threadsafe_log(
+                "[稳定检测] 跳过修改时间不足 %d 分钟的文件（后续同类不再逐条提示；下一轮会再检查）"
+                % max(1, int(self._task_min_age_s // 60)))
+        return False
+
+    def _start_window_watchdog(self):
+        win = self._task_window
+        if not win:
+            return
+
+        def _loop():
+            while self._task_active and not self._stop_event.is_set():
+                try:
+                    inside = transfer_policy.in_window(time.time(), win)
+                except Exception:                      # noqa: BLE001
+                    inside = True
+                if not inside and not self._window_paused:
+                    self._window_paused = True
+                    try:
+                        self._pause_event.clear()
+                    except Exception:                  # noqa: BLE001
+                        pass
+                    self._ui._threadsafe_log(
+                        "[时间窗] 已超出允许时段（%s），暂停派发；到时段后自动继续"
+                        % transfer_policy.window_text(win))
+                elif inside and self._window_paused:
+                    self._window_paused = False
+                    self._ui._threadsafe_log("[时间窗] 已进入允许时段，继续传输")
+                    try:
+                        self._pause_event.set()
+                    except Exception:                  # noqa: BLE001
+                        pass
+                time.sleep(1.0)
+
+        t = threading.Thread(target=_loop, daemon=True, name="transfer-window")
+        self._window_thread = t
+        t.start()
+
+    def _record_run_history(self, kind, spec, reason, multi_last, seq_total):
+        """任务收尾写一条运行历史（失败绝不影响传输）。"""
+        try:
+            stopped = bool(spec.get("stopped")) or reason in ("stopped", "consec_fail")
+            if kind == "retry_done":
+                rec_kind = "retry"
+                copied = int(spec.get("retried_ok") or 0)
+                skipped = 0
+                failed = int(spec.get("failed_count") or 0)
+                sources = 1
+            elif multi_last:
+                rec_kind = "transfer"
+                t = self._src_totals
+                copied = int(t.get("copied") or 0)
+                skipped = int(t.get("skipped") or 0)
+                failed = int(t.get("failed") or 0)
+                sources = int(seq_total or 1)
+            else:
+                rec_kind = "transfer"
+                copied = max(0, int(self._completed) - int(self._skipped))
+                skipped = int(self._skipped)
+                failed = int(spec.get("failed_count") or 0)
+                if kind == "error" and failed == 0:
+                    failed = 1
+                sources = 1
+            if stopped:
+                status = "stopped"
+            elif kind == "error":
+                status = "failed" if (copied + skipped) == 0 else "partial"
+            elif failed == 0:
+                status = "ok"
+            elif copied + skipped > 0:
+                status = "partial"
+            else:
+                status = "failed"
+            start = getattr(self, "_seq_started_ts", None) or getattr(self, "_run_started_ts", None)
+            elapsed = max(0.0, time.time() - start) if start else 0.0
+            headless = getattr(self, "_headless_task", None)
+            summary = ""
+            if self._last_failed:
+                summary = "失败清单 %d 条" % len(self._last_failed)
+            src_text = self._hist_src
+            if rec_kind == "transfer" and sources > 1:
+                src_text = " ; ".join(
+                    str(x) for x in (getattr(self, "_hist_sources", []) or [])) or src_text
+            rec = {
+                "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "kind": rec_kind,
+                "trigger": "headless" if headless else "manual",
+                "task": str(headless or ""),
+                "status": status,
+                "stopped": stopped,
+                "sources": sources,
+                "copied": copied, "skipped": skipped, "failed": failed,
+                "elapsed_s": round(elapsed, 1),
+                "source": src_text, "dest": self._hist_dst,
+                "summary": summary,
+            }
+            run_history.append_record(rec)
+        except Exception:                              # noqa: BLE001
+            pass
+
+
     def _preflight(self, src, dst, multi_dst=""):
         """开跑前预检的**界面出口**（判据在模块级 `preflight_local`，纯函数、可单测）。
 
@@ -687,6 +843,9 @@ class TransferCore(object):
         _live_sources = self._live.source_list
         self._src_queue = list(_live_sources) if len(_live_sources) >= 2 else []
         self._src_index = 0
+        self._seq_started_ts = time.time()
+        self._seq_source_count = len(self._src_queue) if len(self._src_queue) >= 2 else 1
+        self._hist_sources = list(self._src_queue)
         # 【本轮修复】本轮日志的"开过没有"旗标。**必须在这里归零**：
         #   `_begin_run_log` 是幂等的，而这个归零点就是"新一轮"的唯一定义处。
         self._log_opened = False
@@ -969,6 +1128,35 @@ class TransferCore(object):
                     ext = "." + ext   # 自动补点，如输入 "dcm" 也按 ".dcm" 处理
                 extensions.add(ext)
 
+        # ---- 传输策略参数（稳定检测 / 时间窗 / 重试退避 / 限速）主线程快照 ----
+        min_age_min = transfer_policy.parse_min_age_minutes(
+            self._get_var(self.min_file_age_min, 0))
+        try:
+            window = transfer_policy.parse_window(
+                self._get_var(self.window_start, "") or "",
+                self._get_var(self.window_end, "") or "")
+        except ValueError as e:
+            self._ui._update_log("[时间窗] 配置不正确：%s" % e)
+            messagebox.showwarning("时间窗配置错误", str(e))
+            return False
+        if window is not None and not transfer_policy.in_window(time.time(), window):
+            _txt = ("当前时间不在允许传输时段（%s）内，本次不启动。\n"
+                    "请到允许时段再传，或修改传输选项里的时间窗。"
+                    % transfer_policy.window_text(window))
+            self._ui._update_log("[时间窗] " + _txt.splitlines()[0])
+            messagebox.showwarning("不在允许时段", _txt)
+            return False
+        _backoff_raw = self._get_var(self.retry_backoff, "")
+        try:
+            backoff = (transfer_policy.parse_backoff(_backoff_raw)
+                       if str(_backoff_raw).strip() else tuple(config.RETRY_BACKOFF_S))
+        except ValueError:
+            backoff = tuple(config.RETRY_BACKOFF_S)
+            self._ui._update_log("[参数] 重试退避格式不对（%r），本次用默认 %s 秒"
+                                 % (_backoff_raw, transfer_policy.format_backoff(backoff)))
+        speed_kbps = transfer_policy.parse_speed_limit_kbps(
+            self._get_var(self.speed_limit_kbps, 0))
+
         # ---- 【2026-11-04】开始前预检：写不进去 / 源是空的 / 盘几乎满了 ----
         # 【为什么放在这个位置】结构性校验（路径存不存在、源目标重不重合、第二目标
         #   合不合法）都已经过完了 —— 那些判的是"路径对不对"，这一条判的是
@@ -1018,6 +1206,24 @@ class TransferCore(object):
         #   放在**这个位置**（校验过完、任务锁拿到之后）没有变：
         #   "校验没过 → 日志不动"这条既有行为保持原样。
         self._begin_run_log()
+
+        # ---- 本次任务的策略快照（主线程读变量；worker 只读快照）----
+        self._task_min_age_s = int(min_age_min) * 60
+        self._task_window = window
+        self._task_backoff_s = tuple(backoff)
+        self._rate_limiter = transfer_policy.BandwidthLimiter(speed_kbps)
+        self._window_paused = False
+        self._unstable_skipped = 0
+        self._hist_src = self.source_path.get().strip()
+        self._hist_dst = self.dest_path.get().strip()
+        if min_age_min:
+            self._ui._update_log("[参数] 稳定文件检测：只传修改时间早于 %d 分钟的文件"
+                                 % int(min_age_min))
+        if window is not None:
+            self._ui._update_log("[参数] 允许传输时段：%s" % transfer_policy.window_text(window))
+        if speed_kbps:
+            self._ui._update_log("[参数] 限速：%d KB/s（上传/下载共用）" % int(speed_kbps))
+        self._start_window_watchdog()
 
         # 【功能 5-3】目标在本地盘时，开跑前看一眼剩余空间。
         #   排在 `_begin_run_log()` **之后**：那一步会清屏，排前面等于没打。
@@ -1557,7 +1763,8 @@ class TransferCore(object):
                 if e.errno == errno.ENOSPC or getattr(e, 'winerror', None) == 112:
                     raise DiskFullError(f"目标磁盘空间不足：{dst}") from e
                 if i < attempts - 1:
-                    time.sleep(config.RETRY_BACKOFF_S[min(i, len(config.RETRY_BACKOFF_S) - 1)])
+                    time.sleep(transfer_policy.backoff_delay(
+                        getattr(self, "_task_backoff_s", config.RETRY_BACKOFF_S), i))
                     continue
                 return False, str(e)
             except Exception as e:
@@ -1699,7 +1906,7 @@ class TransferCore(object):
             occupied = set()
 
             if os.path.isfile(src):
-                if config._match_filter(src, extensions):
+                if config._match_filter(src, extensions) and self._is_file_stable(src):
                     matched += 1
                     # 目标固定为 目录/文件名，使断点续传的大小判断基于真实目标文件
                     base = os.path.join(dst, os.path.basename(src))
@@ -1729,6 +1936,8 @@ class TransferCore(object):
                         break
                     full_path = os.path.join(dirpath, fname)
                     if not config._match_filter(full_path, extensions):
+                        continue
+                    if not self._is_file_stable(full_path):
                         continue
                     matched += 1
                     base = os.path.join(dst, fname) if flatten else os.path.join(target_dir, fname)
@@ -1776,6 +1985,8 @@ class TransferCore(object):
                             break
                         full_path = os.path.join(dirpath, fname)
                         if not config._match_filter(full_path, extensions):
+                            continue
+                        if not self._is_file_stable(full_path):
                             continue
                         matched += 1
                         # 目标路径在本线程内顺序规划，避免 _plan_target 重名竞争
@@ -2171,6 +2382,7 @@ class TransferCore(object):
         # "连续失败中止"与"用户点停止"都是 stopped=True，不给原因就分不出该弹哪句话。
         # failed_count 此刻已是 db-writer 用 count_failed_writer 查出的**本任务**失败数。
         reason = spec.get("end_reason")
+        seq_total = len(self._src_queue) if self._src_queue else 1
 
         # 【P0-1】日期分层的收尾。**位置是本函数的第一件事**，两条理由：
         #   ① 它要在下面那条多源分支**之前**跑 —— 那一支会 `_start_next_source()`，
@@ -2255,6 +2467,8 @@ class TransferCore(object):
             self._transfer_error(spec.get("msg", "未知错误"))
         else:
             self._transfer_finished()
+
+        self._record_run_history(kind, spec, reason, multi_last, seq_total)
 
         # ---- 【阶段四】无头模式的收口 ----
         # 【为什么挂在这里，而不是挂进 `_transfer_finished`】

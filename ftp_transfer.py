@@ -131,7 +131,8 @@ class FtpTransfer(object):
                                      timeout=self._core._task_ftp_timeout,
                                      reconnect_attempts=self._core._task_reconnect_attempts,
                                      tls_mode=ftp_cfg.get('tls_mode', 'none'),
-                                     allow_selfsigned=ftp_cfg.get('allow_selfsigned', False))
+                                     allow_selfsigned=ftp_cfg.get('allow_selfsigned', False),
+                                     throttle=self._core._rate_limiter)
             remote_dir = self._ftp_remote_dir_from_url(remote_url, ftp_cfg)
             self._ui._threadsafe_log(f"使用的远程目录: {remote_dir}")
 
@@ -149,7 +150,8 @@ class FtpTransfer(object):
                                       timeout=self._core._task_ftp_timeout,
                                       reconnect_attempts=self._core._task_reconnect_attempts,
                                       tls_mode=ftp_cfg.get('tls_mode', 'none'),
-                                      allow_selfsigned=ftp_cfg.get('allow_selfsigned', False))
+                                      allow_selfsigned=ftp_cfg.get('allow_selfsigned', False),
+                                      throttle=self._core._rate_limiter)
             # 总数此刻还不知道（要扫完才知道），所以先转跑马灯；
             # 扫描一结束由 _ftp_run_workers 里的生产者投 progress_range 切回精确。
             # 同时把 _total 清零：它是"上一条命令"的残留值，而 _post_progress 用它当
@@ -257,7 +259,8 @@ class FtpTransfer(object):
                                      timeout=self._core._task_ftp_timeout,
                                      reconnect_attempts=self._core._task_reconnect_attempts,
                                      tls_mode=ftp_cfg.get('tls_mode', 'none'),
-                                     allow_selfsigned=ftp_cfg.get('allow_selfsigned', False))
+                                     allow_selfsigned=ftp_cfg.get('allow_selfsigned', False),
+                                     throttle=self._core._rate_limiter)
             remote_base = self._ftp_remote_base_from_url(remote_url)
             self._ui._threadsafe_log(f"确保远程目录存在: {remote_base}")
             conn = pool.acquire()
@@ -284,7 +287,8 @@ class FtpTransfer(object):
             self._ui._reset_transfer_started()      # 【第 1 步】按源归零（FTP 两处）
             self._ui._post_ui("progress_marquee")
             if os.path.isfile(local_src):
-                stream = iter([(local_src, "", os.path.basename(local_src))])
+                stream = iter([(local_src, "", os.path.basename(local_src))]
+                              if self._core._is_file_stable(local_src) else [])
             else:
                 stream = self._iter_local_files(local_src, extensions)
 
@@ -562,7 +566,7 @@ class FtpTransfer(object):
             self._scan_dirs[0] += 1      # 【阶段一 Bug2】先记数，再产出本目录的文件
             for fname in filenames:
                 full = os.path.join(dirpath, fname)
-                if config._match_filter(full, extensions):
+                if config._match_filter(full, extensions) and self._core._is_file_stable(full):
                     yield (full, os.path.relpath(dirpath, root), fname)
 
     # ---- 任务生产者 ----
@@ -578,6 +582,8 @@ class FtpTransfer(object):
         handed_out = set()          # 见下方扁平化重名说明
         actual_stripped = (actual_remote_dir or '/').lstrip('/')
         for i, (remote_path, r_size, _r_raw, r_mtime, r_prec) in enumerate(files_stream, 1):
+            if not self._core._is_remote_stable(r_mtime, r_prec):
+                continue
             # 【2026-11-04】扫描期的"已发现 N 个 / X GB"就在这里累加 ——
             #   远端大小是 LIST/MLSD 已经给出来的，**零额外代价**。
             self._scan_stat[0] += 1
@@ -765,7 +771,8 @@ class FtpTransfer(object):
             ftp = ftp_client.FTPHelper(ftp_cfg['host'], ftp_cfg['user'], ftp_cfg['password'],
                                        ftp_cfg['port'], timeout=self._core._task_ftp_timeout,
                                        tls_mode=ftp_cfg.get('tls_mode', 'none'),
-                                       allow_selfsigned=ftp_cfg.get('allow_selfsigned', False))
+                                       allow_selfsigned=ftp_cfg.get('allow_selfsigned', False),
+                                       throttle=self._core._rate_limiter)
             ftp.set_log_callback(self._ui._threadsafe_log)
             ftp.connect()
 
@@ -817,6 +824,7 @@ class FtpTransfer(object):
                 # 【阶段2c】五元组过滤：保留 size/mtime_raw/mtime_norm/precision
                 all_files = [f for f in all_files if Path(f[0]).suffix.lower() in extensions]
                 self._ui._threadsafe_log(f"过滤后剩余 {len(all_files)} 个文件")
+            all_files = [f for f in all_files if self._core._is_remote_stable(f[3], f[4])]
 
             self._total = len(all_files)
             if self._total == 0:
@@ -964,7 +972,8 @@ class FtpTransfer(object):
             ftp = ftp_client.FTPHelper(ftp_cfg['host'], ftp_cfg['user'], ftp_cfg['password'],
                                        ftp_cfg['port'], timeout=self._core._task_ftp_timeout,
                                        tls_mode=ftp_cfg.get('tls_mode', 'none'),
-                                       allow_selfsigned=ftp_cfg.get('allow_selfsigned', False))
+                                       allow_selfsigned=ftp_cfg.get('allow_selfsigned', False),
+                                       throttle=self._core._rate_limiter)
             ftp.set_log_callback(self._ui._threadsafe_log)
             ftp.connect()
 
@@ -983,7 +992,8 @@ class FtpTransfer(object):
             ftp.ensure_remote_dir(remote_base)
 
             if os.path.isfile(local_src):
-                files = [(local_src, "", os.path.basename(local_src))]
+                files = ([(local_src, "", os.path.basename(local_src))]
+                         if self._core._is_file_stable(local_src) else [])
             else:
                 files = []
                 # 【P0-1】回滚路径（`_FTP_POOL_ENABLED=False`）也要剪 —— 它就是
@@ -994,7 +1004,7 @@ class FtpTransfer(object):
                     self._core._date_prune_walk(pruner, local_src, dirpath, dirs)
                     for fname in filenames:
                         full = os.path.join(dirpath, fname)
-                        if config._match_filter(full, extensions):
+                        if config._match_filter(full, extensions) and self._core._is_file_stable(full):
                             rel = os.path.relpath(dirpath, local_src)
                             files.append((full, rel, fname))
 

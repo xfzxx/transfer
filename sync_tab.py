@@ -980,6 +980,29 @@ class SyncTab(object):
                 except Exception:
                     pass
                 dt = max(0.001, time.perf_counter() - t0)
+                try:
+                    import run_history
+                    if res.status == "stopped":
+                        _st = "stopped"
+                    elif res.status == "done":
+                        _st = "ok" if not res.failed else "partial"
+                    else:
+                        _st = "partial" if (res.copied + res.deleted + res.skipped) else "failed"
+                    run_history.append_record({
+                        "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+                        "kind": "sync", "trigger": "manual",
+                        "task": str(job.get("name") or ""),
+                        "status": _st, "stopped": res.status == "stopped",
+                        "sources": len(job.get("pairs") or []),
+                        "copied": int(res.copied), "skipped": int(res.skipped),
+                        "failed": int(res.failed), "elapsed_s": round(dt, 1),
+                        "source": str(job.get("name") or ""),
+                        "dest": "%d 对目录" % len(job.get("pairs") or []),
+                        "summary": "复制 %d / 删除 %d / 失败 %d" % (
+                            res.copied, res.deleted, res.failed),
+                    })
+                except Exception:                      # noqa: BLE001
+                    pass
                 self._log_line(
                     "同步结束：%s 耗时 %.3fs 字节 %.1f MB 速度 %.1f MB/s "
                     "复制 %.0f 文件/s（%s）" % (

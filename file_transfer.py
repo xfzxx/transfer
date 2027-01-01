@@ -448,6 +448,26 @@ class _HostSchedSink(object):
         return self._app.date_template
 
     @property
+    def min_file_age_min(self):
+        return self._app.min_file_age_min
+
+    @property
+    def speed_limit_kbps(self):
+        return self._app.speed_limit_kbps
+
+    @property
+    def window_start(self):
+        return self._app.window_start
+
+    @property
+    def window_end(self):
+        return self._app.window_end
+
+    @property
+    def retry_backoff(self):
+        return self._app.retry_backoff
+
+    @property
     def db_keep_days(self):
         return self._app.db_keep_days
 
